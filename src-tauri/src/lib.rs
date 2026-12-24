@@ -1,0 +1,213 @@
+pub mod commands;
+pub mod domain;
+pub mod shell;
+
+use std::sync::Arc;
+#[cfg(desktop)]
+use std::sync::Mutex;
+
+use tauri::Manager;
+#[cfg(desktop)]
+use tauri::RunEvent;
+use tracing_subscriber::EnvFilter;
+
+use crate::commands::AppState;
+use crate::domain::portable::PortablePaths;
+use crate::domain::single_instance::UserInstanceGuard;
+use crate::shell::config::ConfigStore;
+#[cfg(desktop)]
+use crate::shell::tray::{
+    ensure_main_window, main_window_min_size, persist_window_geometry, setup_tray,
+    TaskbarThemeWatcher, TrayLifecycle, TraySpec, MAIN_WINDOW_LABEL,
+};
+
+#[cfg(desktop)]
+const TRAY_SPEC: TraySpec = TraySpec {
+    tray_id: "tide07-tray",
+    tooltip: "Tide07 — 后台运行中",
+    open_label: "打开主窗口",
+    quit_label: "彻底退出",
+    theme_thread_name: "tide07-tray-theme-watch",
+};
+
+const USER_INSTANCE_MUTEX_NAME: &str = "Tide07-SingleInstance-v1";
+
+#[cfg(desktop)]
+struct TrayWatcherState(Mutex<Option<TaskbarThemeWatcher>>);
+
+struct InstanceGuardState(#[allow(dead_code)] UserInstanceGuard);
+
+fn startup_failed(err: impl std::fmt::Display) -> ! {
+    tracing::error!(%err, "应用启动失败");
+    #[cfg(target_os = "windows")]
+    {
+        #[link(name = "user32")]
+        extern "system" {
+            fn MessageBoxW(
+                owner: *mut std::ffi::c_void,
+                text: *const u16,
+                title: *const u16,
+                flags: u32,
+            ) -> i32;
+        }
+        let title: Vec<_> = "Tide07 启动失败\0".encode_utf16().collect();
+        let message: Vec<_> = format!("{err}\0").encode_utf16().collect();
+        // SAFETY: both UTF-16 buffers are NUL-terminated and live until the dialog closes.
+        unsafe {
+            MessageBoxW(std::ptr::null_mut(), message.as_ptr(), title.as_ptr(), 0x10);
+        }
+    }
+    std::process::exit(1)
+}
+
+#[cfg_attr(mobile, tauri::mobile_entry_point)]
+pub fn run() {
+    let _ = tracing_subscriber::fmt()
+        .with_env_filter(
+            EnvFilter::try_from_default_env().unwrap_or_else(|_| EnvFilter::new("info")),
+        )
+        .try_init();
+
+    #[cfg(desktop)]
+    let lifecycle = Arc::new(TrayLifecycle::new());
+    #[cfg(desktop)]
+    let lifecycle_for_run = lifecycle.clone();
+    #[cfg(desktop)]
+    let lifecycle_for_setup = lifecycle.clone();
+    #[cfg(desktop)]
+    let lifecycle_for_single_instance = lifecycle.clone();
+
+    #[cfg(desktop)]
+    let builder = tauri::Builder::default().plugin(tauri_plugin_single_instance::init(
+        move |app, _args, _cwd| {
+            let app_for_main = app.clone();
+            let lifecycle = lifecycle_for_single_instance.clone();
+            let _ = app.run_on_main_thread(move || {
+                if let Some(state) = app_for_main.try_state::<AppState>() {
+                    ensure_main_window(
+                        &app_for_main,
+                        lifecycle,
+                        state.config.clone(),
+                        Some(state.paths.webview2_dir.clone()),
+                    );
+                }
+            });
+        },
+    ));
+
+    #[cfg(not(desktop))]
+    let builder = tauri::Builder::default();
+
+    let app = builder
+        .setup(move |app| {
+            let instance_guard = UserInstanceGuard::acquire(USER_INSTANCE_MUTEX_NAME)
+                .unwrap_or_else(|err| startup_failed(err));
+            app.manage(InstanceGuardState(instance_guard));
+
+            let paths = Arc::new(
+                PortablePaths::resolve_from_exe().unwrap_or_else(|err| startup_failed(err)),
+            );
+            paths
+                .ensure_writable_dirs()
+                .unwrap_or_else(|err| startup_failed(err));
+
+            let config = Arc::new(ConfigStore::load_from_dir(paths.data_dir.clone()));
+
+            app.manage(AppState {
+                config: config.clone(),
+                paths: paths.clone(),
+            });
+
+            #[cfg(desktop)]
+            {
+                if let Err(err) = lifecycle_for_setup.start_writer(config.clone()) {
+                    startup_failed(err);
+                }
+
+                // `tauri.conf.json` sets `create: false` so the initial WebView2
+                // is created strictly with `<AppDir>/data/webview2` as data_directory.
+                ensure_main_window(
+                    app.handle(),
+                    lifecycle_for_setup.clone(),
+                    config.clone(),
+                    Some(paths.webview2_dir.clone()),
+                );
+
+                let watcher = setup_tray(
+                    app.handle(),
+                    TRAY_SPEC.clone(),
+                    lifecycle_for_setup.clone(),
+                    config,
+                    Some(paths.webview2_dir.clone()),
+                )
+                .unwrap_or_else(|err| {
+                    lifecycle_for_setup.finish_writes();
+                    startup_failed(err)
+                });
+                app.manage(TrayWatcherState(Mutex::new(Some(watcher))));
+            }
+
+            Ok(())
+        })
+        .invoke_handler(tauri::generate_handler![
+            commands::get_app_config,
+            commands::set_theme,
+            commands::set_ui_scale,
+            commands::get_runtime_summary,
+        ])
+        .build(tauri::generate_context!())
+        .unwrap_or_else(|err| startup_failed(err));
+    app.run(move |_app_handle, _event| {
+        #[cfg(desktop)]
+        match _event {
+            #[cfg(target_os = "macos")]
+            RunEvent::Reopen {
+                has_visible_windows: false,
+                ..
+            } => {
+                if let Some(state) = _app_handle.try_state::<AppState>() {
+                    ensure_main_window(
+                        _app_handle,
+                        lifecycle_for_run.clone(),
+                        state.config.clone(),
+                        Some(state.paths.webview2_dir.clone()),
+                    );
+                }
+            }
+            RunEvent::ExitRequested { code, api, .. } => {
+                if lifecycle_for_run.should_prevent_exit(code) {
+                    api.prevent_exit();
+                } else {
+                    lifecycle_for_run.mark_quitting();
+                    if let (Some(state), Some(win)) = (
+                        _app_handle.try_state::<AppState>(),
+                        _app_handle.get_webview_window(MAIN_WINDOW_LABEL),
+                    ) {
+                        let (min_width, min_height) = main_window_min_size(_app_handle);
+                        persist_window_geometry(
+                            &win,
+                            &state.config,
+                            &lifecycle_for_run,
+                            min_width,
+                            min_height,
+                        );
+                    }
+                }
+            }
+            RunEvent::Exit => {
+                lifecycle_for_run.finish_writes();
+                if let Some(state) = _app_handle.try_state::<TrayWatcherState>() {
+                    let watcher = state
+                        .0
+                        .lock()
+                        .unwrap_or_else(|poisoned| poisoned.into_inner())
+                        .take();
+                    if let Some(mut watcher) = watcher {
+                        watcher.stop();
+                    }
+                }
+            }
+            _ => {}
+        }
+    });
+}

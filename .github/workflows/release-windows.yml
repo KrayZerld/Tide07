@@ -1,0 +1,406 @@
+name: Release Windows Portable
+
+on:
+  push:
+    tags:
+      - "v*"
+  workflow_dispatch:
+    inputs:
+      release_version:
+        description: "Optional version override for dry-run packaging (defaults to package.json version)"
+        required: false
+        type: string
+
+concurrency:
+  group: release-windows-${{ github.ref }}
+  cancel-in-progress: false
+
+permissions:
+  contents: read
+
+jobs:
+  build:
+    name: Build & Package Windows x64 Portable
+    runs-on: windows-latest
+    permissions:
+      contents: read
+    outputs:
+      product_name: ${{ steps.meta.outputs.product_name }}
+      version: ${{ steps.meta.outputs.version }}
+      tag: ${{ steps.meta.outputs.tag }}
+      artifact_name: ${{ steps.package.outputs.artifact_name }}
+      zip_name: ${{ steps.package.outputs.zip_name }}
+      notes_name: ${{ steps.notes.outputs.notes_name }}
+    defaults:
+      run:
+        shell: pwsh
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v4
+        with:
+          persist-credentials: false
+
+      - name: Setup Rust toolchain
+        uses: dtolnay/rust-toolchain@stable
+        with:
+          components: rustfmt, clippy
+
+      - name: Resolve and validate release metadata
+        id: meta
+        env:
+          EVENT_NAME: ${{ github.event_name }}
+          REF_TYPE: ${{ github.ref_type }}
+          REF_NAME: ${{ github.ref_name }}
+          RELEASE_VERSION: ${{ inputs.release_version }}
+        run: |
+          $pkg = Get-Content -Raw -Encoding UTF8 package.json | ConvertFrom-Json
+          $tauri = Get-Content -Raw -Encoding UTF8 src-tauri/tauri.conf.json | ConvertFrom-Json
+
+          $metaJson = cargo metadata --manifest-path src-tauri/Cargo.toml --no-deps --format-version 1 --locked
+          if ($LASTEXITCODE -ne 0) {
+            throw "cargo metadata failed (exit code $LASTEXITCODE)"
+          }
+          $cargoMeta = $metaJson | ConvertFrom-Json
+          $manifestFull = [System.IO.Path]::GetFullPath((Join-Path $PWD "src-tauri\Cargo.toml"))
+          $cargoPkg = $cargoMeta.packages | Where-Object {
+            [System.IO.Path]::GetFullPath($_.manifest_path) -ieq $manifestFull
+          } | Select-Object -First 1
+          if (-not $cargoPkg) {
+            throw "Failed to locate root package in cargo metadata for $manifestFull"
+          }
+          $cargoVersion = $cargoPkg.version
+
+          $binTargets = @($cargoPkg.targets | Where-Object { $_.kind -contains "bin" })
+          if ($binTargets.Count -eq 1) {
+            $binName = $binTargets[0].name
+          } elseif ($binTargets.Count -gt 1) {
+            if ($cargoPkg.default_run) {
+              $matchedBin = $binTargets | Where-Object { $_.name -eq $cargoPkg.default_run } | Select-Object -First 1
+              if (-not $matchedBin) {
+                throw "default_run '$($cargoPkg.default_run)' not found among bin targets"
+              }
+              $binName = $matchedBin.name
+            } else {
+              $names = ($binTargets | ForEach-Object { $_.name }) -join ", "
+              throw "Multiple bin targets found ($names) without default_run in Cargo.toml"
+            }
+          } else {
+            throw "No bin target found in src-tauri/Cargo.toml"
+          }
+
+          $productName = $tauri.productName
+          if (-not $productName -or $productName -notmatch '^[A-Za-z0-9._-]+$') {
+            throw "Invalid or missing productName in src-tauri/tauri.conf.json: '$productName'"
+          }
+
+          $semver = '(?:0|[1-9][0-9]*)\.(?:0|[1-9][0-9]*)\.(?:0|[1-9][0-9]*)'
+
+          if ($env:EVENT_NAME -eq "push" -and $env:REF_TYPE -eq "tag") {
+            $tagName = $env:REF_NAME
+            if ($tagName -cnotmatch "^v($semver)$") {
+              throw "Release tag must match strict SemVer vX.Y.Z: '$tagName'"
+            }
+            $expected = $Matches[1]
+          } elseif ($env:RELEASE_VERSION) {
+            $rawInput = $env:RELEASE_VERSION.Trim()
+            if ($rawInput -cnotmatch "^v?($semver)$") {
+              throw "Invalid release_version input (expected strict SemVer X.Y.Z or vX.Y.Z): '$rawInput'"
+            }
+            $expected = $Matches[1]
+            $tagName = "v$expected"
+          } else {
+            $expected = $pkg.version
+            if ($expected -cnotmatch "^($semver)$") {
+              throw "package.json version must match strict SemVer X.Y.Z: '$expected'"
+            }
+            $tagName = "v$expected"
+          }
+
+          if ($pkg.version -ne $expected -or $tauri.version -ne $expected -or $cargoVersion -ne $expected) {
+            throw "Version mismatch: expected=$expected, package.json=$($pkg.version), tauri.conf.json=$($tauri.version), Cargo.toml=$cargoVersion"
+          }
+
+          Write-Host "Validated release: product=$productName bin=$binName version=$expected (tag=$tagName)"
+          "product_name=$productName" >> $env:GITHUB_OUTPUT
+          "bin_name=$binName" >> $env:GITHUB_OUTPUT
+          "version=$expected" >> $env:GITHUB_OUTPUT
+          "tag=$tagName" >> $env:GITHUB_OUTPUT
+
+      - name: Setup pnpm
+        uses: pnpm/action-setup@v4
+
+      - name: Setup Node.js
+        uses: actions/setup-node@v4
+        with:
+          node-version: 22
+          cache: pnpm
+
+      - name: Rust cache
+        uses: Swatinem/rust-cache@v2
+        with:
+          workspaces: src-tauri -> target
+
+      - name: Install frontend dependencies
+        run: pnpm install --frozen-lockfile
+
+      - name: Frontend typecheck
+        run: pnpm type-check
+
+      - name: Frontend unit tests
+        run: pnpm test
+
+      - name: Rust formatting check
+        working-directory: src-tauri
+        run: cargo fmt --check
+
+      - name: Rust Clippy (all targets)
+        working-directory: src-tauri
+        run: cargo clippy --locked --all-targets -- -D warnings
+
+      - name: Rust unit tests
+        working-directory: src-tauri
+        run: cargo test --locked
+
+      - name: Rust Clippy (release)
+        working-directory: src-tauri
+        run: cargo clippy --release --locked -- -D warnings
+
+      - name: Build Windows portable binary via Tauri CLI
+        run: pnpm tauri build --no-bundle
+
+      - name: Verify PE metadata and embedded frontend assets
+        env:
+          RELEASE_VERSION: ${{ steps.meta.outputs.version }}
+          BIN_NAME: ${{ steps.meta.outputs.bin_name }}
+        run: |
+          $version = $env:RELEASE_VERSION
+          $binName = $env:BIN_NAME
+          $exe = Join-Path $PWD "src-tauri\target\release\$binName.exe"
+          if (-not (Test-Path $exe)) {
+            throw "Expected binary not found at $exe"
+          }
+
+          $vi = (Get-Item $exe).VersionInfo
+          $size = (Get-Item $exe).Length
+          $entryJs = (Get-ChildItem (Join-Path $PWD "dist\assets\index-*.js") | Select-Object -First 1).Name
+          if (-not $entryJs) {
+            throw "Built frontend entry JS not found under dist/assets/"
+          }
+
+          $ascii = [System.Text.Encoding]::ASCII.GetString([System.IO.File]::ReadAllBytes($exe))
+          $embedded = $ascii.Contains("assets/$entryJs")
+          Write-Host "PE=$($vi.ProductVersion)/$($vi.FileVersion) Size=$size Embedded=$entryJs -> $embedded"
+
+          $verPattern = '^' + [Regex]::Escape($version) + '(?:\.0)?$'
+          if ($vi.ProductVersion -notmatch $verPattern -or $vi.FileVersion -notmatch $verPattern) {
+            throw "PE version mismatch: expected $version(.0), got ProductVersion=$($vi.ProductVersion) FileVersion=$($vi.FileVersion)"
+          }
+          if (-not $embedded) {
+            throw "Embedded frontend bundle assets/$entryJs not found in $binName.exe (custom-protocol may be missing)"
+          }
+
+      - name: Package portable ZIP and run round-trip SHA-256 check
+        id: package
+        env:
+          PRODUCT_NAME: ${{ steps.meta.outputs.product_name }}
+          BIN_NAME: ${{ steps.meta.outputs.bin_name }}
+          RELEASE_VERSION: ${{ steps.meta.outputs.version }}
+        run: |
+          Add-Type -AssemblyName System.IO.Compression.FileSystem
+
+          $productName = $env:PRODUCT_NAME
+          $binName = $env:BIN_NAME
+          $version = $env:RELEASE_VERSION
+          $bundleName = "$productName-v$version-windows-x64-portable"
+          $zipName = "$bundleName.zip"
+          $outDir = Join-Path $PWD "release"
+          $stageParent = Join-Path $env:RUNNER_TEMP "$($productName.ToLowerInvariant())-stage-$version"
+          $stageDir = Join-Path $stageParent $bundleName
+          $verifyDir = Join-Path $env:RUNNER_TEMP "$($productName.ToLowerInvariant())-verify-$version"
+          $exeSrc = Join-Path $PWD "src-tauri\target\release\$binName.exe"
+          $zipPath = Join-Path $outDir $zipName
+          $sumsPath = Join-Path $outDir "SHA256SUMS.txt"
+
+          Remove-Item -Recurse -Force $stageParent, $verifyDir -ErrorAction SilentlyContinue
+          New-Item -ItemType Directory -Force -Path $outDir, $stageDir | Out-Null
+
+          Copy-Item $exeSrc (Join-Path $stageDir "$productName.exe")
+          Copy-Item (Join-Path $PWD "LICENSE") (Join-Path $stageDir "LICENSE")
+          Copy-Item (Join-Path $PWD "README.md") (Join-Path $stageDir "README.md")
+
+          if (Test-Path $zipPath) {
+            Remove-Item -Force $zipPath
+          }
+          [System.IO.Compression.ZipFile]::CreateFromDirectory(
+            $stageParent,
+            $zipPath,
+            [System.IO.Compression.CompressionLevel]::Optimal,
+            $false
+          )
+
+          $zipHash = (Get-FileHash $zipPath -Algorithm SHA256).Hash.ToLowerInvariant()
+          $zipBytes = (Get-Item $zipPath).Length
+          $zipMiB = [Math]::Round($zipBytes / 1MB, 2)
+          [System.IO.File]::WriteAllText(
+            $sumsPath,
+            "$zipHash  $zipName`n",
+            [System.Text.UTF8Encoding]::new($false)
+          )
+
+          # Round-trip extraction & byte-for-byte SHA-256 verification
+          [System.IO.Compression.ZipFile]::ExtractToDirectory($zipPath, $verifyDir)
+          $srcExeHash = (Get-FileHash $exeSrc -Algorithm SHA256).Hash.ToLowerInvariant()
+          $extExeHash = (Get-FileHash (Join-Path $verifyDir "$bundleName\$productName.exe") -Algorithm SHA256).Hash.ToLowerInvariant()
+          if ($srcExeHash -ne $extExeHash) {
+            throw "Extracted $productName.exe SHA-256 mismatch: src=$srcExeHash extracted=$extExeHash"
+          }
+
+          $recorded = (Get-Content -Raw -Encoding UTF8 $sumsPath).Trim()
+          if ($recorded -ne "$zipHash  $zipName") {
+            throw "SHA256SUMS.txt verification failed: $recorded"
+          }
+
+          Remove-Item -Recurse -Force $stageParent, $verifyDir -ErrorAction SilentlyContinue
+
+          Write-Host "Packaged $zipName ($zipBytes bytes / $zipMiB MiB) SHA-256=$zipHash"
+          "artifact_name=$bundleName" >> $env:GITHUB_OUTPUT
+          "zip_name=$zipName" >> $env:GITHUB_OUTPUT
+          "zip_path=$zipPath" >> $env:GITHUB_OUTPUT
+          "sums_path=$sumsPath" >> $env:GITHUB_OUTPUT
+          "zip_bytes=$zipBytes" >> $env:GITHUB_OUTPUT
+          "zip_mib=$zipMiB" >> $env:GITHUB_OUTPUT
+          "zip_sha256=$zipHash" >> $env:GITHUB_OUTPUT
+
+      - name: Generate release notes
+        id: notes
+        env:
+          EVENT_NAME: ${{ github.event_name }}
+          PRODUCT_NAME: ${{ steps.meta.outputs.product_name }}
+          RELEASE_VERSION: ${{ steps.meta.outputs.version }}
+          ZIP_NAME: ${{ steps.package.outputs.zip_name }}
+          ZIP_BYTES: ${{ steps.package.outputs.zip_bytes }}
+          ZIP_MIB: ${{ steps.package.outputs.zip_mib }}
+          ZIP_SHA256: ${{ steps.package.outputs.zip_sha256 }}
+        run: |
+          $productName = $env:PRODUCT_NAME
+          $version = $env:RELEASE_VERSION
+          $zipName = $env:ZIP_NAME
+          $zipBytes = $env:ZIP_BYTES
+          $zipMiB = $env:ZIP_MIB
+          $zipSha = $env:ZIP_SHA256
+          $notesName = "RELEASE_NOTES_v$version.md"
+          $notesPath = Join-Path $PWD "release\$notesName"
+
+          $readme = Get-Content -Raw -Encoding UTF8 (Join-Path $PWD "README.md")
+          $escapedVer = [Regex]::Escape("v$version")
+          $pattern = "(?ms)^\*[ \t]+\*\*$escapedVer\*\*[ \t]*\r?\n(.*?)(?=^\*[ \t]+\*\*v|^#{1,6}[ \t]+|\z)"
+          $section = ""
+          if ($readme -match $pattern) {
+            $section = $Matches[1].TrimEnd()
+          } elseif ($env:EVENT_NAME -eq "push") {
+            Write-Warning "No changelog entry found for v$version in README.md"
+          }
+
+          $lines = @(
+            "# $productName v$version（Windows x64 便携版）",
+            ""
+          )
+          if ($section) {
+            $lines += "## 核心更新"
+            $lines += ""
+            $lines += $section
+            $lines += ""
+          }
+          $lines += @(
+            "---",
+            "",
+            "## 便携版产物与校验",
+            "",
+            "- **文件名**：``$zipName``",
+            "- **体积**：``$zipBytes`` bytes（约 $zipMiB MiB）",
+            "- **SHA-256**：``$zipSha``",
+            "- **内含文件**：``$productName.exe``（PE ``$version``）、``LICENSE``、``README.md``",
+            "",
+            '```powershell',
+            "Get-FileHash .\$zipName -Algorithm SHA256",
+            '```'
+          )
+
+          [System.IO.File]::WriteAllText(
+            $notesPath,
+            ($lines -join "`n") + "`n",
+            [System.Text.UTF8Encoding]::new($false)
+          )
+          "notes_name=$notesName" >> $env:GITHUB_OUTPUT
+          "notes_path=$notesPath" >> $env:GITHUB_OUTPUT
+
+      - name: Upload portable workflow artifact
+        uses: actions/upload-artifact@v4
+        with:
+          name: ${{ steps.package.outputs.artifact_name }}
+          path: |
+            ${{ steps.package.outputs.zip_path }}
+            ${{ steps.package.outputs.sums_path }}
+            ${{ steps.notes.outputs.notes_path }}
+          retention-days: 14
+
+  publish:
+    name: Publish GitHub Release
+    needs: build
+    if: github.event_name == 'push' && startsWith(github.ref, 'refs/tags/v')
+    runs-on: windows-latest
+    permissions:
+      contents: write
+    defaults:
+      run:
+        shell: pwsh
+    steps:
+      - name: Download portable workflow artifact
+        uses: actions/download-artifact@v4
+        with:
+          name: ${{ needs.build.outputs.artifact_name }}
+          path: release-dist
+
+      - name: Verify downloaded artifacts and publish GitHub Release
+        env:
+          GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+          GH_REPO: ${{ github.repository }}
+          PRODUCT_NAME: ${{ needs.build.outputs.product_name }}
+          TAG_NAME: ${{ needs.build.outputs.tag }}
+          ZIP_NAME: ${{ needs.build.outputs.zip_name }}
+          NOTES_NAME: ${{ needs.build.outputs.notes_name }}
+        run: |
+          $productName = $env:PRODUCT_NAME
+          $tag = $env:TAG_NAME
+          $zipPath = Join-Path $PWD "release-dist\$($env:ZIP_NAME)"
+          $sumsPath = Join-Path $PWD "release-dist\SHA256SUMS.txt"
+          $notesPath = Join-Path $PWD "release-dist\$($env:NOTES_NAME)"
+
+          foreach ($required in @($zipPath, $sumsPath, $notesPath)) {
+            if (-not (Test-Path $required)) {
+              throw "Missing release artifact: $required"
+            }
+          }
+
+          $actualHash = (Get-FileHash $zipPath -Algorithm SHA256).Hash.ToLowerInvariant()
+          $recorded = (Get-Content -Raw -Encoding UTF8 $sumsPath).Trim()
+          if ($recorded -ne "$actualHash  $($env:ZIP_NAME)") {
+            throw "Downloaded artifact SHA-256 verification failed"
+          }
+
+          $probeOutput = gh api "repos/$($env:GH_REPO)/releases/tags/$tag" --include 2>&1
+          $probeExit = $LASTEXITCODE
+          $probeText = ($probeOutput | Out-String)
+
+          if ($probeExit -eq 0) {
+            gh release edit $tag --title "$productName $tag" --notes-file $notesPath
+            if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+            gh release upload $tag $zipPath $sumsPath --clobber
+            if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+          } elseif ($probeText -match 'HTTP/\S+\s+404\b' -or $probeText -match '"status"\s*:\s*"404"') {
+            gh release create $tag $zipPath $sumsPath --verify-tag --title "$productName $tag" --notes-file $notesPath
+            if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+          } else {
+            Write-Error "Unexpected error probing release '$tag' in $($env:GH_REPO): $probeText"
+            exit $probeExit
+          }
