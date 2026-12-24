@@ -64,6 +64,18 @@ pub enum ApplySource {
 
 #[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
 #[serde(rename_all = "camelCase")]
+pub struct ProfileRef {
+    pub path: String,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
+#[serde(rename_all = "camelCase")]
+pub struct ConfigValidateParams {
+    pub profile: ProfileRef,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
+#[serde(rename_all = "camelCase")]
 pub struct ConfigApplyParams {
     pub source: ApplySource,
 }
@@ -231,6 +243,23 @@ mod tests {
                     "whole": {
                         "path": r"D:\Tide07\data\concord-home\staging\candidate.yaml"
                     }
+                }
+            })
+        );
+    }
+
+    #[test]
+    fn config_validate_wraps_path_in_profile_ref() {
+        let params = ConfigValidateParams {
+            profile: ProfileRef {
+                path: r"D:\Tide07\data\concord-home\staging\candidate.yaml".to_string(),
+            },
+        };
+        assert_eq!(
+            serde_json::to_value(&params).unwrap(),
+            serde_json::json!({
+                "profile": {
+                    "path": r"D:\Tide07\data\concord-home\staging\candidate.yaml"
                 }
             })
         );

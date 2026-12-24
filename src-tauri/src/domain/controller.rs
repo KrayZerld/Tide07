@@ -9,9 +9,9 @@ use tokio::sync::Mutex as AsyncMutex;
 use tokio_util::sync::CancellationToken;
 
 use crate::domain::ipc::protocol::{
-    ApplySource, ClientInfo, ConfigApplyParams, ConfigPatchParams, CoreInitParams, DelayRunParams,
-    EngineStatus, HelloParams, PlatformInput, ProtocolRange, ProxySelectParams, TrafficWatchParams,
-    TunnelMode, CONCORD_PROTOCOL_VERSION,
+    ApplySource, ClientInfo, ConfigApplyParams, ConfigPatchParams, ConfigValidateParams,
+    CoreInitParams, DelayRunParams, EngineStatus, HelloParams, PlatformInput, ProfileRef,
+    ProtocolRange, ProxySelectParams, TrafficWatchParams, TunnelMode, CONCORD_PROTOCOL_VERSION,
 };
 use crate::domain::portable::PortablePaths;
 use crate::domain::sidecar::ConcordSidecar;
@@ -206,7 +206,11 @@ impl TideController {
         let tx_res = async {
             self.call_rpc::<_, Value>(
                 "config.validate",
-                &serde_json::json!({ "path": staging_file.to_string_lossy() }),
+                &ConfigValidateParams {
+                    profile: ProfileRef {
+                        path: staging_file.to_string_lossy().into_owned(),
+                    },
+                },
             )
             .await?;
 
