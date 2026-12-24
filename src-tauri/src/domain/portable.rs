@@ -24,12 +24,11 @@ pub struct PortablePaths {
 impl PortablePaths {
     /// Resolves the portable layout from the current executable's parent directory.
     pub fn resolve_from_exe() -> AppResult<Self> {
-        let exe = std::env::current_exe().map_err(|err| {
-            AppError::Portable(format!("无法获取当前可执行文件路径: {err}"))
-        })?;
-        let app_dir = exe.parent().ok_or_else(|| {
-            AppError::Portable("无法解析当前可执行文件所在目录".to_string())
-        })?;
+        let exe = std::env::current_exe()
+            .map_err(|err| AppError::Portable(format!("无法获取当前可执行文件路径: {err}")))?;
+        let app_dir = exe
+            .parent()
+            .ok_or_else(|| AppError::Portable("无法解析当前可执行文件所在目录".to_string()))?;
         Ok(Self::from_root(app_dir))
     }
 

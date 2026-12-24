@@ -22,9 +22,7 @@ impl UserInstanceGuard {
         {
             use std::ffi::OsStr;
             use std::os::windows::ffi::OsStrExt;
-            use windows_sys::Win32::Foundation::{
-                CloseHandle, GetLastError, ERROR_ALREADY_EXISTS,
-            };
+            use windows_sys::Win32::Foundation::{CloseHandle, GetLastError, ERROR_ALREADY_EXISTS};
             use windows_sys::Win32::System::Threading::CreateMutexW;
 
             let scoped = format!("Local\\{name}");

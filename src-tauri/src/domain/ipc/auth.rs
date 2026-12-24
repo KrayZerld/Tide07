@@ -232,7 +232,8 @@ mod tests {
         let (mut host_io, mut core_io) = tokio::io::duplex(256);
 
         let host_token = token.clone();
-        let host_task = tokio::spawn(async move { respond_handshake(&mut host_io, &host_token).await });
+        let host_task =
+            tokio::spawn(async move { respond_handshake(&mut host_io, &host_token).await });
         let core_task = tokio::spawn(async move { initiate_handshake(&mut core_io, &token).await });
 
         host_task.await.unwrap().expect("host handshake");
@@ -245,8 +246,10 @@ mod tests {
         let wrong_token = SessionToken::generate();
         let (mut host_io, mut core_io) = tokio::io::duplex(256);
 
-        let host_task = tokio::spawn(async move { respond_handshake(&mut host_io, &host_token).await });
-        let core_task = tokio::spawn(async move { initiate_handshake(&mut core_io, &wrong_token).await });
+        let host_task =
+            tokio::spawn(async move { respond_handshake(&mut host_io, &host_token).await });
+        let core_task =
+            tokio::spawn(async move { initiate_handshake(&mut core_io, &wrong_token).await });
 
         let core_res = core_task.await.unwrap();
         assert!(matches!(core_res, Err(AuthError::Rejected)));

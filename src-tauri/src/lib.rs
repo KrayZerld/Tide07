@@ -12,6 +12,7 @@ use tauri::RunEvent;
 use tracing_subscriber::EnvFilter;
 
 use crate::commands::AppState;
+use crate::domain::controller::TideController;
 use crate::domain::portable::PortablePaths;
 use crate::domain::single_instance::UserInstanceGuard;
 use crate::shell::config::ConfigStore;
@@ -112,10 +113,17 @@ pub fn run() {
                 .unwrap_or_else(|err| startup_failed(err));
 
             let config = Arc::new(ConfigStore::load_from_dir(paths.data_dir.clone()));
+            let pinned_core_sha256 = option_env!("TIDE07_CONCORD_SHA256")
+                .map(str::trim)
+                .filter(|s| !s.is_empty())
+                .map(str::to_string);
+            let controller = Arc::new(TideController::new(paths.clone(), pinned_core_sha256));
+            controller.recover_stale_proxy_on_boot();
 
             app.manage(AppState {
                 config: config.clone(),
                 paths: paths.clone(),
+                controller,
             });
 
             #[cfg(desktop)]
@@ -154,6 +162,13 @@ pub fn run() {
             commands::set_theme,
             commands::set_ui_scale,
             commands::get_runtime_summary,
+            commands::get_controller_state,
+            commands::import_subscription,
+            commands::connect_proxy,
+            commands::disconnect_proxy,
+            commands::set_proxy_mode,
+            commands::get_proxy_groups,
+            commands::select_proxy_node,
         ])
         .build(tauri::generate_context!())
         .unwrap_or_else(|err| startup_failed(err));
@@ -195,6 +210,9 @@ pub fn run() {
                 }
             }
             RunEvent::Exit => {
+                if let Some(state) = _app_handle.try_state::<AppState>() {
+                    state.controller.shutdown_cleanup_blocking();
+                }
                 lifecycle_for_run.finish_writes();
                 if let Some(state) = _app_handle.try_state::<TrayWatcherState>() {
                     let watcher = state

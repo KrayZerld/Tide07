@@ -1,10 +1,13 @@
 use std::sync::Arc;
 
 use serde::Serialize;
+use serde_json::Value;
 #[cfg(desktop)]
 use tauri::Manager;
 use tauri::{AppHandle, State};
 
+use crate::domain::controller::{ControllerSnapshot, TideController};
+use crate::domain::ipc::protocol::TunnelMode;
 use crate::domain::portable::PortablePaths;
 use crate::shell::config::{sanitize_ui_scale, AppConfig, ConfigStore, ThemeMode};
 use crate::shell::error::{AppError, AppResult};
@@ -12,6 +15,7 @@ use crate::shell::error::{AppError, AppResult};
 pub struct AppState {
     pub config: Arc<ConfigStore>,
     pub paths: Arc<PortablePaths>,
+    pub controller: Arc<TideController>,
 }
 
 #[derive(Debug, Clone, Serialize)]
@@ -91,4 +95,49 @@ pub fn get_runtime_summary(
         concord_bin_exists: state.paths.concord_bin.is_file(),
         platform: std::env::consts::OS.to_string(),
     })
+}
+
+#[tauri::command]
+pub fn get_controller_state(state: State<'_, AppState>) -> AppResult<ControllerSnapshot> {
+    Ok(state.controller.snapshot())
+}
+
+#[tauri::command]
+pub async fn import_subscription(
+    url: String,
+    state: State<'_, AppState>,
+) -> AppResult<ControllerSnapshot> {
+    state.controller.import_subscription(url).await
+}
+
+#[tauri::command]
+pub async fn connect_proxy(state: State<'_, AppState>) -> AppResult<ControllerSnapshot> {
+    state.controller.connect().await
+}
+
+#[tauri::command]
+pub async fn disconnect_proxy(state: State<'_, AppState>) -> AppResult<ControllerSnapshot> {
+    state.controller.disconnect().await
+}
+
+#[tauri::command]
+pub async fn set_proxy_mode(
+    mode: TunnelMode,
+    state: State<'_, AppState>,
+) -> AppResult<ControllerSnapshot> {
+    state.controller.set_mode(mode).await
+}
+
+#[tauri::command]
+pub async fn get_proxy_groups(state: State<'_, AppState>) -> AppResult<Value> {
+    state.controller.proxy_groups().await
+}
+
+#[tauri::command]
+pub async fn select_proxy_node(
+    group: String,
+    proxy: String,
+    state: State<'_, AppState>,
+) -> AppResult<Value> {
+    state.controller.select_proxy(group, proxy).await
 }

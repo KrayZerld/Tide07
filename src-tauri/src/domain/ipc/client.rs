@@ -1,5 +1,5 @@
 use std::collections::HashMap;
-use std::sync::atomic::{AtomicU64, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::sync::{Arc, Mutex};
 
 use serde::de::DeserializeOwned;
@@ -93,9 +93,14 @@ pub struct ConcordRpcClient {
     next_id: Arc<AtomicU64>,
     pending: PendingMap,
     streams: StreamMap,
+    closed: Arc<AtomicBool>,
 }
 
 impl ConcordRpcClient {
+    /// Returns `true` once the underlying IPC reader or writer has terminated.
+    pub fn is_closed(&self) -> bool {
+        self.closed.load(Ordering::Acquire) || self.writer_tx.is_closed()
+    }
     /// Spawns dedicated reader and writer tasks over an already-authenticated
     /// IPC stream. Any framing error or EOF tears down the session and fails
     /// all in-flight calls cleanly.
@@ -114,9 +119,11 @@ impl ConcordRpcClient {
         let (writer_tx, mut writer_rx) = mpsc::channel::<Vec<u8>>(64);
         let pending: PendingMap = Arc::new(Mutex::new(HashMap::new()));
         let streams: StreamMap = Arc::new(Mutex::new(HashMap::new()));
+        let closed = Arc::new(AtomicBool::new(false));
 
         let pending_for_writer = pending.clone();
         let streams_for_writer = streams.clone();
+        let closed_for_writer = closed.clone();
         tokio::spawn(async move {
             while let Some(frame) = writer_rx.recv().await {
                 if write_frame(&mut writer, &frame, MAX_HOST_REQUEST_BYTES)
@@ -126,11 +133,13 @@ impl ConcordRpcClient {
                     break;
                 }
             }
+            closed_for_writer.store(true, Ordering::Release);
             fail_all_waiters(&pending_for_writer, &streams_for_writer);
         });
 
         let pending_for_reader = pending.clone();
         let streams_for_reader = streams.clone();
+        let closed_for_reader = closed.clone();
         tokio::spawn(async move {
             loop {
                 let bytes = match read_frame(&mut reader, max_reply_bytes).await {
@@ -147,9 +156,8 @@ impl ConcordRpcClient {
                             let is_resync = batch.resync;
                             let sub = batch.sub;
                             let tx = {
-                                let guard = streams_for_reader
-                                    .lock()
-                                    .unwrap_or_else(|e| e.into_inner());
+                                let guard =
+                                    streams_for_reader.lock().unwrap_or_else(|e| e.into_inner());
                                 guard.get(&sub).cloned()
                             };
                             if let Some(tx) = tx {
@@ -181,6 +189,7 @@ impl ConcordRpcClient {
                     }
                 }
             }
+            closed_for_reader.store(true, Ordering::Release);
             fail_all_waiters(&pending_for_reader, &streams_for_reader);
         });
 
@@ -189,6 +198,7 @@ impl ConcordRpcClient {
             next_id: Arc::new(AtomicU64::new(1)),
             pending,
             streams,
+            closed,
         }
     }
 
@@ -227,7 +237,8 @@ impl ConcordRpcClient {
 
     /// Sends `$/credit` notification for `sub`.
     pub async fn grant_credit(&self, sub: u64, n: u64) -> Result<(), RpcClientError> {
-        self.notify("$/credit", &StreamCreditParams { sub, n }).await
+        self.notify("$/credit", &StreamCreditParams { sub, n })
+            .await
     }
 
     /// Sends `$/cancel` notification for an in-flight request or stream `id`.
@@ -288,10 +299,7 @@ fn fail_all_waiters(pending: &PendingMap, streams: &StreamMap) {
     for (_, tx) in waiters {
         let _ = tx.send(Err(RpcClientError::Closed));
     }
-    streams
-        .lock()
-        .unwrap_or_else(|e| e.into_inner())
-        .clear();
+    streams.lock().unwrap_or_else(|e| e.into_inner()).clear();
 }
 
 #[cfg(test)]
@@ -336,7 +344,10 @@ mod tests {
             let req2 = read_frame(&mut mock_core_io, 4096).await.unwrap().unwrap();
             let req2_json: Value = serde_json::from_slice(&req2).unwrap();
             assert_eq!(req2_json["method"], "config.apply");
-            assert_eq!(req2_json["params"]["source"]["replay"]["platform"], serde_json::json!({}));
+            assert_eq!(
+                req2_json["params"]["source"]["replay"]["platform"],
+                serde_json::json!({})
+            );
             let id2 = req2_json["id"].as_u64().unwrap();
             write_frame(
                 &mut mock_core_io,
@@ -373,7 +384,10 @@ mod tests {
             let credit_frame = read_frame(&mut mock_core_io, 4096).await.unwrap().unwrap();
             let credit_json: Value = serde_json::from_slice(&credit_frame).unwrap();
             assert_eq!(credit_json["method"], "$/credit");
-            assert_eq!(credit_json["params"], serde_json::json!({ "sub": 42, "n": 2 }));
+            assert_eq!(
+                credit_json["params"],
+                serde_json::json!({ "sub": 42, "n": 2 })
+            );
 
             write_frame(
                 &mut mock_core_io,
