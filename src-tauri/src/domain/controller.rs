@@ -16,7 +16,8 @@ use crate::domain::ipc::protocol::{
 use crate::domain::portable::PortablePaths;
 use crate::domain::sidecar::ConcordSidecar;
 use crate::domain::subscription::{
-    admit_clash_yaml, candidate_path, fetch_subscription, last_known_good_path, write_bytes_atomic,
+    candidate_path, fetch_subscription, last_known_good_path, sanitize_and_admit_clash_yaml,
+    write_bytes_atomic,
 };
 use crate::domain::win_proxy::{
     apply_system_proxy, restore_system_proxy, verify_loopback_port_owner, RestoreOutcome,
@@ -184,8 +185,8 @@ impl TideController {
             AppError::InvalidInput("订阅内容不是有效的 UTF-8 YAML 文本".to_string())
         })?;
 
-        // Step 2: Host-side security admission check before touching Concord.
-        admit_clash_yaml(&raw_text)?;
+        // Step 2: Host-side security admission check & normalization before touching Concord.
+        let normalized_yaml = sanitize_and_admit_clash_yaml(&raw_text)?;
 
         let _guard = self.op_lock.lock().await;
         if self.is_shutting_down() || cancel.is_cancelled() {
@@ -197,7 +198,7 @@ impl TideController {
         let current_mode = self.snapshot().mode;
 
         let staging_file = candidate_path(&self.paths.staging_dir);
-        write_bytes_atomic(&staging_file, raw_text.as_bytes())?;
+        write_bytes_atomic(&staging_file, normalized_yaml.as_bytes())?;
 
         // Step 3: Ensure Sidecar is healthy, validate, apply, re-patch & verify if running.
         self.ensure_sidecar_locked().await?;
@@ -222,7 +223,7 @@ impl TideController {
             }
 
             let good_file = last_known_good_path(&self.paths.profiles_dir);
-            write_bytes_atomic(&good_file, raw_text.as_bytes())?;
+            write_bytes_atomic(&good_file, normalized_yaml.as_bytes())?;
             Ok::<usize, AppError>(warnings)
         }
         .await;

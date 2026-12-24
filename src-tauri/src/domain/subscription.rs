@@ -4,13 +4,16 @@ use std::path::{Path, PathBuf};
 use std::time::Duration;
 
 use futures_util::StreamExt;
-use yaml_rust2::{Yaml, YamlLoader};
+use yaml_rust2::{Yaml, YamlEmitter, YamlLoader};
 
 use crate::shell::error::{AppError, AppResult};
 
 /// Maximum subscription payload accepted after HTTP transfer/decompression (16 MiB).
 pub const MAX_SUBSCRIPTION_BYTES: usize = 16 * 1024 * 1024;
 const FETCH_TIMEOUT: Duration = Duration::from_secs(15);
+/// Identifies as Clash Meta so mainstream subscription APIs (V2Board/SSPanel/etc.)
+/// return full Clash YAML instead of raw Base64 node lists.
+const SUBSCRIPTION_USER_AGENT: &str = "clash.meta/1.19.33 Tide07/0.1.0";
 
 pub const CANDIDATE_FILE_NAME: &str = "candidate.yaml";
 pub const LAST_KNOWN_GOOD_FILE_NAME: &str = "last_known_good.yaml";
@@ -40,7 +43,7 @@ pub async fn fetch_subscription(url: &str, fallback_mixed_port: Option<u16>) -> 
     let direct_client = reqwest::Client::builder()
         .no_proxy()
         .timeout(FETCH_TIMEOUT)
-        .user_agent("Tide07/0.1.0 (Concord)")
+        .user_agent(SUBSCRIPTION_USER_AGENT)
         .build()
         .map_err(|err| AppError::Internal(format!("初始化 HTTP 客户端失败: {err}")))?;
 
@@ -60,7 +63,7 @@ pub async fn fetch_subscription(url: &str, fallback_mixed_port: Option<u16>) -> 
             let proxy_client = reqwest::Client::builder()
                 .proxy(proxy)
                 .timeout(FETCH_TIMEOUT)
-                .user_agent("Tide07/0.1.0 (Concord)")
+                .user_agent(SUBSCRIPTION_USER_AGENT)
                 .build()
                 .map_err(|err| AppError::Internal(format!("初始化代理 HTTP 客户端失败: {err}")))?;
             download_bounded(&proxy_client, &valid_url).await
@@ -104,21 +107,33 @@ async fn download_bounded(client: &reqwest::Client, url: &str) -> AppResult<Vec<
     Ok(out)
 }
 
-/// Host-side admission check enforcing Tide07's restrained security boundary.
+/// Host-side admission check & normalizer enforcing Tide07's restrained
+/// security boundary while remaining compatible with mainstream Clash
+/// subscription APIs.
 ///
-/// Rejects Clash profiles that attempt to open unauthorized services (TUN,
-/// MITM, extra inbound listeners/ports/tunnels, external controllers/UI,
-/// LAN exposure, local DNS listener, Tailscale mesh, or proxy authentication).
-pub fn admit_clash_yaml(raw_yaml: &str) -> AppResult<()> {
-    let docs = YamlLoader::load_from_str(raw_yaml)
+/// - Hard-rejects unauthorized server/extension declarations (`listeners`,
+///   `tunnels`, `ss-config`, `vmess-config`, `tuic-server`, `authentication`,
+///   `mitm.enable: true`, `mesh.tailscale.enable: true`).
+/// - Automatically normalizes host-owned listener/control fields that standard
+///   Clash subscription templates commonly include (`port`, `socks-port`,
+///   `redir-port`, `tproxy-port` -> `0`; `allow-lan: false`;
+///   `bind-address: "127.0.0.1"`; strips `external-controller*`, `external-ui*`,
+///   `external-doh-server`, `dns.listen`, and disables `tun.enable`).
+pub fn sanitize_and_admit_clash_yaml(raw_yaml: &str) -> AppResult<String> {
+    let mut docs = YamlLoader::load_from_str(raw_yaml)
         .map_err(|err| AppError::InvalidInput(format!("订阅不是有效的 Clash YAML: {err}")))?;
-    let doc = docs
-        .first()
-        .ok_or_else(|| AppError::InvalidInput("Clash YAML 内容为空".to_string()))?;
+    let Some(mut doc) = docs.drain(..).next() else {
+        return Err(AppError::InvalidInput("Clash YAML 内容为空".to_string()));
+    };
 
-    let map = doc
-        .as_hash()
-        .ok_or_else(|| AppError::InvalidInput("Clash 配置顶层必须为 YAML 映射对象".to_string()))?;
+    let map = match &mut doc {
+        Yaml::Hash(map) => map,
+        _ => {
+            return Err(AppError::InvalidInput(
+                "Clash 配置顶层必须为 YAML 映射对象".to_string(),
+            ));
+        }
+    };
 
     let has_proxies = get_key(map, "proxies")
         .and_then(|v| v.as_vec())
@@ -132,8 +147,7 @@ pub fn admit_clash_yaml(raw_yaml: &str) -> AppResult<()> {
         ));
     }
 
-    // Strict boolean check for disabled-only sections (reject non-boolean types too).
-    ensure_section_disabled(map, "tun")?;
+    // Hard-reject unauthorized extensions / servers / auth.
     ensure_section_disabled(map, "mitm")?;
     if let Some(mesh) = get_key(map, "mesh") {
         if let Some(mesh_map) = mesh.as_hash() {
@@ -145,45 +159,6 @@ pub fn admit_clash_yaml(raw_yaml: &str) -> AppResult<()> {
         }
     }
 
-    // Disallow extra top-level listener ports.
-    for port_key in ["port", "socks-port", "redir-port", "tproxy-port"] {
-        if let Some(val) = get_key(map, port_key) {
-            match val {
-                Yaml::Null => {}
-                Yaml::Integer(0) => {}
-                _ => {
-                    return Err(AppError::InvalidInput(format!(
-                        "安全准入拦截：Tide07 极简模式不允许订阅开启额外顶层端口 `{port_key}`"
-                    )));
-                }
-            }
-        }
-    }
-
-    // Disallow LAN exposure or non-loopback bind-address.
-    if let Some(allow_lan) = get_key(map, "allow-lan") {
-        match allow_lan {
-            Yaml::Null | Yaml::Boolean(false) => {}
-            _ => {
-                return Err(AppError::InvalidInput(
-                    "安全准入拦截：Tide07 极简模式不允许订阅启用 `allow-lan`".to_string(),
-                ));
-            }
-        }
-    }
-    if let Some(bind) = get_key(map, "bind-address") {
-        match bind {
-            Yaml::Null => {}
-            Yaml::String(s) if s.trim().is_empty() || s.trim() == "127.0.0.1" => {}
-            _ => {
-                return Err(AppError::InvalidInput(
-                    "安全准入拦截：Tide07 极简模式不允许订阅修改 `bind-address`".to_string(),
-                ));
-            }
-        }
-    }
-
-    // Disallow extra inbound servers, tunnels, external controllers/UI, and auth.
     for forbidden_key in [
         "listeners",
         "tunnels",
@@ -191,6 +166,26 @@ pub fn admit_clash_yaml(raw_yaml: &str) -> AppResult<()> {
         "vmess-config",
         "tuic-server",
         "authentication",
+    ] {
+        if has_non_empty_value(map, forbidden_key) {
+            return Err(AppError::InvalidInput(format!(
+                "安全准入拦截：Tide07 极简模式不允许订阅声明 `{forbidden_key}`"
+            )));
+        }
+    }
+
+    // Normalize host-owned top-level listener & controller keys instead of
+    // rejecting standard subscription templates.
+    for port_key in ["port", "socks-port", "redir-port", "tproxy-port"] {
+        map.insert(Yaml::String(port_key.to_string()), Yaml::Integer(0));
+    }
+    map.insert(Yaml::String("allow-lan".to_string()), Yaml::Boolean(false));
+    map.insert(
+        Yaml::String("bind-address".to_string()),
+        Yaml::String("127.0.0.1".to_string()),
+    );
+
+    for stripped_key in [
         "external-controller",
         "external-controller-tls",
         "external-controller-unix",
@@ -200,30 +195,31 @@ pub fn admit_clash_yaml(raw_yaml: &str) -> AppResult<()> {
         "external-ui-url",
         "external-ui-name",
     ] {
-        if has_non_empty_value(map, forbidden_key) {
-            return Err(AppError::InvalidInput(format!(
-                "安全准入拦截：Tide07 极简模式不允许订阅声明 `{forbidden_key}`"
-            )));
+        map.remove(&Yaml::String(stripped_key.to_string()));
+    }
+
+    // Ensure `tun` is disabled if present.
+    if let Some(tun) = map.get_mut(&Yaml::String("tun".to_string())) {
+        if let Yaml::Hash(tun_map) = tun {
+            tun_map.insert(Yaml::String("enable".to_string()), Yaml::Boolean(false));
+        } else if !tun.is_null() {
+            return Err(AppError::InvalidInput(
+                "安全准入拦截：`tun` 字段类型异常".to_string(),
+            ));
         }
     }
 
-    // Disallow opening local DNS listener port.
-    if let Some(dns) = get_key(map, "dns").and_then(|v| v.as_hash()) {
-        if let Some(listen) = get_key(dns, "listen") {
-            match listen {
-                Yaml::Null => {}
-                Yaml::String(s) if s.trim().is_empty() => {}
-                _ => {
-                    return Err(AppError::InvalidInput(
-                        "安全准入拦截：Tide07 极简模式不允许订阅开启 `dns.listen` 本地监听"
-                            .to_string(),
-                    ));
-                }
-            }
-        }
+    // Remove `dns.listen` so subscription cannot open an extra local DNS port.
+    if let Some(Yaml::Hash(dns_map)) = map.get_mut(&Yaml::String("dns".to_string())) {
+        dns_map.remove(&Yaml::String("listen".to_string()));
     }
 
-    Ok(())
+    let mut normalized = String::new();
+    let mut emitter = YamlEmitter::new(&mut normalized);
+    emitter
+        .dump(&doc)
+        .map_err(|err| AppError::Internal(format!("规范化 Clash YAML 失败: {err}")))?;
+    Ok(normalized)
 }
 
 fn get_key<'a>(map: &'a yaml_rust2::yaml::Hash, key: &str) -> Option<&'a Yaml> {
@@ -343,9 +339,20 @@ mod tests {
     }
 
     #[test]
-    fn admits_clean_clash_yaml_and_blocks_unauthorized_features() {
-        let clean = r#"
-mixed-port: 7890
+    fn sanitizes_standard_provider_template_and_blocks_unauthorized_features() {
+        let provider_yaml = r#"
+port: 7890
+socks-port: 7891
+redir-port: 7892
+mixed-port: 7893
+external-controller: '127.0.0.1:9090'
+allow-lan: true
+bind-address: '*'
+tun:
+  enable: true
+dns:
+  enable: true
+  listen: 0.0.0.0:53
 proxies:
   - name: Tokyo-01
     type: ss
@@ -360,24 +367,36 @@ proxy-groups:
 rules:
   - MATCH,Proxy
 "#;
-        admit_clash_yaml(clean).expect("clean profile must pass");
+        let normalized = sanitize_and_admit_clash_yaml(provider_yaml)
+            .expect("standard template should normalize");
+        let parsed = &YamlLoader::load_from_str(&normalized).unwrap()[0];
+        let map = parsed.as_hash().unwrap();
+        assert_eq!(get_key(map, "port"), Some(&Yaml::Integer(0)));
+        assert_eq!(get_key(map, "socks-port"), Some(&Yaml::Integer(0)));
+        assert_eq!(get_key(map, "redir-port"), Some(&Yaml::Integer(0)));
+        assert_eq!(get_key(map, "tproxy-port"), Some(&Yaml::Integer(0)));
+        assert_eq!(get_key(map, "allow-lan"), Some(&Yaml::Boolean(false)));
+        assert_eq!(
+            get_key(map, "bind-address"),
+            Some(&Yaml::String("127.0.0.1".into()))
+        );
+        assert!(get_key(map, "external-controller").is_none());
+        assert_eq!(
+            get_key(get_key(map, "tun").unwrap().as_hash().unwrap(), "enable"),
+            Some(&Yaml::Boolean(false))
+        );
+        assert!(get_key(get_key(map, "dns").unwrap().as_hash().unwrap(), "listen").is_none());
 
         for bad_snippet in [
-            "tun:\n  enable: true",
-            "tun:\n  enable: \"yes\"",
             "mitm:\n  enable: true",
+            "mitm:\n  enable: \"yes\"",
             "listeners:\n  - name: bad\n    type: socks",
             "authentication:\n  - user:pass",
-            "dns:\n  listen: 0.0.0.0:53",
-            "socks-port: 7891",
-            "port: 7890",
-            "external-controller: 127.0.0.1:9090",
-            "allow-lan: true",
-            "bind-address: \"*\"",
+            "mesh:\n  tailscale:\n    enable: true",
         ] {
-            let candidate = format!("{clean}\n{bad_snippet}\n");
+            let candidate = format!("{provider_yaml}\n{bad_snippet}\n");
             assert!(
-                admit_clash_yaml(&candidate).is_err(),
+                sanitize_and_admit_clash_yaml(&candidate).is_err(),
                 "expected rejection for snippet: {bad_snippet}"
             );
         }
