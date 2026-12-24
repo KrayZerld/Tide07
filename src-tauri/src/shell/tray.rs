@@ -3,10 +3,14 @@ use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Mutex};
 
 use tauri::image::Image;
-use tauri::menu::{Menu, MenuItem};
+use tauri::menu::{Menu, MenuItem, PredefinedMenuItem, Submenu};
 use tauri::tray::{MouseButton, MouseButtonState, TrayIconBuilder, TrayIconEvent};
-use tauri::{AppHandle, Manager, WebviewWindow, WebviewWindowBuilder, WindowEvent};
+use tauri::{AppHandle, Emitter, Manager, WebviewWindow, WebviewWindowBuilder, WindowEvent};
 use tracing::{error, warn};
+
+use crate::commands::AppState;
+use crate::domain::controller::EngineRunState;
+use crate::domain::ipc::protocol::TunnelMode;
 
 use crate::shell::config::{sanitize_ui_scale, ConfigStore};
 use crate::shell::taskbar_theme::{is_light_taskbar, watch_taskbar_theme};
@@ -17,6 +21,10 @@ use crate::shell::window_geometry::{
 pub use crate::shell::taskbar_theme::TaskbarThemeWatcher;
 
 pub const MAIN_WINDOW_LABEL: &str = "main";
+const MENU_TOGGLE_PROXY_ID: &str = "tray_toggle_proxy";
+const MENU_MODE_RULE_ID: &str = "tray_mode_rule";
+const MENU_MODE_GLOBAL_ID: &str = "tray_mode_global";
+const MENU_MODE_DIRECT_ID: &str = "tray_mode_direct";
 const MENU_OPEN_ID: &str = "tray_open_main";
 const MENU_QUIT_ID: &str = "tray_quit_app";
 const FALLBACK_MIN_WIDTH: u32 = 320;
@@ -221,6 +229,9 @@ pub fn attach_headless_close_handler(
         WindowEvent::CloseRequested { api, .. } => {
             persist_window_geometry(&win_clone, &config_store, &lifecycle, min_width, min_height);
             if !lifecycle.is_quitting() {
+                if let Some(state) = win_clone.app_handle().try_state::<AppState>() {
+                    state.controller.stop_traffic_watch();
+                }
                 if win_clone.app_handle().webview_windows().len() <= 1 {
                     lifecycle.mark_headless_destroy();
                 }
@@ -305,9 +316,29 @@ pub fn setup_tray(
     config_store: Arc<ConfigStore>,
     webview2_data_dir: Option<PathBuf>,
 ) -> tauri::Result<TaskbarThemeWatcher> {
+    let toggle_item = MenuItem::with_id(
+        app,
+        MENU_TOGGLE_PROXY_ID,
+        "连接 / 断开代理",
+        true,
+        None::<&str>,
+    )?;
+    let mode_rule = MenuItem::with_id(app, MENU_MODE_RULE_ID, "规则模式", true, None::<&str>)?;
+    let mode_global = MenuItem::with_id(app, MENU_MODE_GLOBAL_ID, "全局模式", true, None::<&str>)?;
+    let mode_direct = MenuItem::with_id(app, MENU_MODE_DIRECT_ID, "直连模式", true, None::<&str>)?;
+    let mode_submenu = Submenu::with_items(
+        app,
+        "代理模式",
+        true,
+        &[&mode_rule, &mode_global, &mode_direct],
+    )?;
+    let sep = PredefinedMenuItem::separator(app)?;
     let open_item = MenuItem::with_id(app, MENU_OPEN_ID, spec.open_label, true, None::<&str>)?;
     let quit_item = MenuItem::with_id(app, MENU_QUIT_ID, spec.quit_label, true, None::<&str>)?;
-    let menu = Menu::with_items(app, &[&open_item, &quit_item])?;
+    let menu = Menu::with_items(
+        app,
+        &[&toggle_item, &mode_submenu, &sep, &open_item, &quit_item],
+    )?;
 
     let mut tray_builder = TrayIconBuilder::with_id(spec.tray_id)
         .menu(&menu)
@@ -335,6 +366,49 @@ pub fn setup_tray(
 
     tray_builder
         .on_menu_event(move |app, event| match event.id().as_ref() {
+            MENU_TOGGLE_PROXY_ID => {
+                let app_handle = app.clone();
+                tauri::async_runtime::spawn(async move {
+                    let Some(state) = app_handle.try_state::<AppState>() else {
+                        return;
+                    };
+                    let running =
+                        state.controller.snapshot().engine_state == EngineRunState::Running;
+                    let res = if running {
+                        state.controller.disconnect().await
+                    } else {
+                        state.controller.connect().await
+                    };
+                    match res {
+                        Ok(snap) => {
+                            let _ = app_handle.emit("tide://state", &snap);
+                        }
+                        Err(err) => {
+                            warn!(%err, "tray proxy toggle failed");
+                            let _ = app_handle.emit("tide://state", state.controller.snapshot());
+                        }
+                    }
+                });
+            }
+            MENU_MODE_RULE_ID | MENU_MODE_GLOBAL_ID | MENU_MODE_DIRECT_ID => {
+                let mode = match event.id().as_ref() {
+                    MENU_MODE_GLOBAL_ID => TunnelMode::Global,
+                    MENU_MODE_DIRECT_ID => TunnelMode::Direct,
+                    _ => TunnelMode::Rule,
+                };
+                let app_handle = app.clone();
+                tauri::async_runtime::spawn(async move {
+                    let Some(state) = app_handle.try_state::<AppState>() else {
+                        return;
+                    };
+                    match state.controller.set_mode(mode).await {
+                        Ok(snap) => {
+                            let _ = app_handle.emit("tide://state", &snap);
+                        }
+                        Err(err) => warn!(%err, "tray mode switch failed"),
+                    }
+                });
+            }
             MENU_OPEN_ID => {
                 ensure_main_window(
                     app,

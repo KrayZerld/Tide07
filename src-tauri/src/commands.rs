@@ -4,7 +4,7 @@ use serde::Serialize;
 use serde_json::Value;
 #[cfg(desktop)]
 use tauri::Manager;
-use tauri::{AppHandle, State};
+use tauri::{AppHandle, Emitter, State};
 
 use crate::domain::controller::{ControllerSnapshot, TideController};
 use crate::domain::ipc::protocol::TunnelMode;
@@ -105,27 +105,43 @@ pub fn get_controller_state(state: State<'_, AppState>) -> AppResult<ControllerS
 #[tauri::command]
 pub async fn import_subscription(
     url: String,
+    app: AppHandle,
     state: State<'_, AppState>,
 ) -> AppResult<ControllerSnapshot> {
-    state.controller.import_subscription(url).await
+    let snap = state.controller.import_subscription(url).await?;
+    let _ = app.emit("tide://state", &snap);
+    Ok(snap)
 }
 
 #[tauri::command]
-pub async fn connect_proxy(state: State<'_, AppState>) -> AppResult<ControllerSnapshot> {
-    state.controller.connect().await
+pub async fn connect_proxy(
+    app: AppHandle,
+    state: State<'_, AppState>,
+) -> AppResult<ControllerSnapshot> {
+    let snap = state.controller.connect().await?;
+    let _ = app.emit("tide://state", &snap);
+    Ok(snap)
 }
 
 #[tauri::command]
-pub async fn disconnect_proxy(state: State<'_, AppState>) -> AppResult<ControllerSnapshot> {
-    state.controller.disconnect().await
+pub async fn disconnect_proxy(
+    app: AppHandle,
+    state: State<'_, AppState>,
+) -> AppResult<ControllerSnapshot> {
+    let snap = state.controller.disconnect().await?;
+    let _ = app.emit("tide://state", &snap);
+    Ok(snap)
 }
 
 #[tauri::command]
 pub async fn set_proxy_mode(
     mode: TunnelMode,
+    app: AppHandle,
     state: State<'_, AppState>,
 ) -> AppResult<ControllerSnapshot> {
-    state.controller.set_mode(mode).await
+    let snap = state.controller.set_mode(mode).await?;
+    let _ = app.emit("tide://state", &snap);
+    Ok(snap)
 }
 
 #[tauri::command]
@@ -140,4 +156,31 @@ pub async fn select_proxy_node(
     state: State<'_, AppState>,
 ) -> AppResult<Value> {
     state.controller.select_proxy(group, proxy).await
+}
+
+#[tauri::command]
+pub async fn start_traffic_watch(app: AppHandle, state: State<'_, AppState>) -> AppResult<()> {
+    state.controller.start_traffic_watch(app).await
+}
+
+#[tauri::command]
+pub fn stop_traffic_watch(state: State<'_, AppState>) -> AppResult<()> {
+    state.controller.stop_traffic_watch();
+    Ok(())
+}
+
+#[tauri::command]
+pub async fn start_delay_test(
+    proxies: Vec<String>,
+    url: Option<String>,
+    app: AppHandle,
+    state: State<'_, AppState>,
+) -> AppResult<()> {
+    state.controller.start_delay_test(app, proxies, url).await
+}
+
+#[tauri::command]
+pub fn cancel_delay_test(state: State<'_, AppState>) -> AppResult<()> {
+    state.controller.cancel_delay_test();
+    Ok(())
 }

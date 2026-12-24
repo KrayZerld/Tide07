@@ -20,6 +20,7 @@ export function App() {
   const aboutOpen = useAppStore((s) => s.aboutOpen);
 
   const bootstrap = useAppStore((s) => s.bootstrap);
+  const bindBackendEvents = useAppStore((s) => s.bindBackendEvents);
   const setResolvedTheme = useAppStore((s) => s.setResolvedTheme);
   const setThemeMode = useAppStore((s) => s.setThemeMode);
   const setCommandPaletteOpen = useAppStore((s) => s.setCommandPaletteOpen);
@@ -30,7 +31,20 @@ export function App() {
 
   useEffect(() => {
     void bootstrap();
-  }, [bootstrap]);
+    let cleanup: (() => void) | undefined;
+    let active = true;
+    void bindBackendEvents().then((unlisten) => {
+      if (active) {
+        cleanup = unlisten;
+      } else {
+        unlisten();
+      }
+    });
+    return () => {
+      active = false;
+      cleanup?.();
+    };
+  }, [bootstrap, bindBackendEvents]);
 
   useEffect(() => {
     const onKeyDown = (e: KeyboardEvent) => {

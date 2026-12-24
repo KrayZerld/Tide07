@@ -169,6 +169,10 @@ pub fn run() {
             commands::set_proxy_mode,
             commands::get_proxy_groups,
             commands::select_proxy_node,
+            commands::start_traffic_watch,
+            commands::stop_traffic_watch,
+            commands::start_delay_test,
+            commands::cancel_delay_test,
         ])
         .build(tauri::generate_context!())
         .unwrap_or_else(|err| startup_failed(err));

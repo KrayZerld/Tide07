@@ -9,9 +9,9 @@ use tokio::sync::Mutex as AsyncMutex;
 use tokio_util::sync::CancellationToken;
 
 use crate::domain::ipc::protocol::{
-    ApplySource, ClientInfo, ConfigApplyParams, ConfigPatchParams, CoreInitParams, EngineStatus,
-    HelloParams, PlatformInput, ProtocolRange, ProxySelectParams, TunnelMode,
-    CONCORD_PROTOCOL_VERSION,
+    ApplySource, ClientInfo, ConfigApplyParams, ConfigPatchParams, CoreInitParams, DelayRunParams,
+    EngineStatus, HelloParams, PlatformInput, ProtocolRange, ProxySelectParams, TrafficWatchParams,
+    TunnelMode, CONCORD_PROTOCOL_VERSION,
 };
 use crate::domain::portable::PortablePaths;
 use crate::domain::sidecar::ConcordSidecar;
@@ -76,6 +76,8 @@ pub struct ControllerSnapshot {
 struct InnerState {
     snapshot: ControllerSnapshot,
     active_cancel: Option<CancellationToken>,
+    traffic_cancel: Option<CancellationToken>,
+    delay_cancel: Option<CancellationToken>,
 }
 
 /// Host-side Intent Controller coordinating Concord Sidecar, transactional
@@ -115,6 +117,8 @@ impl TideController {
                     last_error: None,
                 },
                 active_cancel: None,
+                traffic_cancel: None,
+                delay_cancel: None,
             }),
             proxy_lock: Mutex::new(()),
             sidecar: AsyncMutex::new(None),
@@ -333,6 +337,8 @@ impl TideController {
 
     /// Idempotently releases Windows system proxy and stops Concord engine.
     pub async fn disconnect(&self) -> AppResult<ControllerSnapshot> {
+        self.stop_traffic_watch();
+        self.cancel_delay_test();
         self.cancel_in_flight();
         let _guard = self.op_lock.lock().await;
 
@@ -416,9 +422,173 @@ impl TideController {
             .await
     }
 
+    /// Starts streaming `traffic.watch` samples (`tide://traffic`) to the
+    /// frontend while the main window is visible.
+    pub async fn start_traffic_watch(&self, app: tauri::AppHandle) -> AppResult<()> {
+        use tauri::Emitter as _;
+
+        self.stop_traffic_watch();
+        let client = self
+            .sidecar
+            .lock()
+            .await
+            .as_ref()
+            .filter(|s| !s.client.is_closed())
+            .map(|s| s.client.clone())
+            .ok_or_else(|| AppError::Conflict("Concord 内核未运行".to_string()))?;
+
+        let cancel = CancellationToken::new();
+        {
+            let mut guard = self.state.lock().unwrap_or_else(|e| e.into_inner());
+            guard.traffic_cancel = Some(cancel.clone());
+        }
+
+        let mut sub = tokio::time::timeout(
+            RPC_TIMEOUT,
+            client.subscribe(
+                "traffic.watch",
+                &TrafficWatchParams {
+                    interval_ms: Some(1000),
+                    only_proxy: false,
+                    changes_only: true,
+                    credit: Some(4),
+                },
+            ),
+        )
+        .await
+        .map_err(|_| AppError::Internal("订阅 traffic.watch 超时".to_string()))?
+        .map_err(|err| AppError::Internal(format!("订阅 traffic.watch 失败: {err}")))?;
+
+        if let Some(snap) = sub.snapshot.clone() {
+            let _ = app.emit("tide://traffic", snap);
+        }
+
+        tokio::spawn(async move {
+            loop {
+                tokio::select! {
+                    biased;
+                    () = cancel.cancelled() => {
+                        let _ = tokio::time::timeout(STREAM_CTRL_TIMEOUT, sub.cancel()).await;
+                        break;
+                    }
+                    batch = sub.next_batch() => {
+                        let Some(batch) = batch else { break; };
+                        if let Some(last) = batch.data.last() {
+                            let _ = app.emit("tide://traffic", last);
+                        }
+                        if batch.resync {
+                            break;
+                        }
+                        let _ = tokio::time::timeout(STREAM_CTRL_TIMEOUT, sub.grant_credit(1)).await;
+                    }
+                }
+            }
+        });
+        Ok(())
+    }
+
+    /// Stops any active `traffic.watch` stream (called on window hide/destroy or disconnect).
+    pub fn stop_traffic_watch(&self) {
+        let mut guard = self.state.lock().unwrap_or_else(|e| e.into_inner());
+        if let Some(prev) = guard.traffic_cancel.take() {
+            prev.cancel();
+        }
+    }
+
+    /// Runs a bounded concurrent latency test (`concurrency: 10`, `timeout: 5000ms`)
+    /// and emits `tide://delay` events as results arrive.
+    pub async fn start_delay_test(
+        &self,
+        app: tauri::AppHandle,
+        proxies: Vec<String>,
+        url: Option<String>,
+    ) -> AppResult<()> {
+        use tauri::Emitter as _;
+
+        if proxies.is_empty() {
+            return Ok(());
+        }
+        self.cancel_delay_test();
+        let client = self
+            .sidecar
+            .lock()
+            .await
+            .as_ref()
+            .filter(|s| !s.client.is_closed())
+            .map(|s| s.client.clone())
+            .ok_or_else(|| AppError::Conflict("Concord 内核未运行".to_string()))?;
+
+        let cancel = CancellationToken::new();
+        {
+            let mut guard = self.state.lock().unwrap_or_else(|e| e.into_inner());
+            guard.delay_cancel = Some(cancel.clone());
+        }
+
+        let mut sub = tokio::time::timeout(
+            RPC_TIMEOUT,
+            client.subscribe(
+                "delay.run",
+                &DelayRunParams {
+                    proxies,
+                    url: Some(
+                        url.filter(|u| !u.trim().is_empty())
+                            .unwrap_or_else(|| "https://www.gstatic.com/generate_204".to_string()),
+                    ),
+                    timeout: Some(5000),
+                    concurrency: Some(10),
+                    credit: Some(4),
+                },
+            ),
+        )
+        .await
+        .map_err(|_| AppError::Internal("启动 delay.run 测速超时".to_string()))?
+        .map_err(|err| AppError::Internal(format!("启动 delay.run 测速失败: {err}")))?;
+
+        tokio::spawn(async move {
+            loop {
+                tokio::select! {
+                    biased;
+                    () = cancel.cancelled() => {
+                        let _ = tokio::time::timeout(STREAM_CTRL_TIMEOUT, sub.cancel()).await;
+                        let _ = app.emit("tide://delay", serde_json::json!({ "type": "done" }));
+                        break;
+                    }
+                    batch = sub.next_batch() => {
+                        let Some(batch) = batch else {
+                            let _ = app.emit("tide://delay", serde_json::json!({ "type": "done" }));
+                            break;
+                        };
+                        let mut finished = false;
+                        for item in batch.data {
+                            if item.get("type").and_then(|v| v.as_str()) == Some("done") {
+                                finished = true;
+                            }
+                            let _ = app.emit("tide://delay", item);
+                        }
+                        if finished || batch.resync {
+                            break;
+                        }
+                        let _ = tokio::time::timeout(STREAM_CTRL_TIMEOUT, sub.grant_credit(1)).await;
+                    }
+                }
+            }
+        });
+        Ok(())
+    }
+
+    /// Cancels an active latency test via `$/cancel`.
+    pub fn cancel_delay_test(&self) {
+        let mut guard = self.state.lock().unwrap_or_else(|e| e.into_inner());
+        if let Some(prev) = guard.delay_cancel.take() {
+            prev.cancel();
+        }
+    }
+
     /// Bounded, idempotent shutdown cleanup shared by tray quit and `RunEvent::Exit`.
     pub fn shutdown_cleanup_blocking(&self) {
         self.shutting_down.store(true, Ordering::SeqCst);
+        self.stop_traffic_watch();
+        self.cancel_delay_test();
         self.cancel_in_flight();
 
         {
