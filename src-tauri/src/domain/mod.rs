@@ -1,6 +1,8 @@
 pub mod controller;
 pub mod ipc;
 pub mod portable;
+pub mod profiles;
+pub mod ruleset;
 pub mod sidecar;
 pub mod single_instance;
 pub mod subscription;

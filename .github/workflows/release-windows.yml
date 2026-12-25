@@ -165,7 +165,41 @@ jobs:
         working-directory: src-tauri
         run: cargo clippy --release --locked -- -D warnings
 
+      - name: Fetch and verify pinned Concord sidecar and offline Geo assets
+        id: assets
+        run: |
+          $assetsDir = Join-Path $env:RUNNER_TEMP "tide07-runtime-assets"
+          Remove-Item -Recurse -Force $assetsDir -ErrorAction SilentlyContinue
+          New-Item -ItemType Directory -Force -Path $assetsDir | Out-Null
+
+          $expectedCoreSha = "f1f4bdc92fa0b06cf4cd639998fe8493a400c2288c431529c981d642d58d674b"
+          $concordUrl = "https://github.com/concord-net/concord/releases/download/v0.1.1%2B3/concord-windows-amd64.exe"
+          $concordPath = Join-Path $assetsDir "concord.exe"
+          Invoke-WebRequest -Uri $concordUrl -OutFile $concordPath
+          $actualCoreSha = (Get-FileHash $concordPath -Algorithm SHA256).Hash.ToLowerInvariant()
+          if ($actualCoreSha -ne $expectedCoreSha) {
+            throw "concord.exe SHA-256 mismatch: expected=$expectedCoreSha actual=$actualCoreSha"
+          }
+
+          $mmdbPath = Join-Path $assetsDir "Country.mmdb"
+          Invoke-WebRequest -Uri "https://github.com/MetaCubeX/meta-rules-dat/releases/download/latest/country.mmdb" -OutFile $mmdbPath
+          if ((Get-Item $mmdbPath).Length -le 0) {
+            throw "Downloaded Country.mmdb is empty"
+          }
+
+          $geositePath = Join-Path $assetsDir "GeoSite.dat"
+          Invoke-WebRequest -Uri "https://github.com/MetaCubeX/meta-rules-dat/releases/download/latest/geosite.dat" -OutFile $geositePath
+          if ((Get-Item $geositePath).Length -le 0) {
+            throw "Downloaded GeoSite.dat is empty"
+          }
+
+          Write-Host "Verified runtime assets in $assetsDir (concord SHA-256=$actualCoreSha)"
+          "assets_dir=$assetsDir" >> $env:GITHUB_OUTPUT
+          "concord_sha256=$actualCoreSha" >> $env:GITHUB_OUTPUT
+
       - name: Build Windows portable binary via Tauri CLI
+        env:
+          TIDE07_CONCORD_SHA256: ${{ steps.assets.outputs.concord_sha256 }}
         run: pnpm tauri build --no-bundle
 
       - name: Verify PE metadata and embedded frontend assets
@@ -205,26 +239,34 @@ jobs:
           PRODUCT_NAME: ${{ steps.meta.outputs.product_name }}
           BIN_NAME: ${{ steps.meta.outputs.bin_name }}
           RELEASE_VERSION: ${{ steps.meta.outputs.version }}
+          ASSETS_DIR: ${{ steps.assets.outputs.assets_dir }}
+          CONCORD_SHA256: ${{ steps.assets.outputs.concord_sha256 }}
         run: |
           Add-Type -AssemblyName System.IO.Compression.FileSystem
 
           $productName = $env:PRODUCT_NAME
           $binName = $env:BIN_NAME
           $version = $env:RELEASE_VERSION
+          $assetsDir = $env:ASSETS_DIR
+          $expectedCoreSha = $env:CONCORD_SHA256
           $bundleName = "$productName-v$version-windows-x64-portable"
           $zipName = "$bundleName.zip"
           $outDir = Join-Path $PWD "release"
           $stageParent = Join-Path $env:RUNNER_TEMP "$($productName.ToLowerInvariant())-stage-$version"
           $stageDir = Join-Path $stageParent $bundleName
+          $stageBinDir = Join-Path $stageDir "bin"
           $verifyDir = Join-Path $env:RUNNER_TEMP "$($productName.ToLowerInvariant())-verify-$version"
           $exeSrc = Join-Path $PWD "src-tauri\target\release\$binName.exe"
           $zipPath = Join-Path $outDir $zipName
           $sumsPath = Join-Path $outDir "SHA256SUMS.txt"
 
           Remove-Item -Recurse -Force $stageParent, $verifyDir -ErrorAction SilentlyContinue
-          New-Item -ItemType Directory -Force -Path $outDir, $stageDir | Out-Null
+          New-Item -ItemType Directory -Force -Path $outDir, $stageDir, $stageBinDir | Out-Null
 
           Copy-Item $exeSrc (Join-Path $stageDir "$productName.exe")
+          Copy-Item (Join-Path $assetsDir "concord.exe") (Join-Path $stageBinDir "concord.exe")
+          Copy-Item (Join-Path $assetsDir "Country.mmdb") (Join-Path $stageBinDir "Country.mmdb")
+          Copy-Item (Join-Path $assetsDir "GeoSite.dat") (Join-Path $stageBinDir "GeoSite.dat")
           Copy-Item (Join-Path $PWD "LICENSE") (Join-Path $stageDir "LICENSE")
           Copy-Item (Join-Path $PWD "README.md") (Join-Path $stageDir "README.md")
 
@@ -253,6 +295,16 @@ jobs:
           $extExeHash = (Get-FileHash (Join-Path $verifyDir "$bundleName\$productName.exe") -Algorithm SHA256).Hash.ToLowerInvariant()
           if ($srcExeHash -ne $extExeHash) {
             throw "Extracted $productName.exe SHA-256 mismatch: src=$srcExeHash extracted=$extExeHash"
+          }
+          $extCoreHash = (Get-FileHash (Join-Path $verifyDir "$bundleName\bin\concord.exe") -Algorithm SHA256).Hash.ToLowerInvariant()
+          if ($extCoreHash -ne $expectedCoreSha) {
+            throw "Extracted bin/concord.exe SHA-256 mismatch: expected=$expectedCoreSha extracted=$extCoreHash"
+          }
+          foreach ($geo in @("Country.mmdb", "GeoSite.dat")) {
+            $geoPath = Join-Path $verifyDir "$bundleName\bin\$geo"
+            if (-not (Test-Path $geoPath) -or (Get-Item $geoPath).Length -le 0) {
+              throw "Extracted bin/$geo missing or empty"
+            }
           }
 
           $recorded = (Get-Content -Raw -Encoding UTF8 $sumsPath).Trim()
@@ -319,7 +371,7 @@ jobs:
             "- **文件名**：``$zipName``",
             "- **体积**：``$zipBytes`` bytes（约 $zipMiB MiB）",
             "- **SHA-256**：``$zipSha``",
-            "- **内含文件**：``$productName.exe``（PE ``$version``）、``LICENSE``、``README.md``",
+            "- **内含文件**：``$productName.exe``（PE ``$version``）、``bin/concord.exe``、``bin/Country.mmdb``、``bin/GeoSite.dat``、``LICENSE``、``README.md``",
             "",
             '```powershell',
             "Get-FileHash .\$zipName -Algorithm SHA256",

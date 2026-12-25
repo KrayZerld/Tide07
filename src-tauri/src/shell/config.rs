@@ -111,6 +111,9 @@ pub struct AppConfig {
     pub ui_scale: f64,
     #[serde(default)]
     pub window_geometry: Option<WindowGeometry>,
+    /// Persisted tunnel mode (`"rule"` | `"global"` | `"direct"`).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub proxy_mode: Option<String>,
 }
 
 impl Default for AppConfig {
@@ -119,6 +122,7 @@ impl Default for AppConfig {
             theme: ThemeMode::default(),
             ui_scale: default_ui_scale(),
             window_geometry: None,
+            proxy_mode: None,
         }
     }
 }
@@ -443,5 +447,25 @@ mod tests {
         let snapped: AppConfig =
             serde_json::from_str(r#"{"theme":"dark","uiScale":1.19}"#).expect("snapped");
         assert_eq!(snapped.ui_scale, 1.2);
+    }
+
+    #[test]
+    fn persists_proxy_mode_and_ignores_legacy_subscription_url() {
+        let dir = TempDir::new().expect("temp dir");
+        let legacy_path = dir.path().join("config.json");
+        fs::write(
+            &legacy_path,
+            r#"{"theme":"dark","subscriptionUrl":"https://secret.example.com/?token=abc","proxyMode":"global"}"#,
+        )
+        .expect("write legacy config");
+
+        let store = ConfigStore::load_from_dir(dir.path().to_path_buf());
+        let loaded = store.get();
+        assert_eq!(loaded.proxy_mode.as_deref(), Some("global"));
+
+        // Serialized IPC payload must never contain legacy subscriptionUrl credentials.
+        let serialized = serde_json::to_string(&loaded).expect("serialize AppConfig");
+        assert!(!serialized.contains("subscriptionUrl"));
+        assert!(!serialized.contains("secret.example.com"));
     }
 }

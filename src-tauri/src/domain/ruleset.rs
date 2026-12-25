@@ -1,0 +1,1086 @@
+use std::collections::{HashMap, HashSet};
+
+use yaml_rust2::{yaml::Hash, Yaml, YamlEmitter, YamlLoader};
+
+use crate::shell::error::{AppError, AppResult};
+
+pub const UNIFIED_PROXY_GROUP: &str = "PROXY";
+pub const UNIFIED_AUTO_GROUP: &str = "AUTO";
+
+const PREFERRED_COUNTRY_ORDER: &[&str] = &[
+    "HK", "TW", "JP", "SG", "US", "UK", "KR", "DE", "FR", "NL", "CA", "AU", "MO",
+];
+
+fn country_sort_key(code: &str) -> (usize, &str) {
+    let idx = PREFERRED_COUNTRY_ORDER
+        .iter()
+        .position(|&c| c == code)
+        .unwrap_or(PREFERRED_COUNTRY_ORDER.len());
+    (idx, code)
+}
+
+/// Built-in routing preset identifier (kept minimal for future remote-sync expansion).
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
+pub enum RulesetPreset {
+    #[default]
+    BuiltinV1,
+}
+
+/// Input subscription slice participating in aggregated Pool Mode.
+#[derive(Debug, Clone)]
+pub struct PoolSource {
+    pub id: String,
+    pub name: String,
+    pub admitted_yaml: String,
+}
+
+/// Output of multi-subscription pool synthesis.
+#[derive(Debug, Clone)]
+pub struct ComposedPool {
+    pub yaml: String,
+    /// Maps each normalized node name (`[SubName] HK 01`) to its owning `profile_id`.
+    pub node_owner_map: HashMap<String, String>,
+    /// Maps each normalized node name (`[SubName] HK 01`) to its original provider node name.
+    pub node_original_names: HashMap<String, String>,
+    /// Profile ID whose base settings (`dns`/`sniffer`/`hosts`) were embedded.
+    pub effective_base_profile_id: Option<String>,
+}
+
+/// Detects a standardized 2-letter ISO country/region code (`HK`, `TW`, `JP`, `SG`, `US`, `UK`, ...)
+/// from a raw Clash proxy node name. Returns `None` if no country/region can be recognized.
+pub fn detect_country_code(raw_name: &str) -> Option<&'static str> {
+    let trimmed = raw_name.trim();
+    if trimmed.is_empty() {
+        return None;
+    }
+    let lower = trimmed.to_ascii_lowercase();
+
+    // 1. Explicit Chinese & full English country/city names first
+    //    (takes precedence over flag emoji so e.g. `🇨🇳 Taiwan 01` maps to `TW`).
+    const SUBSTR_RULES: &[(&str, &[&str])] = &[
+        ("HK", &["香港", "hong kong", "hongkong", "kowloon"]),
+        (
+            "TW",
+            &[
+                "台湾", "台灣", "台北", "新北", "彰化", "高雄", "台中", "taiwan", "taipei",
+            ],
+        ),
+        ("MO", &["澳门", "澳門", "macao", "macau"]),
+        (
+            "JP",
+            &[
+                "日本",
+                "东京",
+                "東京",
+                "大阪",
+                "埼玉",
+                "名古屋",
+                "福冈",
+                "japan",
+                "tokyo",
+                "osaka",
+            ],
+        ),
+        ("SG", &["新加坡", "狮城", "獅城", "singapore"]),
+        (
+            "US",
+            &[
+                "美国",
+                "美國",
+                "美东",
+                "美西",
+                "洛杉矶",
+                "硅谷",
+                "圣何塞",
+                "西雅图",
+                "纽约",
+                "达拉斯",
+                "芝加哥",
+                "凤凰城",
+                "迈阿密",
+                "united states",
+                "america",
+                "los angeles",
+                "san jose",
+                "silicon valley",
+                "seattle",
+                "new york",
+                "dallas",
+                "chicago",
+                "phoenix",
+                "miami",
+                "ashburn",
+                "oregon",
+            ],
+        ),
+        (
+            "UK",
+            &[
+                "英国",
+                "英國",
+                "伦敦",
+                "倫敦",
+                "united kingdom",
+                "britain",
+                "london",
+                "manchester",
+            ],
+        ),
+        (
+            "KR",
+            &["韩国", "韓國", "首尔", "首爾", "春川", "korea", "seoul"],
+        ),
+        (
+            "DE",
+            &[
+                "德国",
+                "德國",
+                "法兰克福",
+                "法蘭克福",
+                "germany",
+                "frankfurt",
+                "berlin",
+            ],
+        ),
+        (
+            "FR",
+            &["法国", "法國", "巴黎", "france", "paris", "marseille"],
+        ),
+        (
+            "NL",
+            &[
+                "荷兰",
+                "荷蘭",
+                "阿姆斯特丹",
+                "netherlands",
+                "holland",
+                "amsterdam",
+            ],
+        ),
+        (
+            "CA",
+            &[
+                "加拿大",
+                "多伦多",
+                "温哥华",
+                "蒙特利尔",
+                "canada",
+                "toronto",
+                "vancouver",
+                "montreal",
+            ],
+        ),
+        (
+            "AU",
+            &[
+                "澳大利亚",
+                "澳大利亞",
+                "澳洲",
+                "悉尼",
+                "墨尔本",
+                "australia",
+                "sydney",
+                "melbourne",
+            ],
+        ),
+        (
+            "IN",
+            &[
+                "印度",
+                "孟买",
+                "新德里",
+                "班加罗尔",
+                "india",
+                "mumbai",
+                "delhi",
+                "bangalore",
+            ],
+        ),
+        (
+            "RU",
+            &["俄罗斯", "俄羅斯", "莫斯科", "圣彼得堡", "russia", "moscow"],
+        ),
+        (
+            "TR",
+            &["土耳其", "伊斯坦布尔", "turkey", "turkiye", "istanbul"],
+        ),
+        ("AR", &["阿根廷", "argentina", "buenos aires"]),
+        ("BR", &["巴西", "圣保罗", "brazil", "sao paulo"]),
+        ("VN", &["越南", "胡志明", "河内", "vietnam", "hanoi"]),
+        ("TH", &["泰国", "泰國", "曼谷", "thailand", "bangkok"]),
+        (
+            "MY",
+            &["马来西亚", "馬來西亞", "吉隆坡", "malaysia", "kuala lumpur"],
+        ),
+        (
+            "PH",
+            &["菲律宾", "菲律賓", "马尼拉", "philippines", "manila"],
+        ),
+        (
+            "ID",
+            &["印尼", "印度尼西亚", "雅加达", "indonesia", "jakarta"],
+        ),
+        ("CH", &["瑞士", "苏黎世", "switzerland", "zurich"]),
+        (
+            "IT",
+            &["意大利", "義大利", "米兰", "罗马", "italy", "milan", "rome"],
+        ),
+        ("ES", &["西班牙", "马德里", "spain", "madrid", "barcelona"]),
+        ("SE", &["瑞典", "斯德哥尔摩", "sweden", "stockholm"]),
+        ("IE", &["爱尔兰", "愛爾蘭", "都柏林", "ireland", "dublin"]),
+        ("AE", &["阿联酋", "阿聯酋", "迪拜", "dubai", "emirates"]),
+        ("PL", &["波兰", "波蘭", "华沙", "poland", "warsaw"]),
+        ("UA", &["乌克兰", "烏克蘭", "基辅", "ukraine", "kyiv"]),
+        (
+            "NZ",
+            &["新西兰", "新西蘭", "奥克兰", "new zealand", "auckland"],
+        ),
+        ("MX", &["墨西哥", "mexico"]),
+        (
+            "ZA",
+            &["南非", "约翰内斯堡", "south africa", "johannesburg"],
+        ),
+        ("FI", &["芬兰", "芬蘭", "赫尔辛基", "finland", "helsinki"]),
+        ("NO", &["挪威", "奥斯陆", "norway", "oslo"]),
+        ("DK", &["丹麦", "丹麥", "哥本哈根", "denmark", "copenhagen"]),
+        ("AT", &["奥地利", "奧地利", "维也纳", "austria", "vienna"]),
+        (
+            "BE",
+            &["比利时", "比利時", "布鲁塞尔", "belgium", "brussels"],
+        ),
+        ("CZ", &["捷克", "布拉格", "czech", "prague"]),
+        ("PT", &["葡萄牙", "里斯本", "portugal", "lisbon"]),
+        ("GR", &["希腊", "希臘", "雅典", "greece", "athens"]),
+        ("HU", &["匈牙利", "布达佩斯", "hungary", "budapest"]),
+        ("RO", &["罗马尼亚", "羅馬尼亞", "romania", "bucharest"]),
+        ("IL", &["以色列", "特拉维夫", "israel", "tel aviv"]),
+        ("NG", &["尼日利亚", "nigeria", "lagos"]),
+        ("PK", &["巴基斯坦", "pakistan"]),
+        ("KH", &["柬埔寨", "金边", "cambodia"]),
+        ("EG", &["埃及", "开罗", "egypt", "cairo"]),
+        ("CL", &["智利", "chile", "santiago"]),
+        ("CO", &["哥伦比亚", "colombia", "bogota"]),
+    ];
+
+    for &(code, keywords) in SUBSTR_RULES {
+        if keywords.iter().any(|kw| lower.contains(kw)) {
+            return Some(code);
+        }
+    }
+
+    // 2. Word-bounded 2/3-letter ASCII country codes (prevents matching `us` inside `russia`).
+    const CODE_TOKENS: &[(&str, &[&str])] = &[
+        ("HK", &["hk", "hkg"]),
+        ("TW", &["tw", "twn"]),
+        ("MO", &["mo", "mac"]),
+        ("JP", &["jp", "jpn"]),
+        ("SG", &["sg", "sgp"]),
+        ("US", &["us", "usa"]),
+        ("UK", &["uk", "gbr"]),
+        ("KR", &["kr", "kor"]),
+        ("DE", &["de", "deu"]),
+        ("FR", &["fr", "fra"]),
+        ("NL", &["nl", "nld"]),
+        ("CA", &["ca", "can"]),
+        ("AU", &["au", "aus"]),
+        ("IN", &["in", "ind"]),
+        ("RU", &["ru", "rus"]),
+        ("TR", &["tr", "tur"]),
+        ("AR", &["ar", "arg"]),
+        ("BR", &["br", "bra"]),
+        ("VN", &["vn", "vnm"]),
+        ("TH", &["th", "tha"]),
+        ("MY", &["my", "mys"]),
+        ("PH", &["ph", "phl"]),
+        ("ID", &["id", "idn"]),
+        ("CH", &["ch", "che"]),
+        ("IT", &["it", "ita"]),
+        ("ES", &["es", "esp"]),
+        ("SE", &["se", "swe"]),
+        ("IE", &["ie", "irl"]),
+        ("AE", &["ae", "uae"]),
+        ("PL", &["pl", "pol"]),
+        ("UA", &["ua", "ukr"]),
+        ("NZ", &["nz", "nzl"]),
+        ("MX", &["mx", "mex"]),
+        ("ZA", &["za", "zaf"]),
+        ("FI", &["fi", "fin"]),
+        ("NO", &["no", "nor"]),
+        ("DK", &["dk", "dnk"]),
+        ("AT", &["at", "aut"]),
+        ("BE", &["be", "bel"]),
+        ("CZ", &["cz", "cze"]),
+        ("PT", &["pt", "prt"]),
+        ("GR", &["gr", "grc"]),
+        ("HU", &["hu", "hun"]),
+        ("RO", &["ro", "rou"]),
+        ("IL", &["il", "isr"]),
+    ];
+
+    for &(code, tokens) in CODE_TOKENS {
+        if tokens.iter().any(|tok| contains_ascii_word(&lower, tok)) {
+            return Some(code);
+        }
+    }
+
+    // 3. Unicode Regional Indicator flag emoji pair (e.g. `🇭🇰` -> `HK`, `🇬🇧` -> `UK`).
+    if let Some(flag_code) = extract_flag_emoji_code(trimmed) {
+        return Some(flag_code);
+    }
+
+    None
+}
+
+fn contains_ascii_word(haystack: &str, needle: &str) -> bool {
+    let bytes = haystack.as_bytes();
+    let n_len = needle.len();
+    let mut start = 0;
+    while let Some(pos) = haystack[start..].find(needle) {
+        let abs = start + pos;
+        // Left must not be ASCII alphanumeric (avoids matching `100GB` or `russia`).
+        // Right may be a digit (allows `HK01`, `JP02`), just not an ASCII letter.
+        let left_ok = abs == 0 || !bytes[abs - 1].is_ascii_alphanumeric();
+        let right_idx = abs + n_len;
+        let right_ok = right_idx >= bytes.len() || !bytes[right_idx].is_ascii_alphabetic();
+        if left_ok && right_ok {
+            return true;
+        }
+        start = abs + 1;
+    }
+    false
+}
+
+fn extract_flag_emoji_code(s: &str) -> Option<&'static str> {
+    let chars: Vec<char> = s.chars().collect();
+    for pair in chars.windows(2) {
+        let a = pair[0] as u32;
+        let b = pair[1] as u32;
+        if (0x1F1E6..=0x1F1FF).contains(&a) && (0x1F1E6..=0x1F1FF).contains(&b) {
+            let c1 = ((a - 0x1F1E6) as u8 + b'A') as char;
+            let c2 = ((b - 0x1F1E6) as u8 + b'A') as char;
+            let mut buf = [0u8; 2];
+            buf[0] = c1 as u8;
+            buf[1] = c2 as u8;
+            let code = std::str::from_utf8(&buf).ok()?;
+            return match code {
+                "GB" => Some("UK"),
+                "CN" => None,
+                "HK" => Some("HK"),
+                "TW" => Some("TW"),
+                "MO" => Some("MO"),
+                "JP" => Some("JP"),
+                "SG" => Some("SG"),
+                "US" => Some("US"),
+                "UK" => Some("UK"),
+                "KR" => Some("KR"),
+                "DE" => Some("DE"),
+                "FR" => Some("FR"),
+                "NL" => Some("NL"),
+                "CA" => Some("CA"),
+                "AU" => Some("AU"),
+                "IN" => Some("IN"),
+                "RU" => Some("RU"),
+                "TR" => Some("TR"),
+                "AR" => Some("AR"),
+                "BR" => Some("BR"),
+                "VN" => Some("VN"),
+                "TH" => Some("TH"),
+                "MY" => Some("MY"),
+                "PH" => Some("PH"),
+                "ID" => Some("ID"),
+                "CH" => Some("CH"),
+                "IT" => Some("IT"),
+                "ES" => Some("ES"),
+                "SE" => Some("SE"),
+                "IE" => Some("IE"),
+                "AE" => Some("AE"),
+                "PL" => Some("PL"),
+                "UA" => Some("UA"),
+                "NZ" => Some("NZ"),
+                "MX" => Some("MX"),
+                "ZA" => Some("ZA"),
+                "FI" => Some("FI"),
+                "NO" => Some("NO"),
+                "DK" => Some("DK"),
+                "AT" => Some("AT"),
+                "BE" => Some("BE"),
+                "CZ" => Some("CZ"),
+                "PT" => Some("PT"),
+                "GR" => Some("GR"),
+                "HU" => Some("HU"),
+                "RO" => Some("RO"),
+                "IL" => Some("IL"),
+                "NG" => Some("NG"),
+                "PK" => Some("PK"),
+                "KH" => Some("KH"),
+                "EG" => Some("EG"),
+                "CL" => Some("CL"),
+                "CO" => Some("CO"),
+                _ => None,
+            };
+        }
+    }
+    None
+}
+
+/// Pure YAML AST composer aggregating all enabled subscriptions into Tide07's
+/// global node pool with standardized `[SubName] XX NN` naming + restrained
+/// `PROXY` / `AUTO` groups + offline Geo ruleset.
+///
+/// Nodes whose country/region cannot be recognized are filtered out.
+pub fn compose_pool_yaml(
+    sources: &[PoolSource],
+    preferred_base_profile_id: Option<&str>,
+    preset: RulesetPreset,
+) -> AppResult<ComposedPool> {
+    if sources.is_empty() {
+        return Err(AppError::InvalidInput(
+            "聚合模式下没有已启用的订阅，请先启用或新增订阅".to_string(),
+        ));
+    }
+
+    let mut parsed_sources: Vec<(&PoolSource, Hash)> = Vec::with_capacity(sources.len());
+    for src in sources {
+        let mut docs = YamlLoader::load_from_str(&src.admitted_yaml).map_err(|err| {
+            AppError::InvalidInput(format!("解析订阅「{}」YAML 失败: {err}", src.name))
+        })?;
+        let Some(Yaml::Hash(map)) = docs.drain(..).next() else {
+            return Err(AppError::InvalidInput(format!(
+                "订阅「{}」顶层必须是 YAML 映射对象",
+                src.name
+            )));
+        };
+        parsed_sources.push((src, map));
+    }
+
+    let mut aggregated_proxies: Vec<Yaml> = Vec::new();
+    let mut node_names: Vec<String> = Vec::new();
+    let mut node_owner_map: HashMap<String, String> = HashMap::new();
+    let mut node_original_names: HashMap<String, String> = HashMap::new();
+    let mut global_seen_lower: HashSet<String> = HashSet::new();
+    let mut contributed_servers_by_profile: HashMap<String, HashSet<String>> = HashMap::new();
+
+    for (src, map) in &parsed_sources {
+        let Some(proxies_vec) = get_key(map, "proxies").and_then(|v| v.as_vec()) else {
+            continue;
+        };
+        if proxies_vec.is_empty() {
+            continue;
+        }
+
+        let clean_prefix = sanitize_prefix(&src.name);
+        let mut country_counters: HashMap<&'static str, usize> = HashMap::new();
+        let mut local_rename_map: HashMap<String, String> = HashMap::new();
+        let mut local_entries: Vec<(&'static str, usize, Hash, String, String)> = Vec::new();
+
+        for item in proxies_vec {
+            let Some(node_map) = item.as_hash() else {
+                continue;
+            };
+            let Some(raw_name) = get_key(node_map, "name").and_then(|v| v.as_str()) else {
+                continue;
+            };
+            let trimmed = raw_name.trim();
+            if trimmed.is_empty() {
+                continue;
+            }
+
+            // Filter out nodes without a recognizable country/region.
+            let Some(country_code) = detect_country_code(trimmed) else {
+                continue;
+            };
+
+            let seq = country_counters.entry(country_code).or_insert(0);
+            *seq += 1;
+            let mut final_name = format!("[{clean_prefix}] {country_code} {:02}", *seq);
+            while !global_seen_lower.insert(final_name.to_ascii_lowercase()) {
+                *seq += 1;
+                final_name = format!("[{clean_prefix}] {country_code} {:02}", *seq);
+            }
+
+            local_rename_map
+                .entry(trimmed.to_string())
+                .or_insert_with(|| final_name.clone());
+            local_entries.push((
+                country_code,
+                *seq,
+                node_map.clone(),
+                final_name,
+                trimmed.to_string(),
+            ));
+        }
+
+        // Order within each subscription by preferred country order, then sequence number.
+        local_entries.sort_by(|a, b| {
+            country_sort_key(a.0)
+                .cmp(&country_sort_key(b.0))
+                .then_with(|| a.1.cmp(&b.1))
+        });
+
+        for (_, _, mut node_map, final_name, original_name) in local_entries {
+            if let Some(dialer) = get_key(&node_map, "dialer-proxy").and_then(|v| v.as_str()) {
+                let target = dialer.trim();
+                if !target.is_empty() {
+                    if let Some(mapped) = local_rename_map.get(target) {
+                        node_map.insert(
+                            Yaml::String("dialer-proxy".to_string()),
+                            Yaml::String(mapped.clone()),
+                        );
+                    } else {
+                        node_map.remove(&Yaml::String("dialer-proxy".to_string()));
+                    }
+                }
+            }
+
+            node_map.insert(
+                Yaml::String("name".to_string()),
+                Yaml::String(final_name.clone()),
+            );
+            if let Some(server) = get_key(&node_map, "server")
+                .and_then(|v| v.as_str())
+                .map(|s| s.trim().to_ascii_lowercase())
+                .filter(|s| !s.is_empty())
+            {
+                contributed_servers_by_profile
+                    .entry(src.id.clone())
+                    .or_default()
+                    .insert(server);
+            } else {
+                contributed_servers_by_profile
+                    .entry(src.id.clone())
+                    .or_default();
+            }
+            node_owner_map.insert(final_name.clone(), src.id.clone());
+            node_original_names.insert(final_name.clone(), original_name);
+            node_names.push(final_name);
+            aggregated_proxies.push(Yaml::Hash(node_map));
+        }
+    }
+
+    if aggregated_proxies.is_empty() {
+        return Err(AppError::InvalidInput(
+            "已启用的订阅中未匹配到可识别国家的代理节点（可关闭「聚合」模式使用原配置）"
+                .to_string(),
+        ));
+    }
+
+    // Pick base settings (`dns`, `sniffer`) from the selected node's source profile.
+    let base_entry = preferred_base_profile_id
+        .and_then(|pid| parsed_sources.iter().find(|(s, _)| s.id == pid))
+        .or_else(|| parsed_sources.first());
+    let effective_base_profile_id = base_entry.map(|(s, _)| s.id.clone());
+
+    let mut out = Hash::new();
+
+    // Host-owned safe listener defaults.
+    for port_key in [
+        "port",
+        "socks-port",
+        "redir-port",
+        "tproxy-port",
+        "mixed-port",
+    ] {
+        out.insert(Yaml::String(port_key.to_string()), Yaml::Integer(0));
+    }
+    out.insert(Yaml::String("allow-lan".to_string()), Yaml::Boolean(false));
+    out.insert(
+        Yaml::String("bind-address".to_string()),
+        Yaml::String("127.0.0.1".to_string()),
+    );
+
+    if let Some((_, base_map)) = base_entry {
+        let dns_yaml = match get_key(base_map, "dns") {
+            Some(Yaml::Hash(dns_map)) => sanitize_unified_dns(dns_map),
+            _ => build_default_fallback_dns(),
+        };
+        out.insert(Yaml::String("dns".to_string()), dns_yaml);
+
+        if let Some(sniffer) = get_key(base_map, "sniffer") {
+            if sniffer.as_hash().is_some() {
+                out.insert(Yaml::String("sniffer".to_string()), sniffer.clone());
+            }
+        }
+    } else {
+        out.insert(
+            Yaml::String("dns".to_string()),
+            build_default_fallback_dns(),
+        );
+    }
+
+    // Merge `hosts` across enabled subscriptions safely:
+    // - Base subscription keeps its full `hosts` map (and wins on conflicts).
+    // - Non-base subscriptions only contribute `hosts` if they actually contributed
+    //   nodes, and only for exact (non-wildcard) hostnames matching their contributed
+    //   node `server` domains or bounded CNAME targets thereof (prevents cross-profile
+    //   pollution of unrelated domains).
+    let mut merged_hosts = Hash::new();
+    for (src, map) in &parsed_sources {
+        if effective_base_profile_id.as_deref() == Some(src.id.as_str()) {
+            continue;
+        }
+        let Some(allowed_servers) = contributed_servers_by_profile.get(&src.id) else {
+            continue;
+        };
+        if allowed_servers.is_empty() {
+            continue;
+        }
+        if let Some(Yaml::Hash(h)) = get_key(map, "hosts") {
+            let mut allowed_hosts = allowed_servers.clone();
+            let mut frontier = allowed_servers.clone();
+            // Resolve up to 3 strict breadth-first hops of exact CNAME chains within
+            // the same subscription, independent of YAML key ordering.
+            for _ in 0..3 {
+                let mut next_frontier: HashSet<String> = HashSet::new();
+                for (k, v) in h {
+                    let Some(host_key) = k.as_str().map(|s| s.trim().to_ascii_lowercase()) else {
+                        continue;
+                    };
+                    if is_wildcard_host_key(&host_key) || !frontier.contains(&host_key) {
+                        continue;
+                    }
+                    if let Some(target) = v.as_str().map(|s| s.trim().to_ascii_lowercase()) {
+                        if !target.is_empty()
+                            && !is_wildcard_host_key(&target)
+                            && target.parse::<std::net::IpAddr>().is_err()
+                            && !allowed_hosts.contains(&target)
+                        {
+                            next_frontier.insert(target);
+                        }
+                    }
+                }
+                if next_frontier.is_empty() {
+                    break;
+                }
+                allowed_hosts.extend(next_frontier.iter().cloned());
+                frontier = next_frontier;
+            }
+            for (k, v) in h {
+                let Some(host_key) = k.as_str().map(|s| s.trim().to_ascii_lowercase()) else {
+                    continue;
+                };
+                if is_wildcard_host_key(&host_key) || !allowed_hosts.contains(&host_key) {
+                    continue;
+                }
+                merged_hosts.insert(k.clone(), v.clone());
+            }
+        }
+    }
+    if let Some((_, base_map)) = base_entry {
+        if let Some(Yaml::Hash(h)) = get_key(base_map, "hosts") {
+            for (k, v) in h {
+                merged_hosts.insert(k.clone(), v.clone());
+            }
+        }
+    }
+    if !merged_hosts.is_empty() {
+        out.insert(Yaml::String("hosts".to_string()), Yaml::Hash(merged_hosts));
+    }
+
+    out.insert(
+        Yaml::String("proxies".to_string()),
+        Yaml::Array(aggregated_proxies),
+    );
+    out.insert(
+        Yaml::String("proxy-groups".to_string()),
+        build_unified_proxy_groups(&node_names),
+    );
+    out.insert(
+        Yaml::String("rules".to_string()),
+        build_preset_rules(preset),
+    );
+
+    let mut yaml = String::new();
+    let mut emitter = YamlEmitter::new(&mut yaml);
+    emitter
+        .dump(&Yaml::Hash(out))
+        .map_err(|err| AppError::Internal(format!("序列化聚合节点池配置失败: {err}")))?;
+
+    Ok(ComposedPool {
+        yaml,
+        node_owner_map,
+        node_original_names,
+        effective_base_profile_id,
+    })
+}
+
+pub(crate) fn sanitize_prefix(name: &str) -> String {
+    let cleaned: String = name
+        .trim()
+        .replace(['[', ']'], "")
+        .chars()
+        .take(24)
+        .collect();
+    if cleaned.is_empty() {
+        "SUB".to_string()
+    } else {
+        cleaned
+    }
+}
+
+fn is_wildcard_host_key(host: &str) -> bool {
+    host.is_empty() || host.contains('*') || host.starts_with("+.") || host.starts_with('.')
+}
+
+fn sanitize_unified_dns(src_dns: &Hash) -> Yaml {
+    let mut dns = src_dns.clone();
+    for stripped in [
+        "listen",
+        "nameserver-policy",
+        "respect-rules",
+        "proxy-server-nameserver",
+        "fake-ip-filter",
+    ] {
+        dns.remove(&Yaml::String(stripped.to_string()));
+    }
+    Yaml::Hash(dns)
+}
+
+fn build_default_fallback_dns() -> Yaml {
+    let mut dns = Hash::new();
+    dns.insert(Yaml::String("enable".to_string()), Yaml::Boolean(true));
+    dns.insert(
+        Yaml::String("enhanced-mode".to_string()),
+        Yaml::String("redir-host".to_string()),
+    );
+    dns.insert(
+        Yaml::String("nameserver".to_string()),
+        Yaml::Array(vec![
+            Yaml::String("223.5.5.5".to_string()),
+            Yaml::String("119.29.29.29".to_string()),
+        ]),
+    );
+    Yaml::Hash(dns)
+}
+
+fn build_unified_proxy_groups(node_names: &[String]) -> Yaml {
+    let mut proxy_members = Vec::with_capacity(node_names.len() + 1);
+    proxy_members.push(Yaml::String(UNIFIED_AUTO_GROUP.to_string()));
+    for name in node_names {
+        proxy_members.push(Yaml::String(name.clone()));
+    }
+
+    let mut proxy_group = Hash::new();
+    proxy_group.insert(
+        Yaml::String("name".to_string()),
+        Yaml::String(UNIFIED_PROXY_GROUP.to_string()),
+    );
+    proxy_group.insert(
+        Yaml::String("type".to_string()),
+        Yaml::String("select".to_string()),
+    );
+    proxy_group.insert(
+        Yaml::String("proxies".to_string()),
+        Yaml::Array(proxy_members),
+    );
+
+    let auto_members: Vec<Yaml> = node_names.iter().map(|n| Yaml::String(n.clone())).collect();
+    let mut auto_group = Hash::new();
+    auto_group.insert(
+        Yaml::String("name".to_string()),
+        Yaml::String(UNIFIED_AUTO_GROUP.to_string()),
+    );
+    auto_group.insert(
+        Yaml::String("type".to_string()),
+        Yaml::String("url-test".to_string()),
+    );
+    auto_group.insert(
+        Yaml::String("url".to_string()),
+        Yaml::String("http://www.gstatic.com/generate_204".to_string()),
+    );
+    auto_group.insert(Yaml::String("interval".to_string()), Yaml::Integer(300));
+    auto_group.insert(Yaml::String("tolerance".to_string()), Yaml::Integer(50));
+    auto_group.insert(
+        Yaml::String("proxies".to_string()),
+        Yaml::Array(auto_members),
+    );
+
+    Yaml::Array(vec![Yaml::Hash(proxy_group), Yaml::Hash(auto_group)])
+}
+
+fn build_preset_rules(preset: RulesetPreset) -> Yaml {
+    match preset {
+        RulesetPreset::BuiltinV1 => Yaml::Array(vec![
+            Yaml::String("GEOSITE,private,DIRECT".to_string()),
+            Yaml::String("GEOIP,private,DIRECT,no-resolve".to_string()),
+            Yaml::String("GEOSITE,cn,DIRECT".to_string()),
+            Yaml::String("GEOIP,CN,DIRECT".to_string()),
+            Yaml::String(format!("MATCH,{UNIFIED_PROXY_GROUP}")),
+        ]),
+    }
+}
+
+fn get_key<'a>(map: &'a Hash, key: &str) -> Option<&'a Yaml> {
+    map.get(&Yaml::String(key.to_string()))
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    const SUB_A: &str = r#"
+dns:
+  enable: true
+  listen: 0.0.0.0:53
+  nameserver:
+    - 1.1.1.1
+proxies:
+  - name: "🇭🇰 香港Y01 | IEPL"
+    type: ss
+    server: 1.1.1.1
+    port: 443
+    cipher: aes-128-gcm
+    password: a
+  - name: "❇️白羊座-A(通用)"
+    type: ss
+    server: 1.1.1.2
+    port: 443
+    cipher: aes-128-gcm
+    password: a
+  - name: "🇨🇳 Taiwan 01"
+    type: ss
+    server: 1.1.1.3
+    port: 443
+    cipher: aes-128-gcm
+    password: a
+"#;
+
+    const SUB_B: &str = r#"
+dns:
+  enable: true
+  nameserver:
+    - 8.8.8.8
+proxies:
+  - name: "🇭🇰 Hong Kong 01"
+    type: ss
+    server: 2.2.2.2
+    port: 443
+    cipher: aes-128-gcm
+    password: b
+  - name: "🇭🇰 Hong Kong 02"
+    type: ss
+    server: 2.2.2.3
+    port: 443
+    cipher: aes-128-gcm
+    password: b
+"#;
+
+    #[test]
+    fn normalizes_names_to_sub_country_seq_and_filters_unrecognized_nodes() {
+        assert_eq!(detect_country_code("🇨🇳 Taiwan 01"), Some("TW"));
+        assert_eq!(detect_country_code("🇬🇧英国-AI(流量)"), Some("UK"));
+        assert_eq!(detect_country_code("🇯🇵 日本Y05 | 下载专用"), Some("JP"));
+        assert_eq!(detect_country_code("❇️白羊座-A(通用)"), None);
+        assert_eq!(detect_country_code("剩余流量: 100GB"), None);
+
+        let sources = vec![
+            PoolSource {
+                id: "p-a".into(),
+                name: "Alpha".into(),
+                admitted_yaml: SUB_A.into(),
+            },
+            PoolSource {
+                id: "p-b".into(),
+                name: "Beta".into(),
+                admitted_yaml: SUB_B.into(),
+            },
+        ];
+
+        let composed = compose_pool_yaml(&sources, Some("p-b"), RulesetPreset::BuiltinV1).unwrap();
+        assert_eq!(composed.effective_base_profile_id.as_deref(), Some("p-b"));
+        assert_eq!(composed.node_owner_map.len(), 4);
+        assert_eq!(
+            composed
+                .node_owner_map
+                .get("[Alpha] HK 01")
+                .map(String::as_str),
+            Some("p-a")
+        );
+        assert_eq!(
+            composed
+                .node_original_names
+                .get("[Alpha] HK 01")
+                .map(String::as_str),
+            Some("🇭🇰 香港Y01 | IEPL")
+        );
+        assert_eq!(
+            composed
+                .node_owner_map
+                .get("[Alpha] TW 01")
+                .map(String::as_str),
+            Some("p-a")
+        );
+        assert_eq!(
+            composed
+                .node_owner_map
+                .get("[Beta] HK 01")
+                .map(String::as_str),
+            Some("p-b")
+        );
+        assert_eq!(
+            composed
+                .node_owner_map
+                .get("[Beta] HK 02")
+                .map(String::as_str),
+            Some("p-b")
+        );
+
+        let doc = &YamlLoader::load_from_str(&composed.yaml).unwrap()[0];
+        let map = doc.as_hash().unwrap();
+        let dns = get_key(map, "dns").unwrap().as_hash().unwrap();
+        let ns = get_key(dns, "nameserver").unwrap().as_vec().unwrap();
+        assert_eq!(ns[0].as_str(), Some("8.8.8.8"));
+        assert!(get_key(dns, "listen").is_none());
+    }
+
+    #[test]
+    fn restricts_non_base_hosts_to_contributed_node_servers_and_cname_targets() {
+        let base_yaml = r#"
+hosts:
+  base.internal: 10.0.0.1
+proxies:
+  - name: "🇭🇰 HK Base"
+    type: ss
+    server: hk.base.test
+    port: 443
+"#;
+        let peer_yaml = r#"
+hosts:
+  jp.peer.test: cname.peer.test
+  cname.peer.test: 203.0.113.10
+  unrelated.example.com: 1.2.3.4
+  "*.wildcard.example.com": 1.2.3.5
+proxies:
+  - name: "🇯🇵 JP Peer"
+    type: ss
+    server: jp.peer.test
+    port: 443
+"#;
+        let empty_contributor_yaml = r#"
+hosts:
+  ghost.example.com: 9.9.9.9
+proxies:
+  - name: "剩余流量: 100GB"
+    type: ss
+    server: ghost.example.com
+    port: 443
+"#;
+
+        let sources = vec![
+            PoolSource {
+                id: "p-base".into(),
+                name: "Base".into(),
+                admitted_yaml: base_yaml.into(),
+            },
+            PoolSource {
+                id: "p-peer".into(),
+                name: "Peer".into(),
+                admitted_yaml: peer_yaml.into(),
+            },
+            PoolSource {
+                id: "p-empty".into(),
+                name: "Empty".into(),
+                admitted_yaml: empty_contributor_yaml.into(),
+            },
+        ];
+
+        let composed =
+            compose_pool_yaml(&sources, Some("p-base"), RulesetPreset::BuiltinV1).unwrap();
+        let doc = &YamlLoader::load_from_str(&composed.yaml).unwrap()[0];
+        let map = doc.as_hash().unwrap();
+        let hosts = get_key(map, "hosts").unwrap().as_hash().unwrap();
+
+        // Base hosts preserved.
+        assert_eq!(
+            get_key(hosts, "base.internal").and_then(|v| v.as_str()),
+            Some("10.0.0.1")
+        );
+        // Peer contributed node server + its CNAME target are allowed.
+        assert_eq!(
+            get_key(hosts, "jp.peer.test").and_then(|v| v.as_str()),
+            Some("cname.peer.test")
+        );
+        assert_eq!(
+            get_key(hosts, "cname.peer.test").and_then(|v| v.as_str()),
+            Some("203.0.113.10")
+        );
+        // Unrelated domain, wildcard, and zero-node profile hosts are rejected.
+        assert!(get_key(hosts, "unrelated.example.com").is_none());
+        assert!(get_key(hosts, "*.wildcard.example.com").is_none());
+        assert!(get_key(hosts, "ghost.example.com").is_none());
+    }
+
+    #[test]
+    fn enforces_strict_three_hop_cname_limit_regardless_of_key_order_or_cycles() {
+        let base_yaml = r#"
+proxies:
+  - name: "🇭🇰 HK Base"
+    type: ss
+    server: hk.base.test
+    port: 443
+"#;
+        // Forward 4-hop chain (a -> b -> c -> d -> e) + reverse 3-hop chain + cycle.
+        let peer_yaml = r#"
+hosts:
+  a.peer.test: b.peer.test
+  b.peer.test: c.peer.test
+  c.peer.test: d.peer.test
+  d.peer.test: e.peer.test
+  e.peer.test: 203.0.113.50
+  r3.peer.test: 203.0.113.60
+  r2.peer.test: r3.peer.test
+  r1.peer.test: r2.peer.test
+  r0.peer.test: r1.peer.test
+  cyc1.peer.test: cyc2.peer.test
+  cyc2.peer.test: cyc1.peer.test
+proxies:
+  - name: "🇯🇵 JP Forward"
+    type: ss
+    server: a.peer.test
+    port: 443
+  - name: "🇸🇬 SG Reverse"
+    type: ss
+    server: r0.peer.test
+    port: 443
+  - name: "🇺🇸 US Cycle"
+    type: ss
+    server: cyc1.peer.test
+    port: 443
+"#;
+
+        let sources = vec![
+            PoolSource {
+                id: "p-base".into(),
+                name: "Base".into(),
+                admitted_yaml: base_yaml.into(),
+            },
+            PoolSource {
+                id: "p-peer".into(),
+                name: "Peer".into(),
+                admitted_yaml: peer_yaml.into(),
+            },
+        ];
+
+        let composed =
+            compose_pool_yaml(&sources, Some("p-base"), RulesetPreset::BuiltinV1).unwrap();
+        let doc = &YamlLoader::load_from_str(&composed.yaml).unwrap()[0];
+        let map = doc.as_hash().unwrap();
+        let hosts = get_key(map, "hosts").unwrap().as_hash().unwrap();
+
+        // Forward chain: hop 0 (a), hop 1 (b), hop 2 (c), hop 3 (d) admitted; hop 4 (e) rejected.
+        assert!(get_key(hosts, "a.peer.test").is_some());
+        assert!(get_key(hosts, "b.peer.test").is_some());
+        assert!(get_key(hosts, "c.peer.test").is_some());
+        assert!(get_key(hosts, "d.peer.test").is_some());
+        assert!(get_key(hosts, "e.peer.test").is_none());
+
+        // Reverse-ordered 3-hop chain: all 3 hops admitted.
+        assert!(get_key(hosts, "r0.peer.test").is_some());
+        assert!(get_key(hosts, "r1.peer.test").is_some());
+        assert!(get_key(hosts, "r2.peer.test").is_some());
+        assert!(get_key(hosts, "r3.peer.test").is_some());
+
+        // Cyclic chain terminates cleanly and admits cycle members.
+        assert!(get_key(hosts, "cyc1.peer.test").is_some());
+        assert!(get_key(hosts, "cyc2.peer.test").is_some());
+    }
+}

@@ -231,6 +231,7 @@ pub fn attach_headless_close_handler(
             if !lifecycle.is_quitting() {
                 if let Some(state) = win_clone.app_handle().try_state::<AppState>() {
                     state.controller.stop_traffic_watch();
+                    state.controller.stop_log_watch();
                 }
                 if win_clone.app_handle().webview_windows().len() <= 1 {
                     lifecycle.mark_headless_destroy();

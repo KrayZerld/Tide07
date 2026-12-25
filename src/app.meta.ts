@@ -34,6 +34,6 @@ export const APP_META: AppMeta = {
   authors: "KrayZerld & Geminyan & Whispyrm",
   homepage: "https://krayzerld.github.io/",
   email: "Kray7erld@gmail.com",
-  surfacePreset: "dual",
+  surfacePreset: "darkroom",
   version: typeof __APP_VERSION__ !== "undefined" ? __APP_VERSION__ : "0.1.0",
 };

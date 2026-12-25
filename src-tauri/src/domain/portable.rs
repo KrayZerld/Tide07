@@ -12,13 +12,20 @@ use crate::shell::error::{AppError, AppResult};
 pub struct PortablePaths {
     pub app_dir: PathBuf,
     pub concord_bin: PathBuf,
+    pub mmdb_seed: PathBuf,
+    pub geosite_seed: PathBuf,
     pub data_dir: PathBuf,
+    pub profiles_index_file: PathBuf,
     pub webview2_dir: PathBuf,
     pub recovery_dir: PathBuf,
     pub proxy_backup_file: PathBuf,
     pub concord_home: PathBuf,
+    pub concord_mmdb: PathBuf,
+    pub concord_geosite: PathBuf,
     pub profiles_dir: PathBuf,
     pub staging_dir: PathBuf,
+    pub active_effective_file: PathBuf,
+    pub candidate_effective_file: PathBuf,
 }
 
 impl PortablePaths {
@@ -40,25 +47,40 @@ impl PortablePaths {
         } else {
             "concord"
         };
-        let concord_bin = app_dir.join("bin").join(bin_name);
+        let bin_dir = app_dir.join("bin");
+        let concord_bin = bin_dir.join(bin_name);
+        let mmdb_seed = bin_dir.join("Country.mmdb");
+        let geosite_seed = bin_dir.join("GeoSite.dat");
         let data_dir = app_dir.join("data");
+        let profiles_index_file = data_dir.join("profiles.json");
         let webview2_dir = data_dir.join("webview2");
         let recovery_dir = data_dir.join("recovery");
         let proxy_backup_file = recovery_dir.join("proxy_backup.json");
         let concord_home = data_dir.join("concord-home");
+        let concord_mmdb = concord_home.join("Country.mmdb");
+        let concord_geosite = concord_home.join("GeoSite.dat");
         let profiles_dir = concord_home.join("profiles");
         let staging_dir = concord_home.join("staging");
+        let active_effective_file = staging_dir.join("active.yaml");
+        let candidate_effective_file = staging_dir.join("candidate.yaml");
 
         Self {
             app_dir,
             concord_bin,
+            mmdb_seed,
+            geosite_seed,
             data_dir,
+            profiles_index_file,
             webview2_dir,
             recovery_dir,
             proxy_backup_file,
             concord_home,
+            concord_mmdb,
+            concord_geosite,
             profiles_dir,
             staging_dir,
+            active_effective_file,
+            candidate_effective_file,
         }
     }
 
@@ -95,6 +117,48 @@ impl PortablePaths {
         let _ = fs::remove_file(&probe);
         Ok(())
     }
+
+    /// Seeds `<AppDir>/data/concord-home/{Country.mmdb,GeoSite.dat}` from `<AppDir>/bin/`
+    /// when missing or zero-length so offline/firewalled cold starts never stall.
+    pub fn seed_geo_assets(&self) -> AppResult<usize> {
+        let mut seeded = 0usize;
+        for (seed, target, label) in [
+            (&self.mmdb_seed, &self.concord_mmdb, "Country.mmdb"),
+            (&self.geosite_seed, &self.concord_geosite, "GeoSite.dat"),
+        ] {
+            if is_non_empty_file(target) || !is_non_empty_file(seed) {
+                continue;
+            }
+            let tmp = target.with_extension(format!("tmp-{}", std::process::id()));
+            fs::copy(seed, &tmp).map_err(|err| {
+                let _ = fs::remove_file(&tmp);
+                AppError::Portable(format!("拷贝离线 {label} 失败: {err}"))
+            })?;
+            if target.exists() {
+                let _ = fs::remove_file(target);
+            }
+            if let Err(err) = fs::rename(&tmp, target) {
+                let _ = fs::remove_file(&tmp);
+                return Err(AppError::Portable(format!("写入离线 {label} 失败: {err}")));
+            }
+            seeded += 1;
+        }
+        Ok(seeded)
+    }
+
+    pub fn has_valid_mmdb(&self) -> bool {
+        is_non_empty_file(&self.concord_mmdb)
+    }
+
+    pub fn has_valid_geosite(&self) -> bool {
+        is_non_empty_file(&self.concord_geosite)
+    }
+}
+
+fn is_non_empty_file(path: &Path) -> bool {
+    fs::metadata(path)
+        .map(|m| m.is_file() && m.len() > 0)
+        .unwrap_or(false)
 }
 
 #[cfg(test)]
@@ -119,5 +183,18 @@ mod tests {
             paths.proxy_backup_file,
             paths.recovery_dir.join("proxy_backup.json")
         );
+
+        fs::create_dir_all(paths.mmdb_seed.parent().unwrap()).unwrap();
+        fs::write(&paths.mmdb_seed, b"mmdb-seed").unwrap();
+        fs::write(&paths.geosite_seed, b"geosite-seed").unwrap();
+        assert_eq!(paths.seed_geo_assets().unwrap(), 2);
+        assert_eq!(fs::read(&paths.concord_mmdb).unwrap(), b"mmdb-seed");
+        assert_eq!(fs::read(&paths.concord_geosite).unwrap(), b"geosite-seed");
+        // Idempotent: second call is a no-op once targets exist and are non-empty.
+        assert_eq!(paths.seed_geo_assets().unwrap(), 0);
+        // Zero-length corrupted target is repaired automatically from seed.
+        fs::write(&paths.concord_geosite, b"").unwrap();
+        assert_eq!(paths.seed_geo_assets().unwrap(), 1);
+        assert_eq!(fs::read(&paths.concord_geosite).unwrap(), b"geosite-seed");
     }
 }

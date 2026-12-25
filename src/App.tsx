@@ -1,33 +1,48 @@
 import { useEffect, useMemo } from "react";
-import { Info, Link2, Monitor, Moon, Sun } from "lucide-react";
-import { APP_META } from "./app.meta";
-import { TideTitleBar } from "./features/tide/TideTitleBar";
-import { TideWorkspace } from "./features/tide/TideWorkspace";
 import {
-  ColophonModal,
+  Activity,
+  Info,
+  Link2,
+  Power,
+  RefreshCw,
+  ScrollText,
+  Server,
+  Settings,
+} from "lucide-react";
+import { APP_META } from "./app.meta";
+import { ConsoleChannel } from "./features/tide/ConsoleChannel";
+import { LogsChannel } from "./features/tide/LogsChannel";
+import { ProfilesChannel } from "./features/tide/ProfilesChannel";
+import { ProxiesChannel } from "./features/tide/ProxiesChannel";
+import { SettingsChannel } from "./features/tide/SettingsChannel";
+import { PRIMARY_CHANNELS, TideMasthead } from "./features/tide/TideMasthead";
+import {
+  ColophonPage,
   CommandPalette,
   ToastViewport,
   TooltipLayer,
+  useGlobalShortcuts,
   useThemeSync,
   type CommandPaletteItem,
 } from "./shell";
 import { useAppStore } from "./store/useAppStore";
 
 export function App() {
-  const themeMode = useAppStore((s) => s.themeMode);
-  const resolvedTheme = useAppStore((s) => s.resolvedTheme);
+  const channel = useAppStore((s) => s.channel);
   const commandPaletteOpen = useAppStore((s) => s.commandPaletteOpen);
-  const aboutOpen = useAppStore((s) => s.aboutOpen);
+  const controller = useAppStore((s) => s.controller);
 
   const bootstrap = useAppStore((s) => s.bootstrap);
   const bindBackendEvents = useAppStore((s) => s.bindBackendEvents);
-  const setResolvedTheme = useAppStore((s) => s.setResolvedTheme);
-  const setThemeMode = useAppStore((s) => s.setThemeMode);
+  const navigate = useAppStore((s) => s.navigate);
+  const goBack = useAppStore((s) => s.goBack);
+  const goForward = useAppStore((s) => s.goForward);
   const setCommandPaletteOpen = useAppStore((s) => s.setCommandPaletteOpen);
-  const setAboutOpen = useAppStore((s) => s.setAboutOpen);
-  const setImportModalOpen = useAppStore((s) => s.setImportModalOpen);
+  const toggleConnection = useAppStore((s) => s.toggleConnection);
+  const refreshSubscription = useAppStore((s) => s.refreshSubscription);
 
-  useThemeSync(themeMode, setResolvedTheme);
+  // Enforce permanent Darkroom surface preset (like Lumi33 / Aria01)
+  useThemeSync("dark");
 
   useEffect(() => {
     void bootstrap();
@@ -46,88 +61,111 @@ export function App() {
     };
   }, [bootstrap, bindBackendEvents]);
 
-  useEffect(() => {
-    const onKeyDown = (e: KeyboardEvent) => {
-      const mod = e.ctrlKey || e.metaKey;
-      if (
-        mod &&
-        !e.altKey &&
-        !e.shiftKey &&
-        !e.repeat &&
-        !e.isComposing &&
-        e.key.toLowerCase() === "k"
-      ) {
-        e.preventDefault();
-        setCommandPaletteOpen(!useAppStore.getState().commandPaletteOpen);
-      }
-    };
-    window.addEventListener("keydown", onKeyDown);
-    return () => window.removeEventListener("keydown", onKeyDown);
-  }, [setCommandPaletteOpen]);
+  useGlobalShortcuts({
+    onCommandPalette: () =>
+      setCommandPaletteOpen(!useAppStore.getState().commandPaletteOpen),
+    onSettings: () => navigate("settings"),
+    onChannelIndex: (idx) => {
+      const target = PRIMARY_CHANNELS[idx];
+      if (target) navigate(target.id);
+    },
+    channelCount: PRIMARY_CHANNELS.length,
+    onBack: goBack,
+    onForward: goForward,
+  });
+
+  const isRunning = controller?.engineState === "running";
 
   const commandItems = useMemo<CommandPaletteItem[]>(() => {
-    const list: CommandPaletteItem[] = [
+    return [
       {
-        id: "import-sub",
-        group: "订阅",
-        label: "导入或更换订阅链接",
-        keywords: "subscription import yaml 订阅",
+        id: "nav-console",
+        group: "频道导航",
+        label: "01 CONSOLE · 控制台",
+        shortcut: "Ctrl+1",
+        icon: <Activity className="w-3.5 h-3.5" />,
+        run: () => navigate("console"),
+      },
+      {
+        id: "nav-proxies",
+        group: "频道导航",
+        label: "02 PROXIES · 代理节点",
+        shortcut: "Ctrl+2",
+        icon: <Server className="w-3.5 h-3.5" />,
+        run: () => navigate("proxies"),
+      },
+      {
+        id: "nav-profiles",
+        group: "频道导航",
+        label: "03 PROFILES · 订阅配置",
+        shortcut: "Ctrl+3",
         icon: <Link2 className="w-3.5 h-3.5" />,
-        run: () => setImportModalOpen(true),
+        run: () => navigate("profiles"),
       },
       {
-        id: "theme-system",
-        group: "外观与窗口",
-        label: "主题：跟随系统",
-        sublabel:
-          themeMode === "system"
-            ? `当前启用（解析为${resolvedTheme === "dark" ? "深色" : "浅色"}）`
-            : "自动同步操作系统浅色 / 深色偏好",
-        keywords: "theme system auto 跟随系统",
-        icon: <Monitor className="w-3.5 h-3.5" />,
-        run: () => setThemeMode("system"),
+        id: "nav-logs",
+        group: "频道导航",
+        label: "04 LOGS · 运行日志",
+        shortcut: "Ctrl+4",
+        icon: <ScrollText className="w-3.5 h-3.5" />,
+        run: () => navigate("logs"),
       },
       {
-        id: "theme-light",
-        group: "外观与窗口",
-        label: "主题：浅色模式",
-        sublabel: themeMode === "light" ? "当前启用" : "固定中性纸白浅色画布",
-        keywords: "theme light 浅色",
-        icon: <Sun className="w-3.5 h-3.5" />,
-        run: () => setThemeMode("light"),
+        id: "act-toggle-proxy",
+        group: "快捷操作",
+        label: isRunning ? "断开代理并恢复系统设置" : "连接代理并接管系统代理",
+        icon: <Power className="w-3.5 h-3.5" />,
+        run: () => {
+          void toggleConnection();
+        },
       },
       {
-        id: "theme-dark",
-        group: "外观与窗口",
-        label: "主题：深色模式",
-        sublabel: themeMode === "dark" ? "当前启用" : "固定工业深炭暗色画布",
-        keywords: "theme dark 深色 暗色",
-        icon: <Moon className="w-3.5 h-3.5" />,
-        run: () => setThemeMode("dark"),
+        id: "act-refresh-sub",
+        group: "快捷操作",
+        label: "刷新当前已保存订阅",
+        icon: <RefreshCw className="w-3.5 h-3.5" />,
+        run: () => {
+          navigate("profiles");
+          void refreshSubscription();
+        },
       },
       {
-        id: "open-about",
-        group: "关于",
-        label: `关于 ${APP_META.name}（Colophon）`,
-        keywords: "about colophon version",
+        id: "sys-settings",
+        group: "系统",
+        label: "设置 · Portable Storage",
+        shortcut: "Ctrl+,",
+        icon: <Settings className="w-3.5 h-3.5" />,
+        run: () => navigate("settings"),
+      },
+      {
+        id: "sys-about",
+        group: "系统",
+        label: `关于 ${APP_META.brandWord} / ${APP_META.code}（Colophon）`,
         icon: <Info className="w-3.5 h-3.5" />,
-        run: () => setAboutOpen(true),
+        run: () => navigate("about"),
       },
     ];
-    return list;
-  }, [resolvedTheme, setAboutOpen, setImportModalOpen, setThemeMode, themeMode]);
+  }, [isRunning, navigate, refreshSubscription, toggleConnection]);
 
   return (
     <div className="w-screen h-screen flex flex-col overflow-hidden bg-[var(--swiss-bg)] text-[var(--swiss-ink)] border border-[var(--swiss-rule)]">
-      <TideTitleBar />
-      <TideWorkspace />
+      <TideMasthead />
+
+      {/* Full-Canvas No-Bottom-Bar Darkroom Stage */}
+      <main className="flex-1 min-h-0 overflow-hidden">
+        {channel === "console" && <ConsoleChannel />}
+        {channel === "proxies" && <ProxiesChannel />}
+        {channel === "profiles" && <ProfilesChannel />}
+        {channel === "logs" && <LogsChannel />}
+        {channel === "settings" && <SettingsChannel />}
+        {channel === "about" && <ColophonPage />}
+      </main>
 
       <CommandPalette
         open={commandPaletteOpen}
         onClose={() => setCommandPaletteOpen(false)}
         items={commandItems}
       />
-      <ColophonModal open={aboutOpen} onClose={() => setAboutOpen(false)} />
       <ToastViewport bottomClassName="bottom-4" />
       <TooltipLayer />
     </div>

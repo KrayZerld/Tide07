@@ -14,6 +14,7 @@ use tracing_subscriber::EnvFilter;
 use crate::commands::AppState;
 use crate::domain::controller::TideController;
 use crate::domain::portable::PortablePaths;
+use crate::domain::profiles::ProfileStore;
 use crate::domain::single_instance::UserInstanceGuard;
 use crate::shell::config::ConfigStore;
 #[cfg(desktop)]
@@ -111,14 +112,34 @@ pub fn run() {
             paths
                 .ensure_writable_dirs()
                 .unwrap_or_else(|err| startup_failed(err));
+            match paths.seed_geo_assets() {
+                Ok(n) if n > 0 => {
+                    tracing::info!(
+                        count = n,
+                        "seeded offline Geo assets from bin/ into concord-home/"
+                    )
+                }
+                Ok(_) => {}
+                Err(err) => tracing::warn!(%err, "failed to seed offline Geo assets"),
+            }
 
             let config = Arc::new(ConfigStore::load_from_dir(paths.data_dir.clone()));
+            let profiles = Arc::new(ProfileStore::load(
+                paths.profiles_index_file.clone(),
+                paths.profiles_dir.clone(),
+            ));
             let pinned_core_sha256 = option_env!("TIDE07_CONCORD_SHA256")
                 .map(str::trim)
                 .filter(|s| !s.is_empty())
                 .map(str::to_string);
-            let controller = Arc::new(TideController::new(paths.clone(), pinned_core_sha256));
+            let controller = Arc::new(TideController::new(
+                paths.clone(),
+                config.clone(),
+                profiles,
+                pinned_core_sha256,
+            ));
             controller.recover_stale_proxy_on_boot();
+            TideController::spawn_auto_refresh_loop(controller.clone(), app.handle().clone());
 
             app.manage(AppState {
                 config: config.clone(),
@@ -164,6 +185,14 @@ pub fn run() {
             commands::get_runtime_summary,
             commands::get_controller_state,
             commands::import_subscription,
+            commands::refresh_subscription,
+            commands::refresh_profile,
+            commands::switch_profile,
+            commands::rename_profile,
+            commands::delete_profile,
+            commands::set_pool_mode,
+            commands::set_profile_pool_enabled,
+            commands::set_auto_refresh,
             commands::connect_proxy,
             commands::disconnect_proxy,
             commands::set_proxy_mode,
@@ -171,6 +200,8 @@ pub fn run() {
             commands::select_proxy_node,
             commands::start_traffic_watch,
             commands::stop_traffic_watch,
+            commands::start_log_watch,
+            commands::stop_log_watch,
             commands::start_delay_test,
             commands::cancel_delay_test,
         ])

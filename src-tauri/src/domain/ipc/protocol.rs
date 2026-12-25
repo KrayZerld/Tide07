@@ -137,6 +137,17 @@ pub struct TrafficWatchParams {
 
 #[derive(Debug, Clone, Default, Serialize, Deserialize, PartialEq, Eq)]
 #[serde(rename_all = "camelCase")]
+pub struct LogWatchParams {
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub level: Option<String>,
+    #[serde(default)]
+    pub ignore_log_level: bool,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub credit: Option<u32>,
+}
+
+#[derive(Debug, Clone, Default, Serialize, Deserialize, PartialEq, Eq)]
+#[serde(rename_all = "camelCase")]
 pub struct EventsWatchParams {
     #[serde(default)]
     pub delays: bool,

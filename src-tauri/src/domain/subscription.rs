@@ -4,6 +4,7 @@ use std::path::{Path, PathBuf};
 use std::time::Duration;
 
 use futures_util::StreamExt;
+use serde::{Deserialize, Serialize};
 use yaml_rust2::{Yaml, YamlEmitter, YamlLoader};
 
 use crate::shell::error::{AppError, AppResult};
@@ -13,10 +14,125 @@ pub const MAX_SUBSCRIPTION_BYTES: usize = 16 * 1024 * 1024;
 const FETCH_TIMEOUT: Duration = Duration::from_secs(15);
 /// Identifies as Clash Meta so mainstream subscription APIs (V2Board/SSPanel/etc.)
 /// return full Clash YAML instead of raw Base64 node lists.
-const SUBSCRIPTION_USER_AGENT: &str = "clash.meta/1.19.33 Tide07/0.1.0";
+const SUBSCRIPTION_USER_AGENT: &str = "clash.meta/1.19.33 Tide07/0.2.0";
 
 pub const CANDIDATE_FILE_NAME: &str = "candidate.yaml";
 pub const LAST_KNOWN_GOOD_FILE_NAME: &str = "last_known_good.yaml";
+
+/// Parsed standard `subscription-userinfo` HTTP response header.
+#[derive(Debug, Clone, Default, Serialize, Deserialize, PartialEq, Eq)]
+#[serde(rename_all = "camelCase")]
+pub struct SubscriptionUserInfo {
+    #[serde(default)]
+    pub upload: u64,
+    #[serde(default)]
+    pub download: u64,
+    #[serde(default)]
+    pub total: u64,
+    /// Unix timestamp in seconds (`None` or `0` means no expiration).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub expire: Option<u64>,
+}
+
+/// Result of downloading a Clash YAML subscription along with optional
+/// provider metadata extracted from HTTP response headers.
+#[derive(Debug, Clone)]
+pub struct FetchedSubscription {
+    pub bytes: Vec<u8>,
+    pub user_info: Option<SubscriptionUserInfo>,
+    pub suggested_name: Option<String>,
+}
+
+/// Parses `subscription-userinfo: upload=...; download=...; total=...; expire=...`.
+pub fn parse_subscription_userinfo(header_value: &str) -> Option<SubscriptionUserInfo> {
+    let mut upload: Option<u64> = None;
+    let mut download: Option<u64> = None;
+    let mut total: Option<u64> = None;
+    let mut expire: Option<u64> = None;
+
+    for part in header_value.split(';') {
+        let Some((raw_k, raw_v)) = part.split_once('=') else {
+            continue;
+        };
+        let key = raw_k.trim().to_ascii_lowercase();
+        let val = raw_v.trim().parse::<u64>().ok();
+        let Some(num) = val else {
+            continue;
+        };
+        match key.as_str() {
+            "upload" => upload = Some(num),
+            "download" => download = Some(num),
+            "total" => total = Some(num),
+            "expire" if num > 0 => expire = Some(num),
+            _ => {}
+        }
+    }
+
+    if upload.is_none() && download.is_none() && total.is_none() && expire.is_none() {
+        return None;
+    }
+
+    Some(SubscriptionUserInfo {
+        upload: upload.unwrap_or(0),
+        download: download.unwrap_or(0),
+        total: total.unwrap_or(0),
+        expire,
+    })
+}
+
+/// Extracts a clean display name from `Content-Disposition` (`filename*` or `filename`).
+pub fn parse_content_disposition_filename(header_value: &str) -> Option<String> {
+    let mut plain_name: Option<String> = None;
+    let mut utf8_name: Option<String> = None;
+
+    for part in header_value.split(';') {
+        let trimmed = part.trim();
+        if let Some((raw_k, raw_v)) = trimmed.split_once('=') {
+            let key = raw_k.trim().to_ascii_lowercase();
+            let val = raw_v.trim().trim_matches('"');
+            if key == "filename*" {
+                let encoded = val.split_once("''").map(|(_, rest)| rest).unwrap_or(val);
+                if let Some(decoded) = percent_decode_utf8(encoded) {
+                    utf8_name = Some(decoded);
+                }
+            } else if key == "filename" && !val.is_empty() {
+                plain_name = Some(val.to_string());
+            }
+        }
+    }
+
+    let raw = utf8_name.or(plain_name)?;
+    let cleaned = raw
+        .trim()
+        .trim_end_matches(".yaml")
+        .trim_end_matches(".yml")
+        .trim_end_matches(".YAML")
+        .trim_end_matches(".YML")
+        .trim();
+    if cleaned.is_empty() {
+        None
+    } else {
+        Some(cleaned.chars().take(48).collect())
+    }
+}
+
+fn percent_decode_utf8(input: &str) -> Option<String> {
+    let bytes = input.as_bytes();
+    let mut out = Vec::with_capacity(bytes.len());
+    let mut i = 0;
+    while i < bytes.len() {
+        if bytes[i] == b'%' && i + 2 < bytes.len() {
+            let hi = (bytes[i + 1] as char).to_digit(16)?;
+            let lo = (bytes[i + 2] as char).to_digit(16)?;
+            out.push(((hi << 4) | lo) as u8);
+            i += 3;
+        } else {
+            out.push(bytes[i]);
+            i += 1;
+        }
+    }
+    String::from_utf8(out).ok()
+}
 
 /// Validates the subscription URL scheme before making any network request.
 pub fn validate_subscription_url(url: &str) -> AppResult<String> {
@@ -37,7 +153,10 @@ pub fn validate_subscription_url(url: &str) -> AppResult<String> {
 /// Downloads a Clash YAML subscription using direct connection first (`no_proxy`),
 /// and if that fails while `fallback_mixed_port` is verified ready, retries once
 /// explicitly through `http://127.0.0.1:<port>`.
-pub async fn fetch_subscription(url: &str, fallback_mixed_port: Option<u16>) -> AppResult<Vec<u8>> {
+pub async fn fetch_subscription(
+    url: &str,
+    fallback_mixed_port: Option<u16>,
+) -> AppResult<FetchedSubscription> {
     let valid_url = validate_subscription_url(url)?;
 
     let direct_client = reqwest::Client::builder()
@@ -48,7 +167,7 @@ pub async fn fetch_subscription(url: &str, fallback_mixed_port: Option<u16>) -> 
         .map_err(|err| AppError::Internal(format!("初始化 HTTP 客户端失败: {err}")))?;
 
     match download_bounded(&direct_client, &valid_url).await {
-        Ok(bytes) => Ok(bytes),
+        Ok(fetched) => Ok(fetched),
         Err(direct_err) => {
             let Some(port) = fallback_mixed_port else {
                 return Err(direct_err);
@@ -71,7 +190,7 @@ pub async fn fetch_subscription(url: &str, fallback_mixed_port: Option<u16>) -> 
     }
 }
 
-async fn download_bounded(client: &reqwest::Client, url: &str) -> AppResult<Vec<u8>> {
+async fn download_bounded(client: &reqwest::Client, url: &str) -> AppResult<FetchedSubscription> {
     // Strip URL from reqwest errors so subscription tokens never leak into logs/UI.
     let resp = client.get(url).send().await.map_err(|err| {
         let sanitized = err.without_url();
@@ -84,6 +203,18 @@ async fn download_bounded(client: &reqwest::Client, url: &str) -> AppResult<Vec<
             resp.status().as_u16()
         )));
     }
+
+    let user_info = resp
+        .headers()
+        .get("subscription-userinfo")
+        .and_then(|v| v.to_str().ok())
+        .and_then(parse_subscription_userinfo);
+
+    let suggested_name = resp
+        .headers()
+        .get(reqwest::header::CONTENT_DISPOSITION)
+        .and_then(|v| v.to_str().ok())
+        .and_then(parse_content_disposition_filename);
 
     let mut out = Vec::new();
     let mut stream = resp.bytes_stream();
@@ -104,7 +235,11 @@ async fn download_bounded(client: &reqwest::Client, url: &str) -> AppResult<Vec<
     if out.is_empty() {
         return Err(AppError::InvalidInput("订阅返回内容为空".to_string()));
     }
-    Ok(out)
+    Ok(FetchedSubscription {
+        bytes: out,
+        user_info,
+        suggested_name,
+    })
 }
 
 /// Host-side admission check & normalizer enforcing Tide07's restrained
@@ -176,7 +311,13 @@ pub fn sanitize_and_admit_clash_yaml(raw_yaml: &str) -> AppResult<String> {
 
     // Normalize host-owned top-level listener & controller keys instead of
     // rejecting standard subscription templates.
-    for port_key in ["port", "socks-port", "redir-port", "tproxy-port"] {
+    for port_key in [
+        "port",
+        "socks-port",
+        "redir-port",
+        "tproxy-port",
+        "mixed-port",
+    ] {
         map.insert(Yaml::String(port_key.to_string()), Yaml::Integer(0));
     }
     map.insert(Yaml::String("allow-lan".to_string()), Yaml::Boolean(false));
@@ -375,6 +516,7 @@ rules:
         assert_eq!(get_key(map, "socks-port"), Some(&Yaml::Integer(0)));
         assert_eq!(get_key(map, "redir-port"), Some(&Yaml::Integer(0)));
         assert_eq!(get_key(map, "tproxy-port"), Some(&Yaml::Integer(0)));
+        assert_eq!(get_key(map, "mixed-port"), Some(&Yaml::Integer(0)));
         assert_eq!(get_key(map, "allow-lan"), Some(&Yaml::Boolean(false)));
         assert_eq!(
             get_key(map, "bind-address"),
@@ -409,5 +551,35 @@ rules:
         write_bytes_atomic(&path, b"first").unwrap();
         write_bytes_atomic(&path, b"second").unwrap();
         assert_eq!(fs::read(&path).unwrap(), b"second");
+    }
+
+    #[test]
+    fn parses_subscription_userinfo_and_content_disposition_leniently() {
+        let parsed = parse_subscription_userinfo(
+            "upload=1024; download=2048; total=107374182400; expire=1790000000",
+        )
+        .expect("userinfo");
+        assert_eq!(parsed.upload, 1024);
+        assert_eq!(parsed.download, 2048);
+        assert_eq!(parsed.total, 107_374_182_400);
+        assert_eq!(parsed.expire, Some(1_790_000_000));
+
+        let no_expire = parse_subscription_userinfo("upload=0; download=512; total=1024; expire=0")
+            .expect("zero expire means unlimited");
+        assert_eq!(no_expire.expire, None);
+        assert!(parse_subscription_userinfo("garbage").is_none());
+
+        assert_eq!(
+            parse_content_disposition_filename(
+                "attachment; filename*=UTF-8''%E6%B5%8B%E8%AF%95%E6%9C%BA%E5%9C%BA.yaml"
+            )
+            .as_deref(),
+            Some("测试机场")
+        );
+        assert_eq!(
+            parse_content_disposition_filename("attachment; filename=\"MyProvider.yml\"")
+                .as_deref(),
+            Some("MyProvider")
+        );
     }
 }
