@@ -173,7 +173,7 @@ jobs:
           New-Item -ItemType Directory -Force -Path $assetsDir | Out-Null
 
           $expectedCoreSha = "f1f4bdc92fa0b06cf4cd639998fe8493a400c2288c431529c981d642d58d674b"
-          $concordUrl = "https://github.com/concord-net/concord/releases/download/v0.1.1%2B3/concord-windows-amd64.exe"
+          $concordUrl = "https://github.com/concord-net/concord/releases/download/v0.1.1%2B3/concord-v0.1.1.3-x86_64-pc-windows-msvc.exe"
           $concordPath = Join-Path $assetsDir "concord.exe"
           Invoke-WebRequest -Uri $concordUrl -OutFile $concordPath
           $actualCoreSha = (Get-FileHash $concordPath -Algorithm SHA256).Hash.ToLowerInvariant()
