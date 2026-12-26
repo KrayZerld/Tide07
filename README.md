@@ -74,7 +74,7 @@ Tide07/
 
 ## 快速使用（Windows 绿色便携版）
 
-1. 下载发布包 `Tide07-v0.5.0-windows-x64-portable.zip`；
+1. 下载发布包 `Tide07-v0.5.1-windows-x64-portable.zip`；
 2. 解压至**任意可写目录**（请勿放在 `Program Files` 等只读受保护目录），双击运行 `Tide07.exe` 即可使用（无需管理员权限，卸载直接删除整个目录即可）；
 3. 进入 `03 PROFILES` 点击右上角 `+` 添加一条或多条 Clash YAML 订阅（默认汇入聚合节点池），随后在 `01 CONSOLE` 打开连接开关即可接管系统代理；
 4. **系统要求**：Windows 10 / 11 (x64)，需具备系统自带的 Microsoft Edge WebView2 Runtime。
@@ -82,7 +82,7 @@ Tide07/
 > 可通过同批次发布的 `SHA256SUMS.txt` 校验压缩包完整性：
 >
 > ```powershell
-> Get-FileHash .\Tide07-v0.5.0-windows-x64-portable.zip -Algorithm SHA256
+> Get-FileHash .\Tide07-v0.5.1-windows-x64-portable.zip -Algorithm SHA256
 > ```
 
 ## 快捷键一览
@@ -167,6 +167,8 @@ pnpm tauri:build
 
 ## 版本演进
 
+* **v0.5.1**
+  * **修复聚合模式 DNS 阻塞问题**：移除默认兜底 DNS 中大陆直连易超时的海外 `fallback`（`1.1.1.1` / `dns.google`），不再强补 `fallback-filter`，并显式配置国内 DoH `proxy-server-nameserver` 专职解析代理节点域名，解决聚合模式下 AnyTLS 等境外域名节点加载图片长时间等待响应的问题。
 * **v0.5.0**
   * **连接增强与 Smart 智能选路**：静默内置 `tcp-concurrent`、`unified-delay`、30s/15s Keep-Alive、DNS ARC 缓存与缺失 DoH/CN `fallback-filter` 补齐；`AUTO` 策略组升级为 Concord 原生 `type: smart` 智能容错选路；新增 `05 CONFIGS` IPv6 开关（默认关闭）。
   * **个人分流白名单与活跃连接置顶**：支持在 `05 CONFIGS` 两栏编辑或在 `04 CONNECTIONS` 一键加入始终直连/代理（自动识别后缀、`=` 精确域名与 IP/CIDR 并按特异性排序）；`04 CONNECTIONS` 按实时速率置顶活跃连接并展示瞬时速率；切主出口节点后 500ms 防抖自动重测 `01 CONSOLE` IP 与服务连通性。

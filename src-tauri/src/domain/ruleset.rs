@@ -819,21 +819,14 @@ fn ensure_dns_enhancements(dns: &mut Hash, ipv6_enabled: bool) {
         );
     }
 
-    // Concord defaults `fallback-filter.geoip` to false when omitted (unlike mihomo).
-    // Fill an explicit CN GeoIP filter whenever `fallback` is configured without one.
-    let has_fallback = get_key(dns, "fallback")
-        .and_then(|v| v.as_vec())
-        .is_some_and(|v| !v.is_empty());
-    if has_fallback && !dns.contains_key(&Yaml::String("fallback-filter".to_string())) {
-        let mut filter = Hash::new();
-        filter.insert(Yaml::String("geoip".to_string()), Yaml::Boolean(true));
-        filter.insert(
-            Yaml::String("geoip-code".to_string()),
-            Yaml::String("CN".to_string()),
-        );
+    if !dns.contains_key(&Yaml::String("proxy-server-nameserver".to_string())) {
         dns.insert(
-            Yaml::String("fallback-filter".to_string()),
-            Yaml::Hash(filter),
+            Yaml::String("proxy-server-nameserver".to_string()),
+            Yaml::Array(vec![
+                Yaml::String("https://dns.alidns.com/dns-query".to_string()),
+                Yaml::String("https://doh.pub/dns-query".to_string()),
+                Yaml::String("223.5.5.5".to_string()),
+            ]),
         );
     }
 }
@@ -875,18 +868,14 @@ fn build_default_fallback_dns(ipv6_enabled: bool) -> Yaml {
             Yaml::String("119.29.29.29".to_string()),
         ]),
     );
+    // Use reliable domestic encrypted DoH only — never inject blocked direct overseas
+    // `fallback` servers (e.g. 1.1.1.1 / dns.google), which stall non-CN node dials
+    // for minutes on mainland networks.
     dns.insert(
         Yaml::String("nameserver".to_string()),
         Yaml::Array(vec![
             Yaml::String("https://dns.alidns.com/dns-query".to_string()),
             Yaml::String("https://doh.pub/dns-query".to_string()),
-        ]),
-    );
-    dns.insert(
-        Yaml::String("fallback".to_string()),
-        Yaml::Array(vec![
-            Yaml::String("https://1.1.1.1/dns-query".to_string()),
-            Yaml::String("https://dns.google/dns-query".to_string()),
         ]),
     );
     ensure_dns_enhancements(&mut dns, ipv6_enabled);
@@ -1799,15 +1788,14 @@ proxies:
             get_key(dns, "use-hosts").and_then(|v| v.as_bool()),
             Some(true)
         );
-        let filter = get_key(dns, "fallback-filter").unwrap().as_hash().unwrap();
-        assert_eq!(
-            get_key(filter, "geoip").and_then(|v| v.as_bool()),
-            Some(true)
-        );
-        assert_eq!(
-            get_key(filter, "geoip-code").and_then(|v| v.as_str()),
-            Some("CN")
-        );
+        // Must NOT force-inject fallback-filter (prevents mainland blackhole stalls on blocked fallbacks),
+        // and must provide domestic `proxy-server-nameserver` for fast proxy node hostname resolution.
+        assert!(get_key(dns, "fallback-filter").is_none());
+        assert!(get_key(dns, "proxy-server-nameserver")
+            .and_then(|v| v.as_vec())
+            .is_some_and(|v| v
+                .iter()
+                .any(|x| x.as_str() == Some("https://dns.alidns.com/dns-query"))));
 
         let groups = get_key(map, "proxy-groups").unwrap().as_vec().unwrap();
         let auto_group = groups[3].as_hash().unwrap();
@@ -1861,7 +1849,9 @@ proxies:
             .is_some_and(|v| v
                 .iter()
                 .any(|x| x.as_str() == Some("https://dns.alidns.com/dns-query"))));
-        assert!(get_key(dns2, "fallback-filter").is_some());
+        assert!(get_key(dns2, "fallback").is_none());
+        assert!(get_key(dns2, "fallback-filter").is_none());
+        assert!(get_key(dns2, "proxy-server-nameserver").is_some());
     }
 
     #[test]
