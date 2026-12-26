@@ -29,7 +29,7 @@ export const APP_META: AppMeta = {
   name: "Tide07",
   brandWord: "TIDE",
   code: "07",
-  subtitle: "License GPL-3.0 · Minimalist Portable Concord Proxy Client",
+  subtitle: "Minimalist Portable Concord Proxy Client",
   license: "GPL-3.0",
   authors: "KrayZerld & Geminyan & Whispyrm",
   homepage: "https://krayzerld.github.io/",

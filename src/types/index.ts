@@ -58,14 +58,17 @@ export interface ControllerSnapshot {
   engineState: EngineRunState;
   proxyState: ProxyOwnershipState;
   sessionEpoch: number;
+  routeGeneration: number;
   configRevision: number;
   desiredRunning: boolean;
   mode: ProxyMode;
   mixedPort: number | null;
+  activeNodeLabel: string | null;
   activeProfileId: string | null;
   poolMode: boolean;
   poolBaseProfileId: string | null;
   profiles: ProfileSummary[];
+  favoriteNodes: string[];
   autoRefresh: AutoRefreshConfig;
   subscriptionHost: string | null;
   hasSubscriptionUrl: boolean;
@@ -126,4 +129,129 @@ export interface ProxyGroupsResponse {
   groups: GroupInfo[];
   nodes: NodeInfo[];
   nodeOriginalNames?: Record<string, string>;
+}
+
+export interface AutostartStatus {
+  enabled: boolean;
+  pathMismatch: boolean;
+  supported: boolean;
+}
+
+export interface GeoAssetInfo {
+  exists: boolean;
+  sizeBytes: number;
+  updatedAtMs: number | null;
+}
+
+export interface GeoAssetsStatus {
+  mmdb: GeoAssetInfo;
+  geosite: GeoAssetInfo;
+  pendingRestart: boolean;
+}
+
+export interface GeoUpdateResult {
+  appliedImmediately: boolean;
+  pendingRestart: boolean;
+  usedProxy: boolean;
+  message: string;
+  status: GeoAssetsStatus;
+}
+
+export interface ProbeIdentity {
+  sessionEpoch: number;
+  routeGeneration: number;
+  runId: number;
+  viaProxy: boolean;
+}
+
+export type IpPurityLevel = "clean" | "good" | "normal" | "risky" | "insufficient";
+export type IpNetworkType = "residential" | "datacenter" | "vpn" | "proxy" | "unknown";
+
+export interface ExitIpReport {
+  identity: ProbeIdentity;
+  ip: string;
+  countryCode: string | null;
+  location: string | null;
+  asnOrg: string | null;
+  ipType: IpNetworkType;
+  purityLevel: IpPurityLevel;
+  source: string;
+  checkedAtMs: number;
+}
+
+export type ServiceReachStatus = "available" | "restricted" | "unreachable";
+
+export interface ServiceProbeItem {
+  id: string;
+  name: string;
+  status: ServiceReachStatus;
+  latencyMs: number | null;
+  detail: string | null;
+}
+
+export interface ServiceConnectivityReport {
+  identity: ProbeIdentity;
+  items: ServiceProbeItem[];
+  checkedAtMs: number;
+}
+
+export interface ServicePresetMeta {
+  id: string;
+  name: string;
+}
+
+export interface ServicePresetsResponse {
+  presets: ServicePresetMeta[];
+  selectedIds: string[];
+}
+
+export interface AppUpdateInfo {
+  currentVersion: string;
+  latestVersion: string;
+  hasUpdate: boolean;
+  releaseUrl: string;
+  publishedAt: string | null;
+}
+
+export interface ActiveConnectionMetadata {
+  network?: string;
+  type?: string;
+  sourceIP?: string;
+  destinationIP?: string;
+  sourcePort?: string | number;
+  destinationPort?: string | number;
+  host?: string;
+  process?: string;
+  processPath?: string;
+}
+
+export interface ActiveConnectionItem {
+  id: string | number;
+  metadata?: ActiveConnectionMetadata;
+  network?: string;
+  host?: string;
+  sniffHost?: string;
+  destinationIp?: string;
+  destinationIP?: string;
+  destinationPort?: string | number;
+  sourceIp?: string;
+  sourcePort?: string | number;
+  process?: string;
+  processPath?: string;
+  upload?: number;
+  download?: number;
+  start?: string | number;
+  chains?: string[];
+  rule?: string;
+  rulePayload?: string;
+}
+
+export interface ConnectionsSnapshotPayload {
+  watchGen?: number;
+  truncated?: boolean;
+  totalCount?: number;
+  disconnected?: boolean;
+  downloadTotal?: number;
+  uploadTotal?: number;
+  connections?: ActiveConnectionItem[];
 }

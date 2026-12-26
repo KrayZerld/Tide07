@@ -1,11 +1,18 @@
 import { invokeTyped, isTauriRuntime, type ThemeMode, type UiScale } from "../shell";
 import type {
   AppConfig,
+  AppUpdateInfo,
   AutoRefreshConfig,
+  AutostartStatus,
   ControllerSnapshot,
+  ExitIpReport,
+  GeoAssetsStatus,
+  GeoUpdateResult,
   ProxyGroupsResponse,
   ProxyMode,
   RuntimeSummary,
+  ServiceConnectivityReport,
+  ServicePresetsResponse,
 } from "../types";
 
 export const api = {
@@ -42,6 +49,12 @@ export const api = {
   stopTrafficWatch: () => invokeTyped<void>("stop_traffic_watch"),
   startLogWatch: () => invokeTyped<void>("start_log_watch"),
   stopLogWatch: () => invokeTyped<void>("stop_log_watch"),
+  startConnectionWatch: () => invokeTyped<void>("start_connection_watch"),
+  stopConnectionWatch: () => invokeTyped<void>("stop_connection_watch"),
+  closeConnections: (ids?: string[], all?: boolean) =>
+    invokeTyped<void>("close_connections", { ids: ids ?? null, all: all ?? false }),
+  toggleFavoriteNode: (nodeName: string) =>
+    invokeTyped<ControllerSnapshot>("toggle_favorite_node", { nodeName }),
   startDelayTest: (proxies: string[], url?: string, runId?: number) =>
     invokeTyped<number>("start_delay_test", {
       proxies,
@@ -49,6 +62,20 @@ export const api = {
       runId: runId ?? null,
     }),
   cancelDelayTest: () => invokeTyped<void>("cancel_delay_test"),
+  getAutostartStatus: () => invokeTyped<AutostartStatus>("get_autostart_status"),
+  setAutostartEnabled: (enabled: boolean) =>
+    invokeTyped<AutostartStatus>("set_autostart_enabled", { enabled }),
+  getGeoStatus: () => invokeTyped<GeoAssetsStatus>("get_geo_status"),
+  updateGeoAssets: () => invokeTyped<GeoUpdateResult>("update_geo_assets"),
+  probeExitIpInfo: (runId: number) =>
+    invokeTyped<ExitIpReport>("probe_exit_ip_info", { runId }),
+  probeServicesStatus: (runId: number) =>
+    invokeTyped<ServiceConnectivityReport>("probe_services_status", { runId }),
+  getServicePresets: () => invokeTyped<ServicePresetsResponse>("get_service_presets"),
+  setServiceCheckIds: (ids: string[]) =>
+    invokeTyped<string[]>("set_service_check_ids", { ids }),
+  checkAppUpdate: () => invokeTyped<AppUpdateInfo>("check_app_update"),
+  openReleaseUrl: (url: string) => invokeTyped<void>("open_release_url", { url }),
 };
 
 export { isTauriRuntime };

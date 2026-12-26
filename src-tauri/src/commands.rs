@@ -6,12 +6,30 @@ use serde_json::Value;
 use tauri::Manager;
 use tauri::{AppHandle, Emitter, State};
 
-use crate::domain::controller::{ControllerSnapshot, TideController};
+use crate::domain::controller::{ControllerSnapshot, EngineRunState, TideController};
+use crate::domain::diagnostics::{
+    all_service_presets, check_app_update as fetch_app_update, normalize_allowed_release_url,
+    probe_exit_ip, probe_service_connectivity, sanitize_service_ids, AppUpdateInfo, ExitIpReport,
+    ProbeIdentity, ServiceConnectivityReport, ServicePresetMeta,
+};
+use crate::domain::geo_updater::{get_geo_assets_status, GeoAssetsStatus, GeoUpdateResult};
 use crate::domain::ipc::protocol::TunnelMode;
 use crate::domain::portable::PortablePaths;
 use crate::domain::profiles::AutoRefreshConfig;
+use crate::shell::autostart::{
+    get_autostart_status as read_autostart_status,
+    set_autostart_enabled as write_autostart_enabled, AutostartStatus,
+};
 use crate::shell::config::{sanitize_ui_scale, AppConfig, ConfigStore, ThemeMode};
 use crate::shell::error::{AppError, AppResult};
+#[cfg(desktop)]
+use crate::shell::tray::sync_tray_state;
+
+pub(crate) fn emit_and_sync_state(app: &AppHandle, snap: &ControllerSnapshot) {
+    #[cfg(desktop)]
+    sync_tray_state(app, snap);
+    let _ = app.emit("tide://state", snap);
+}
 
 pub struct AppState {
     pub config: Arc<ConfigStore>,
@@ -115,7 +133,7 @@ pub async fn import_subscription(
     state: State<'_, AppState>,
 ) -> AppResult<ControllerSnapshot> {
     let snap = state.controller.add_subscription(url, name).await?;
-    let _ = app.emit("tide://state", &snap);
+    emit_and_sync_state(&app, &snap);
     Ok(snap)
 }
 
@@ -125,7 +143,7 @@ pub async fn refresh_subscription(
     state: State<'_, AppState>,
 ) -> AppResult<ControllerSnapshot> {
     let snap = state.controller.refresh_subscription().await?;
-    let _ = app.emit("tide://state", &snap);
+    emit_and_sync_state(&app, &snap);
     Ok(snap)
 }
 
@@ -136,7 +154,7 @@ pub async fn refresh_profile(
     state: State<'_, AppState>,
 ) -> AppResult<ControllerSnapshot> {
     let snap = state.controller.refresh_profile(id, false).await?;
-    let _ = app.emit("tide://state", &snap);
+    emit_and_sync_state(&app, &snap);
     Ok(snap)
 }
 
@@ -147,7 +165,7 @@ pub async fn switch_profile(
     state: State<'_, AppState>,
 ) -> AppResult<ControllerSnapshot> {
     let snap = state.controller.switch_profile(id).await?;
-    let _ = app.emit("tide://state", &snap);
+    emit_and_sync_state(&app, &snap);
     Ok(snap)
 }
 
@@ -159,7 +177,7 @@ pub async fn rename_profile(
     state: State<'_, AppState>,
 ) -> AppResult<ControllerSnapshot> {
     let snap = state.controller.rename_profile(id, name).await?;
-    let _ = app.emit("tide://state", &snap);
+    emit_and_sync_state(&app, &snap);
     Ok(snap)
 }
 
@@ -170,7 +188,7 @@ pub async fn delete_profile(
     state: State<'_, AppState>,
 ) -> AppResult<ControllerSnapshot> {
     let snap = state.controller.delete_profile(id).await?;
-    let _ = app.emit("tide://state", &snap);
+    emit_and_sync_state(&app, &snap);
     Ok(snap)
 }
 
@@ -181,7 +199,7 @@ pub async fn set_pool_mode(
     state: State<'_, AppState>,
 ) -> AppResult<ControllerSnapshot> {
     let snap = state.controller.set_pool_mode(enabled).await?;
-    let _ = app.emit("tide://state", &snap);
+    emit_and_sync_state(&app, &snap);
     Ok(snap)
 }
 
@@ -196,7 +214,7 @@ pub async fn set_profile_pool_enabled(
         .controller
         .set_profile_pool_enabled(id, enabled)
         .await?;
-    let _ = app.emit("tide://state", &snap);
+    emit_and_sync_state(&app, &snap);
     Ok(snap)
 }
 
@@ -210,7 +228,7 @@ pub async fn set_auto_refresh(
     let snap = tauri::async_runtime::spawn_blocking(move || controller.set_auto_refresh(config))
         .await
         .map_err(|err| AppError::Internal(format!("保存静默刷新设置任务失败: {err}")))??;
-    let _ = app.emit("tide://state", &snap);
+    emit_and_sync_state(&app, &snap);
     Ok(snap)
 }
 
@@ -220,7 +238,7 @@ pub async fn connect_proxy(
     state: State<'_, AppState>,
 ) -> AppResult<ControllerSnapshot> {
     let snap = state.controller.connect().await?;
-    let _ = app.emit("tide://state", &snap);
+    emit_and_sync_state(&app, &snap);
     Ok(snap)
 }
 
@@ -230,7 +248,7 @@ pub async fn disconnect_proxy(
     state: State<'_, AppState>,
 ) -> AppResult<ControllerSnapshot> {
     let snap = state.controller.disconnect().await?;
-    let _ = app.emit("tide://state", &snap);
+    emit_and_sync_state(&app, &snap);
     Ok(snap)
 }
 
@@ -240,9 +258,9 @@ pub async fn set_proxy_mode(
     app: AppHandle,
     state: State<'_, AppState>,
 ) -> AppResult<ControllerSnapshot> {
-    let snap = state.controller.set_mode(mode).await?;
-    let _ = app.emit("tide://state", &snap);
-    Ok(snap)
+    let res = state.controller.set_mode(mode).await;
+    emit_and_sync_state(&app, &state.controller.snapshot());
+    res
 }
 
 #[tauri::command]
@@ -254,7 +272,7 @@ pub async fn get_proxy_groups(app: AppHandle, state: State<'_, AppState>) -> App
         || after.proxy_state != before.proxy_state
         || after.session_epoch != before.session_epoch
     {
-        let _ = app.emit("tide://state", &after);
+        emit_and_sync_state(&app, &after);
     }
     res
 }
@@ -273,8 +291,10 @@ pub async fn select_proxy_node(
         || after.proxy_state != before.proxy_state
         || after.pool_base_profile_id != before.pool_base_profile_id
         || after.session_epoch != before.session_epoch
+        || after.route_generation != before.route_generation
+        || after.active_node_label != before.active_node_label
     {
-        let _ = app.emit("tide://state", &after);
+        emit_and_sync_state(&app, &after);
     }
     res
 }
@@ -328,4 +348,195 @@ pub async fn start_delay_test(
 pub fn cancel_delay_test(state: State<'_, AppState>) -> AppResult<()> {
     state.controller.cancel_delay_test();
     Ok(())
+}
+
+#[tauri::command]
+pub async fn get_autostart_status() -> AppResult<AutostartStatus> {
+    tauri::async_runtime::spawn_blocking(read_autostart_status)
+        .await
+        .map_err(|err| AppError::Internal(format!("读取开机启动状态失败: {err}")))?
+}
+
+#[tauri::command]
+pub async fn set_autostart_enabled(enabled: bool) -> AppResult<AutostartStatus> {
+    tauri::async_runtime::spawn_blocking(move || write_autostart_enabled(enabled))
+        .await
+        .map_err(|err| AppError::Internal(format!("更新开机启动设置失败: {err}")))?
+}
+
+#[tauri::command]
+pub async fn get_geo_status(state: State<'_, AppState>) -> AppResult<GeoAssetsStatus> {
+    let paths = state.paths.clone();
+    tauri::async_runtime::spawn_blocking(move || get_geo_assets_status(&paths))
+        .await
+        .map_err(|err| AppError::Internal(format!("读取离线资源状态失败: {err}")))
+}
+
+#[tauri::command]
+pub async fn update_geo_assets(
+    app: AppHandle,
+    state: State<'_, AppState>,
+) -> AppResult<GeoUpdateResult> {
+    let snap = state.controller.snapshot();
+    let active_port = if snap.engine_state == EngineRunState::Running {
+        snap.mixed_port
+    } else {
+        None
+    };
+    let result = state.controller.update_geo_assets(active_port).await;
+    emit_and_sync_state(&app, &state.controller.snapshot());
+    result
+}
+
+#[tauri::command]
+pub async fn probe_exit_ip_info(
+    run_id: u64,
+    state: State<'_, AppState>,
+) -> AppResult<ExitIpReport> {
+    let snap = state.controller.snapshot();
+    if matches!(
+        snap.engine_state,
+        EngineRunState::Starting | EngineRunState::Stopping
+    ) {
+        return Err(AppError::Conflict("代理状态切换中，请稍候重试".to_string()));
+    }
+    let mixed_port = if snap.engine_state == EngineRunState::Running {
+        snap.mixed_port
+    } else {
+        None
+    };
+    let identity = ProbeIdentity {
+        session_epoch: snap.session_epoch,
+        route_generation: snap.route_generation,
+        run_id,
+        via_proxy: mixed_port.is_some(),
+    };
+    probe_exit_ip(mixed_port, identity).await
+}
+
+#[tauri::command]
+pub async fn probe_services_status(
+    run_id: u64,
+    state: State<'_, AppState>,
+) -> AppResult<ServiceConnectivityReport> {
+    let snap = state.controller.snapshot();
+    if matches!(
+        snap.engine_state,
+        EngineRunState::Starting | EngineRunState::Stopping
+    ) {
+        return Err(AppError::Conflict("代理状态切换中，请稍候重试".to_string()));
+    }
+    let mixed_port = if snap.engine_state == EngineRunState::Running {
+        snap.mixed_port
+    } else {
+        None
+    };
+    let identity = ProbeIdentity {
+        session_epoch: snap.session_epoch,
+        route_generation: snap.route_generation,
+        run_id,
+        via_proxy: mixed_port.is_some(),
+    };
+    let selected = sanitize_service_ids(state.config.get().service_check_ids.as_deref());
+    probe_service_connectivity(mixed_port, identity, &selected).await
+}
+
+#[tauri::command]
+pub async fn toggle_favorite_node(
+    node_name: String,
+    app: AppHandle,
+    state: State<'_, AppState>,
+) -> AppResult<ControllerSnapshot> {
+    let snap = state.controller.toggle_favorite_node(node_name).await?;
+    emit_and_sync_state(&app, &snap);
+    Ok(snap)
+}
+
+#[tauri::command]
+pub async fn start_connection_watch(app: AppHandle, state: State<'_, AppState>) -> AppResult<()> {
+    state.controller.start_connection_watch(app).await
+}
+
+#[tauri::command]
+pub fn stop_connection_watch(state: State<'_, AppState>) {
+    state.controller.stop_connection_watch();
+}
+
+#[tauri::command]
+pub async fn close_connections(
+    ids: Option<Vec<String>>,
+    all: Option<bool>,
+    state: State<'_, AppState>,
+) -> AppResult<()> {
+    state
+        .controller
+        .close_connections(ids, all.unwrap_or(false))
+        .await
+}
+
+#[derive(Debug, Clone, Serialize)]
+#[serde(rename_all = "camelCase")]
+pub struct ServicePresetsResponse {
+    pub presets: Vec<ServicePresetMeta>,
+    pub selected_ids: Vec<String>,
+}
+
+#[tauri::command]
+pub fn get_service_presets(state: State<'_, AppState>) -> ServicePresetsResponse {
+    let selected_ids = sanitize_service_ids(state.config.get().service_check_ids.as_deref());
+    ServicePresetsResponse {
+        presets: all_service_presets(),
+        selected_ids,
+    }
+}
+
+#[tauri::command]
+pub fn set_service_check_ids(
+    ids: Vec<String>,
+    state: State<'_, AppState>,
+) -> AppResult<Vec<String>> {
+    let sanitized = sanitize_service_ids(Some(&ids));
+    state.config.update(|cfg| {
+        cfg.service_check_ids = Some(sanitized.clone());
+    })?;
+    Ok(sanitized)
+}
+
+#[tauri::command]
+pub async fn check_app_update(
+    app: AppHandle,
+    state: State<'_, AppState>,
+) -> AppResult<AppUpdateInfo> {
+    let snap = state.controller.snapshot();
+    let mixed_port = if snap.engine_state == EngineRunState::Running {
+        snap.mixed_port
+    } else {
+        None
+    };
+    let current_ver = app.package_info().version.to_string();
+    fetch_app_update(&current_ver, mixed_port).await
+}
+
+#[tauri::command]
+pub fn open_release_url(url: String) -> AppResult<()> {
+    let normalized = normalize_allowed_release_url(&url)
+        .ok_or_else(|| AppError::InvalidInput("仅允许打开官方 GitHub Release 页面".to_string()))?;
+    #[cfg(windows)]
+    {
+        use std::os::windows::process::CommandExt;
+        const CREATE_NO_WINDOW: u32 = 0x0800_0000;
+        std::process::Command::new("rundll32.exe")
+            .args(["url.dll,FileProtocolHandler", &normalized])
+            .creation_flags(CREATE_NO_WINDOW)
+            .spawn()
+            .map_err(|err| AppError::Internal(format!("无法打开浏览器: {err}")))?;
+        Ok(())
+    }
+    #[cfg(not(windows))]
+    {
+        let _ = normalized;
+        Err(AppError::InvalidInput(
+            "当前平台不支持直接打开链接".to_string(),
+        ))
+    }
 }

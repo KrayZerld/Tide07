@@ -3,13 +3,13 @@ use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Mutex};
 
 use tauri::image::Image;
-use tauri::menu::{Menu, MenuItem, PredefinedMenuItem, Submenu};
+use tauri::menu::{CheckMenuItem, Menu, MenuItem, PredefinedMenuItem, Submenu};
 use tauri::tray::{MouseButton, MouseButtonState, TrayIconBuilder, TrayIconEvent};
 use tauri::{AppHandle, Emitter, Manager, WebviewWindow, WebviewWindowBuilder, WindowEvent};
 use tracing::{error, warn};
 
 use crate::commands::AppState;
-use crate::domain::controller::EngineRunState;
+use crate::domain::controller::{ControllerSnapshot, EngineRunState};
 use crate::domain::ipc::protocol::TunnelMode;
 
 use crate::shell::config::{sanitize_ui_scale, ConfigStore};
@@ -21,6 +21,7 @@ use crate::shell::window_geometry::{
 pub use crate::shell::taskbar_theme::TaskbarThemeWatcher;
 
 pub const MAIN_WINDOW_LABEL: &str = "main";
+const MENU_STATUS_ID: &str = "tray_status_header";
 const MENU_TOGGLE_PROXY_ID: &str = "tray_toggle_proxy";
 const MENU_MODE_RULE_ID: &str = "tray_mode_rule";
 const MENU_MODE_GLOBAL_ID: &str = "tray_mode_global";
@@ -29,6 +30,105 @@ const MENU_OPEN_ID: &str = "tray_open_main";
 const MENU_QUIT_ID: &str = "tray_quit_app";
 const FALLBACK_MIN_WIDTH: u32 = 320;
 const FALLBACK_MIN_HEIGHT: u32 = 240;
+
+pub struct TrayMenuState {
+    tray_id: &'static str,
+    status_item: MenuItem<tauri::Wry>,
+    toggle_item: MenuItem<tauri::Wry>,
+    mode_rule: CheckMenuItem<tauri::Wry>,
+    mode_global: CheckMenuItem<tauri::Wry>,
+    mode_direct: CheckMenuItem<tauri::Wry>,
+}
+
+fn sanitize_tray_label(raw: &str, max_chars: usize) -> String {
+    let cleaned: String = raw
+        .chars()
+        .filter(|c| !c.is_control())
+        .take(max_chars)
+        .collect();
+    // Escape `&` so Windows native menu doesn't interpret it as an accelerator underline.
+    cleaned.replace('&', "&&")
+}
+
+fn format_tray_presentation(snap: &ControllerSnapshot) -> (String, String, bool, String) {
+    let mode_zh = match snap.mode {
+        TunnelMode::Rule => "规则",
+        TunnelMode::Global => "全局",
+        TunnelMode::Direct => "直连",
+    };
+    let node_text = snap
+        .active_node_label
+        .as_deref()
+        .map(|s| sanitize_tray_label(s, 28))
+        .filter(|s| !s.is_empty());
+
+    match snap.engine_state {
+        EngineRunState::Running => {
+            let status = match &node_text {
+                Some(n) => format!("● 已连接 · {n}"),
+                None => format!("● 已连接 · {mode_zh}模式"),
+            };
+            let tip = match &node_text {
+                Some(n) => format!("Tide07 — 已连接 ({mode_zh} · {})", n.replace("&&", "&")),
+                None => format!("Tide07 — 已连接 ({mode_zh})"),
+            };
+            (status, "断开代理".to_string(), true, tip)
+        }
+        EngineRunState::Starting => (
+            "… 正在连接代理".to_string(),
+            "正在连接…".to_string(),
+            false,
+            "Tide07 — 正在连接…".to_string(),
+        ),
+        EngineRunState::Stopping => (
+            "… 正在断开代理".to_string(),
+            "正在断开…".to_string(),
+            false,
+            "Tide07 — 正在断开…".to_string(),
+        ),
+        EngineRunState::Error => (
+            "⚠ 连接异常".to_string(),
+            "重新连接代理".to_string(),
+            true,
+            "Tide07 — 连接异常".to_string(),
+        ),
+        EngineRunState::Stopped => (
+            "○ 待机 · 未连接".to_string(),
+            "连接代理".to_string(),
+            true,
+            format!("Tide07 — 待机 ({mode_zh})"),
+        ),
+    }
+}
+
+/// Synchronizes dynamic tray menu labels, mode checkmarks, enabled state, and
+/// tooltip on the main UI thread without holding any controller locks.
+pub fn sync_tray_state(app: &AppHandle, snap: &ControllerSnapshot) {
+    let app_for_main = app.clone();
+    let snapshot = snap.clone();
+    let _ = app.run_on_main_thread(move || {
+        let Some(menu) = app_for_main.try_state::<TrayMenuState>() else {
+            return;
+        };
+        let (status_text, toggle_text, toggle_enabled, tooltip) =
+            format_tray_presentation(&snapshot);
+        let _ = menu.status_item.set_text(status_text);
+        let _ = menu.toggle_item.set_text(toggle_text);
+        let _ = menu.toggle_item.set_enabled(toggle_enabled);
+        let _ = menu
+            .mode_rule
+            .set_checked(snapshot.mode == TunnelMode::Rule);
+        let _ = menu
+            .mode_global
+            .set_checked(snapshot.mode == TunnelMode::Global);
+        let _ = menu
+            .mode_direct
+            .set_checked(snapshot.mode == TunnelMode::Direct);
+        if let Some(tray) = app_for_main.tray_by_id(menu.tray_id) {
+            let _ = tray.set_tooltip(Some(tooltip));
+        }
+    });
+}
 
 const TRAY_ICON_DARK_BYTES: &[u8] = include_bytes!("../../icons/tray-dark.png");
 const TRAY_ICON_LIGHT_BYTES: &[u8] = include_bytes!("../../icons/tray-light.png");
@@ -232,6 +332,7 @@ pub fn attach_headless_close_handler(
                 if let Some(state) = win_clone.app_handle().try_state::<AppState>() {
                     state.controller.stop_traffic_watch();
                     state.controller.stop_log_watch();
+                    state.controller.stop_connection_watch();
                 }
                 if win_clone.app_handle().webview_windows().len() <= 1 {
                     lifecycle.mark_headless_destroy();
@@ -317,16 +418,28 @@ pub fn setup_tray(
     config_store: Arc<ConfigStore>,
     webview2_data_dir: Option<PathBuf>,
 ) -> tauri::Result<TaskbarThemeWatcher> {
-    let toggle_item = MenuItem::with_id(
+    let status_item =
+        MenuItem::with_id(app, MENU_STATUS_ID, "○ 待机 · 未连接", false, None::<&str>)?;
+    let sep_top = PredefinedMenuItem::separator(app)?;
+    let toggle_item = MenuItem::with_id(app, MENU_TOGGLE_PROXY_ID, "连接代理", true, None::<&str>)?;
+    let mode_rule =
+        CheckMenuItem::with_id(app, MENU_MODE_RULE_ID, "规则模式", true, true, None::<&str>)?;
+    let mode_global = CheckMenuItem::with_id(
         app,
-        MENU_TOGGLE_PROXY_ID,
-        "连接 / 断开代理",
+        MENU_MODE_GLOBAL_ID,
+        "全局模式",
         true,
+        false,
         None::<&str>,
     )?;
-    let mode_rule = MenuItem::with_id(app, MENU_MODE_RULE_ID, "规则模式", true, None::<&str>)?;
-    let mode_global = MenuItem::with_id(app, MENU_MODE_GLOBAL_ID, "全局模式", true, None::<&str>)?;
-    let mode_direct = MenuItem::with_id(app, MENU_MODE_DIRECT_ID, "直连模式", true, None::<&str>)?;
+    let mode_direct = CheckMenuItem::with_id(
+        app,
+        MENU_MODE_DIRECT_ID,
+        "直连模式",
+        true,
+        false,
+        None::<&str>,
+    )?;
     let mode_submenu = Submenu::with_items(
         app,
         "代理模式",
@@ -338,8 +451,25 @@ pub fn setup_tray(
     let quit_item = MenuItem::with_id(app, MENU_QUIT_ID, spec.quit_label, true, None::<&str>)?;
     let menu = Menu::with_items(
         app,
-        &[&toggle_item, &mode_submenu, &sep, &open_item, &quit_item],
+        &[
+            &status_item,
+            &sep_top,
+            &toggle_item,
+            &mode_submenu,
+            &sep,
+            &open_item,
+            &quit_item,
+        ],
     )?;
+
+    app.manage(TrayMenuState {
+        tray_id: spec.tray_id,
+        status_item,
+        toggle_item,
+        mode_rule,
+        mode_global,
+        mode_direct,
+    });
 
     let mut tray_builder = TrayIconBuilder::with_id(spec.tray_id)
         .menu(&menu)
@@ -382,11 +512,14 @@ pub fn setup_tray(
                     };
                     match res {
                         Ok(snap) => {
+                            sync_tray_state(&app_handle, &snap);
                             let _ = app_handle.emit("tide://state", &snap);
                         }
                         Err(err) => {
                             warn!(%err, "tray proxy toggle failed");
-                            let _ = app_handle.emit("tide://state", state.controller.snapshot());
+                            let snap = state.controller.snapshot();
+                            sync_tray_state(&app_handle, &snap);
+                            let _ = app_handle.emit("tide://state", &snap);
                         }
                     }
                 });
@@ -404,9 +537,15 @@ pub fn setup_tray(
                     };
                     match state.controller.set_mode(mode).await {
                         Ok(snap) => {
+                            sync_tray_state(&app_handle, &snap);
                             let _ = app_handle.emit("tide://state", &snap);
                         }
-                        Err(err) => warn!(%err, "tray mode switch failed"),
+                        Err(err) => {
+                            warn!(%err, "tray mode switch failed");
+                            let snap = state.controller.snapshot();
+                            sync_tray_state(&app_handle, &snap);
+                            let _ = app_handle.emit("tide://state", &snap);
+                        }
                     }
                 });
             }

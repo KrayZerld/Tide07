@@ -5,6 +5,8 @@ use yaml_rust2::{yaml::Hash, Yaml, YamlEmitter, YamlLoader};
 use crate::shell::error::{AppError, AppResult};
 
 pub const UNIFIED_PROXY_GROUP: &str = "PROXY";
+pub const UNIFIED_AI_GROUP: &str = "AI";
+pub const UNIFIED_STEAM_GROUP: &str = "STEAM";
 pub const UNIFIED_AUTO_GROUP: &str = "AUTO";
 
 const PREFERRED_COUNTRY_ORDER: &[&str] = &[
@@ -729,9 +731,17 @@ fn sanitize_unified_dns(src_dns: &Hash) -> Yaml {
         "respect-rules",
         "proxy-server-nameserver",
         "fake-ip-filter",
+        "fake-ip-range",
     ] {
         dns.remove(&Yaml::String(stripped.to_string()));
     }
+    // Tide07 operates in pure Windows system-proxy mode (no TUN). Forcing `redir-host`
+    // avoids 198.18.x.x fake-ip pollution when a base subscription uses `fake-ip` with
+    // stripped/incomplete `fake-ip-filter` entries.
+    dns.insert(
+        Yaml::String("enhanced-mode".to_string()),
+        Yaml::String("redir-host".to_string()),
+    );
     Yaml::Hash(dns)
 }
 
@@ -773,6 +783,50 @@ fn build_unified_proxy_groups(node_names: &[String]) -> Yaml {
         Yaml::Array(proxy_members),
     );
 
+    // Dedicated AI group defaults to PROXY (zero-config), allowing users to pin a
+    // non-HK node (e.g. JP/US/SG) for ChatGPT/Gemini/Claude without slowing daily browsing.
+    let mut ai_members = Vec::with_capacity(node_names.len() + 2);
+    ai_members.push(Yaml::String(UNIFIED_PROXY_GROUP.to_string()));
+    ai_members.push(Yaml::String(UNIFIED_AUTO_GROUP.to_string()));
+    for name in node_names {
+        ai_members.push(Yaml::String(name.clone()));
+    }
+
+    let mut ai_group = Hash::new();
+    ai_group.insert(
+        Yaml::String("name".to_string()),
+        Yaml::String(UNIFIED_AI_GROUP.to_string()),
+    );
+    ai_group.insert(
+        Yaml::String("type".to_string()),
+        Yaml::String("select".to_string()),
+    );
+    ai_group.insert(Yaml::String("proxies".to_string()), Yaml::Array(ai_members));
+
+    // Dedicated Steam group defaults to PROXY (with DIRECT one click away for CN store
+    // checkout) while game download CDNs and desktop client `api.steampowered.com` stay DIRECT.
+    let mut steam_members = Vec::with_capacity(node_names.len() + 3);
+    steam_members.push(Yaml::String(UNIFIED_PROXY_GROUP.to_string()));
+    steam_members.push(Yaml::String("DIRECT".to_string()));
+    steam_members.push(Yaml::String(UNIFIED_AUTO_GROUP.to_string()));
+    for name in node_names {
+        steam_members.push(Yaml::String(name.clone()));
+    }
+
+    let mut steam_group = Hash::new();
+    steam_group.insert(
+        Yaml::String("name".to_string()),
+        Yaml::String(UNIFIED_STEAM_GROUP.to_string()),
+    );
+    steam_group.insert(
+        Yaml::String("type".to_string()),
+        Yaml::String("select".to_string()),
+    );
+    steam_group.insert(
+        Yaml::String("proxies".to_string()),
+        Yaml::Array(steam_members),
+    );
+
     let auto_members: Vec<Yaml> = node_names.iter().map(|n| Yaml::String(n.clone())).collect();
     let mut auto_group = Hash::new();
     auto_group.insert(
@@ -794,18 +848,100 @@ fn build_unified_proxy_groups(node_names: &[String]) -> Yaml {
         Yaml::Array(auto_members),
     );
 
-    Yaml::Array(vec![Yaml::Hash(proxy_group), Yaml::Hash(auto_group)])
+    Yaml::Array(vec![
+        Yaml::Hash(proxy_group),
+        Yaml::Hash(ai_group),
+        Yaml::Hash(steam_group),
+        Yaml::Hash(auto_group),
+    ])
 }
 
 fn build_preset_rules(preset: RulesetPreset) -> Yaml {
     match preset {
-        RulesetPreset::BuiltinV1 => Yaml::Array(vec![
-            Yaml::String("GEOSITE,private,DIRECT".to_string()),
-            Yaml::String("GEOIP,private,DIRECT,no-resolve".to_string()),
-            Yaml::String("GEOSITE,cn,DIRECT".to_string()),
-            Yaml::String("GEOIP,CN,DIRECT".to_string()),
-            Yaml::String(format!("MATCH,{UNIFIED_PROXY_GROUP}")),
-        ]),
+        RulesetPreset::BuiltinV1 => {
+            let rules = [
+                // 1. Local / private networks, virtual LAN (Tailscale/CGNAT), and Windows NCSI probes
+                "GEOSITE,private,DIRECT",
+                "GEOIP,private,DIRECT,no-resolve",
+                "IP-CIDR,100.64.0.0/10,DIRECT,no-resolve",
+                "IP-CIDR,224.0.0.0/4,DIRECT,no-resolve",
+                "IP-CIDR6,fe80::/10,DIRECT,no-resolve",
+                "DOMAIN-SUFFIX,local,DIRECT",
+                "DOMAIN-SUFFIX,ts.net,DIRECT",
+                "DOMAIN-SUFFIX,msftconnecttest.com,DIRECT",
+                "DOMAIN-SUFFIX,msftncsi.com,DIRECT",
+                // 2. Dedicated AI services (keeps auth/voice/API on one consistent non-HK exit)
+                "GEOSITE,openai,AI",
+                "GEOSITE,anthropic,AI",
+                "GEOSITE,google-gemini,AI",
+                "GEOSITE,perplexity,AI",
+                "DOMAIN-SUFFIX,chatgpt.com,AI",
+                "DOMAIN-SUFFIX,sora.com,AI",
+                "DOMAIN-SUFFIX,oaistatic.com,AI",
+                "DOMAIN-SUFFIX,oaiusercontent.com,AI",
+                "DOMAIN-SUFFIX,chatgpt.livekit.cloud,AI",
+                "DOMAIN,openai-api.arkoselabs.com,AI",
+                "DOMAIN-SUFFIX,claude.ai,AI",
+                "DOMAIN-SUFFIX,claude.com,AI",
+                "DOMAIN-SUFFIX,anthropic.com,AI",
+                "DOMAIN-SUFFIX,perplexity.ai,AI",
+                "DOMAIN-SUFFIX,pplx.ai,AI",
+                "DOMAIN-SUFFIX,gemini.google.com,AI",
+                "DOMAIN-SUFFIX,aistudio.google.com,AI",
+                "DOMAIN-SUFFIX,generativelanguage.googleapis.com,AI",
+                // 3. Steam: keep desktop client API & game download CDNs DIRECT; route store/community/external API to STEAM
+                "AND,((PROCESS-NAME,steam.exe),(DOMAIN,api.steampowered.com)),DIRECT",
+                "AND,((PROCESS-NAME,steamwebhelper.exe),(DOMAIN,api.steampowered.com)),DIRECT",
+                "GEOSITE,steam@cn,DIRECT",
+                "DOMAIN-SUFFIX,steamcontent.com,DIRECT",
+                "DOMAIN-SUFFIX,content.steamchina.com,DIRECT",
+                "DOMAIN-SUFFIX,dl.steam.clngaa.com,DIRECT",
+                "DOMAIN-SUFFIX,st.dl.bscstorage.net,DIRECT",
+                "DOMAIN-SUFFIX,xz.pphimalayanrt.com,DIRECT",
+                "DOMAIN,api.steampowered.com,STEAM",
+                "GEOSITE,steam,STEAM",
+                "DOMAIN-SUFFIX,steamcommunity.com,STEAM",
+                "DOMAIN-SUFFIX,steampowered.com,STEAM",
+                "DOMAIN-SUFFIX,steamstatic.com,STEAM",
+                "DOMAIN-SUFFIX,steam-chat.com,STEAM",
+                "DOMAIN-SUFFIX,steam-api.com,STEAM",
+                "DOMAIN-SUFFIX,s.team,STEAM",
+                "DOMAIN-SUFFIX,steamcommunity-a.akamaihd.net,STEAM",
+                "DOMAIN-SUFFIX,steamstore-a.akamaihd.net,STEAM",
+                "DOMAIN-SUFFIX,steamusercontent-a.akamaihd.net,STEAM",
+                "DOMAIN-SUFFIX,steamuserimages-a.akamaihd.net,STEAM",
+                "DOMAIN-SUFFIX,steamvideo-a.akamaihd.net,STEAM",
+                // 4. Explicit overseas / proxy-required traffic (matched before GEOIP,CN to prevent DNS-poisoning misroutes)
+                "IP-CIDR,91.108.0.0/16,PROXY,no-resolve",
+                "IP-CIDR,149.154.160.0/20,PROXY,no-resolve",
+                "IP-CIDR,5.28.192.0/18,PROXY,no-resolve",
+                "IP-CIDR,109.239.140.0/24,PROXY,no-resolve",
+                "IP-CIDR6,2001:67c:4e8::/48,PROXY,no-resolve",
+                "IP-CIDR6,2001:b28:f23c::/47,PROXY,no-resolve",
+                "IP-CIDR6,2001:b28:f23f::/48,PROXY,no-resolve",
+                "IP-CIDR6,2a0a:f280::/29,PROXY,no-resolve",
+                "GEOSITE,telegram,PROXY",
+                "GEOSITE,github,PROXY",
+                "GEOSITE,google,PROXY",
+                "GEOSITE,gfw,PROXY",
+                "GEOSITE,geolocation-!cn,PROXY",
+                // 5. Mainland China & domestic CDN mirrors (Apple/Microsoft CN)
+                "GEOSITE,apple-cn,DIRECT",
+                "GEOSITE,microsoft@cn,DIRECT",
+                "GEOSITE,cn,DIRECT",
+                "DOMAIN-SUFFIX,cn,DIRECT",
+                "DOMAIN-KEYWORD,-cn,DIRECT",
+                // 6. Fallback IP & final catch-all
+                "GEOIP,CN,DIRECT",
+                "MATCH,PROXY",
+            ];
+            Yaml::Array(
+                rules
+                    .into_iter()
+                    .map(|r| Yaml::String(r.to_string()))
+                    .collect(),
+            )
+        }
     }
 }
 
@@ -1082,5 +1218,89 @@ proxies:
         // Cyclic chain terminates cleanly and admits cycle members.
         assert!(get_key(hosts, "cyc1.peer.test").is_some());
         assert!(get_key(hosts, "cyc2.peer.test").is_some());
+    }
+
+    #[test]
+    fn enforces_redir_host_and_layered_ai_proxy_cn_preset_order() {
+        let fake_ip_sub = r#"
+dns:
+  enable: true
+  enhanced-mode: fake-ip
+  fake-ip-range: 198.18.0.1/16
+  fake-ip-filter:
+    - "*.lan"
+  nameserver:
+    - 223.5.5.5
+proxies:
+  - name: "🇭🇰 HK 01"
+    type: ss
+    server: 1.1.1.1
+    port: 443
+"#;
+        let composed = compose_pool_yaml(
+            &[PoolSource {
+                id: "p-1".into(),
+                name: "Sub".into(),
+                admitted_yaml: fake_ip_sub.into(),
+            }],
+            Some("p-1"),
+            RulesetPreset::BuiltinV1,
+        )
+        .unwrap();
+
+        let doc = &YamlLoader::load_from_str(&composed.yaml).unwrap()[0];
+        let map = doc.as_hash().unwrap();
+
+        let dns = get_key(map, "dns").unwrap().as_hash().unwrap();
+        assert_eq!(
+            get_key(dns, "enhanced-mode").and_then(|v| v.as_str()),
+            Some("redir-host")
+        );
+        assert!(get_key(dns, "fake-ip-range").is_none());
+        assert!(get_key(dns, "fake-ip-filter").is_none());
+
+        let groups = get_key(map, "proxy-groups").unwrap().as_vec().unwrap();
+        let group_names: Vec<&str> = groups
+            .iter()
+            .filter_map(|g| get_key(g.as_hash()?, "name")?.as_str())
+            .collect();
+        assert_eq!(group_names, vec!["PROXY", "AI", "STEAM", "AUTO"]);
+
+        let ai_proxies = get_key(groups[1].as_hash().unwrap(), "proxies")
+            .unwrap()
+            .as_vec()
+            .unwrap();
+        assert_eq!(ai_proxies[0].as_str(), Some("PROXY"));
+
+        let steam_proxies = get_key(groups[2].as_hash().unwrap(), "proxies")
+            .unwrap()
+            .as_vec()
+            .unwrap();
+        assert_eq!(steam_proxies[0].as_str(), Some("PROXY"));
+        assert_eq!(steam_proxies[1].as_str(), Some("DIRECT"));
+
+        let rules: Vec<&str> = get_key(map, "rules")
+            .unwrap()
+            .as_vec()
+            .unwrap()
+            .iter()
+            .filter_map(|v| v.as_str())
+            .collect();
+        let pos = |needle: &str| {
+            rules
+                .iter()
+                .position(|r| *r == needle)
+                .expect("missing rule")
+        };
+        assert!(pos("GEOSITE,private,DIRECT") < pos("GEOSITE,openai,AI"));
+        assert!(
+            pos("AND,((PROCESS-NAME,steam.exe),(DOMAIN,api.steampowered.com)),DIRECT")
+                < pos("DOMAIN,api.steampowered.com,STEAM")
+        );
+        assert!(pos("GEOSITE,steam@cn,DIRECT") < pos("GEOSITE,steam,STEAM"));
+        assert!(pos("GEOSITE,steam,STEAM") < pos("GEOSITE,gfw,PROXY"));
+        assert!(pos("GEOSITE,geolocation-!cn,PROXY") < pos("GEOSITE,cn,DIRECT"));
+        assert!(pos("GEOSITE,cn,DIRECT") < pos("GEOIP,CN,DIRECT"));
+        assert!(pos("GEOIP,CN,DIRECT") < pos("MATCH,PROXY"));
     }
 }

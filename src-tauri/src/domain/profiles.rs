@@ -115,6 +115,9 @@ pub struct ProfilesIndex {
     /// Persisted node selection per proxy group (`group_name -> selected_proxy`).
     #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
     pub selections: BTreeMap<String, String>,
+    /// User-starred proxy node names (persisted by normalized name, pinned at top in 02 PROXIES).
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub favorite_nodes: Vec<String>,
     #[serde(default)]
     pub auto_refresh: AutoRefreshConfig,
     #[serde(default)]
@@ -128,6 +131,7 @@ impl Default for ProfilesIndex {
             pool_mode: true,
             pool_base_profile_id: None,
             selections: BTreeMap::new(),
+            favorite_nodes: Vec::new(),
             auto_refresh: AutoRefreshConfig::default(),
             profiles: Vec::new(),
         }

@@ -1,20 +1,31 @@
 use std::fs::{self, File};
 use std::io::Write as _;
 use std::path::{Path, PathBuf};
-use std::time::Duration;
+use std::time::{Duration, Instant};
 
 use futures_util::StreamExt;
 use serde::{Deserialize, Serialize};
+use tokio_util::sync::CancellationToken;
 use yaml_rust2::{Yaml, YamlEmitter, YamlLoader};
 
 use crate::shell::error::{AppError, AppResult};
 
 /// Maximum subscription payload accepted after HTTP transfer/decompression (16 MiB).
 pub const MAX_SUBSCRIPTION_BYTES: usize = 16 * 1024 * 1024;
-const FETCH_TIMEOUT: Duration = Duration::from_secs(15);
-/// Identifies as Clash Meta so mainstream subscription APIs (V2Board/SSPanel/etc.)
-/// return full Clash YAML instead of raw Base64 node lists.
-const SUBSCRIPTION_USER_AGENT: &str = "clash.meta/1.19.33 Tide07/0.2.0";
+/// Single HTTP attempt timeout (keeps total retry budget bounded within 30s).
+const ATTEMPT_TIMEOUT: Duration = Duration::from_secs(8);
+/// Overall wall-clock budget for all UA/proxy fallback attempts.
+const TOTAL_FETCH_BUDGET: Duration = Duration::from_secs(30);
+/// Maximum total attempts across direct and proxy paths.
+const MAX_TOTAL_ATTEMPTS: usize = 6;
+/// Identifies as Clash Meta first so mainstream subscription APIs return full Clash YAML,
+/// then falls back to other widely accepted Clash client UAs on HTTP 403/406.
+const SUBSCRIPTION_USER_AGENTS: &[&str] = &[
+    concat!("clash.meta/1.19.33 Tide07/", env!("CARGO_PKG_VERSION")),
+    "clash-verge/v2.2.3",
+    "ClashforWindows/0.20.39",
+    "mihomo/1.19.1",
+];
 
 pub const CANDIDATE_FILE_NAME: &str = "candidate.yaml";
 pub const LAST_KNOWN_GOOD_FILE_NAME: &str = "last_known_good.yaml";
@@ -150,58 +161,254 @@ pub fn validate_subscription_url(url: &str) -> AppResult<String> {
     }
 }
 
-/// Downloads a Clash YAML subscription using direct connection first (`no_proxy`),
-/// and if that fails while `fallback_mixed_port` is verified ready, retries once
-/// explicitly through `http://127.0.0.1:<port>`.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum FetchFailureKind {
+    /// HTTP 403/406: retry with next UA, and if 403 persists, allow proxy fallback.
+    UaBlocked { status: u16 },
+    /// Connection error / timeout / 5xx: prefer switching to proxy path.
+    NetworkOrServer,
+    /// HTTP 401/404/410, 429, TLS error, size limit, empty payload: stop immediately.
+    Terminal,
+}
+
+fn retry_seconds(raw: &str) -> Option<u64> {
+    let digits = raw.trim();
+    if !digits.bytes().all(|b| b.is_ascii_digit()) {
+        return None;
+    }
+    digits.parse().ok()
+}
+
+struct FetchAttemptError {
+    kind: FetchFailureKind,
+    error: AppError,
+}
+
+fn build_safe_redirect_policy() -> reqwest::redirect::Policy {
+    reqwest::redirect::Policy::custom(|attempt| {
+        if attempt.previous().len() >= 5 {
+            return attempt.error("重定向次数过多");
+        }
+        // Reject HTTPS -> HTTP downgrade redirects to protect subscription tokens in transit.
+        if let Some(prev) = attempt.previous().last() {
+            if prev.scheme() == "https" && attempt.url().scheme() == "http" {
+                return attempt.error("安全策略拦截：禁止 HTTPS 降级重定向至 HTTP");
+            }
+        }
+        match attempt.url().scheme() {
+            "http" | "https" => attempt.follow(),
+            _ => attempt.error("不支持的重定向协议"),
+        }
+    })
+}
+
+fn build_http_client(
+    proxy_port: Option<u16>,
+    user_agent: &str,
+    timeout: Duration,
+) -> AppResult<reqwest::Client> {
+    let mut builder = reqwest::Client::builder()
+        .no_proxy()
+        .referer(false)
+        .redirect(build_safe_redirect_policy())
+        .timeout(timeout)
+        .user_agent(user_agent);
+    if let Some(port) = proxy_port {
+        let proxy = reqwest::Proxy::all(format!("http://127.0.0.1:{port}"))
+            .map_err(|err| AppError::Internal(format!("构造本地代理失败: {err}")))?;
+        builder = builder.proxy(proxy);
+    }
+    builder
+        .build()
+        .map_err(|err| AppError::Internal(format!("初始化 HTTP 客户端失败: {err}")))
+}
+
+/// Downloads a Clash YAML subscription with structured error classification,
+/// UA fallback ladder (on 403/406), bounded total budget (30s / 6 attempts),
+/// and optional local mixed-port fallback (reserving budget for the proxy path).
 pub async fn fetch_subscription(
     url: &str,
     fallback_mixed_port: Option<u16>,
+    cancel: Option<&CancellationToken>,
 ) -> AppResult<FetchedSubscription> {
     let valid_url = validate_subscription_url(url)?;
+    let deadline = Instant::now() + TOTAL_FETCH_BUDGET;
+    let mut total_attempts = 0usize;
+    let direct_cap = if fallback_mixed_port.is_some() {
+        3
+    } else {
+        MAX_TOTAL_ATTEMPTS
+    };
 
-    let direct_client = reqwest::Client::builder()
-        .no_proxy()
-        .timeout(FETCH_TIMEOUT)
-        .user_agent(SUBSCRIPTION_USER_AGENT)
-        .build()
-        .map_err(|err| AppError::Internal(format!("初始化 HTTP 客户端失败: {err}")))?;
+    let mut last_err: Option<AppError> = None;
+    let mut try_proxy = false;
+    let mut next_ua_idx = 0usize;
 
-    match download_bounded(&direct_client, &valid_url).await {
-        Ok(fetched) => Ok(fetched),
-        Err(direct_err) => {
-            let Some(port) = fallback_mixed_port else {
-                return Err(direct_err);
-            };
-            tracing::warn!(
-                reason = %direct_err,
-                port,
-                "direct subscription fetch failed; retrying once via local mixed port"
-            );
-            let proxy = reqwest::Proxy::all(format!("http://127.0.0.1:{port}"))
-                .map_err(|err| AppError::Internal(format!("构造本地代理失败: {err}")))?;
-            let proxy_client = reqwest::Client::builder()
-                .proxy(proxy)
-                .timeout(FETCH_TIMEOUT)
-                .user_agent(SUBSCRIPTION_USER_AGENT)
-                .build()
-                .map_err(|err| AppError::Internal(format!("初始化代理 HTTP 客户端失败: {err}")))?;
-            download_bounded(&proxy_client, &valid_url).await
+    // Phase 1: Direct attempts (capped to reserve budget for proxy fallback if available).
+    for (ua_idx, ua) in SUBSCRIPTION_USER_AGENTS.iter().enumerate() {
+        if total_attempts >= direct_cap || Instant::now() >= deadline {
+            if fallback_mixed_port.is_some() {
+                try_proxy = true;
+            }
+            break;
         }
+        let remaining = deadline.saturating_duration_since(Instant::now());
+        let timeout = remaining.min(ATTEMPT_TIMEOUT);
+        let client = build_http_client(None, ua, timeout)?;
+        total_attempts += 1;
+
+        match download_bounded_cancellable(&client, &valid_url, cancel).await {
+            Ok(fetched) => return Ok(fetched),
+            Err(attempt_err) => match attempt_err.kind {
+                FetchFailureKind::Terminal => return Err(attempt_err.error),
+                FetchFailureKind::NetworkOrServer => {
+                    last_err = Some(attempt_err.error);
+                    if fallback_mixed_port.is_some() {
+                        try_proxy = true;
+                    }
+                    break;
+                }
+                FetchFailureKind::UaBlocked { status } => {
+                    tracing::warn!(
+                        status,
+                        ua_index = ua_idx,
+                        "direct subscription fetch blocked by status; trying fallback"
+                    );
+                    last_err = Some(attempt_err.error);
+                    next_ua_idx = (ua_idx + 1) % SUBSCRIPTION_USER_AGENTS.len();
+                    if status == 403 && fallback_mixed_port.is_some() {
+                        try_proxy = true;
+                    }
+                }
+            },
+        }
+    }
+
+    // Phase 2: Proxy fallback path (when direct failed with network/timeout/403 and proxy is running).
+    // Start from `next_ua_idx` so the 4th UA (`mihomo/...`) is always reachable within the 6-attempt budget.
+    if try_proxy {
+        if let Some(port) = fallback_mixed_port {
+            for offset in 0..SUBSCRIPTION_USER_AGENTS.len() {
+                if total_attempts >= MAX_TOTAL_ATTEMPTS || Instant::now() >= deadline {
+                    break;
+                }
+                let ua_idx = (next_ua_idx + offset) % SUBSCRIPTION_USER_AGENTS.len();
+                let ua = SUBSCRIPTION_USER_AGENTS[ua_idx];
+                let remaining = deadline.saturating_duration_since(Instant::now());
+                let timeout = remaining.min(ATTEMPT_TIMEOUT);
+                let client = build_http_client(Some(port), ua, timeout)?;
+                total_attempts += 1;
+
+                match download_bounded_cancellable(&client, &valid_url, cancel).await {
+                    Ok(fetched) => return Ok(fetched),
+                    Err(attempt_err) => match attempt_err.kind {
+                        FetchFailureKind::Terminal => return Err(attempt_err.error),
+                        FetchFailureKind::NetworkOrServer => {
+                            last_err = Some(attempt_err.error);
+                            break;
+                        }
+                        FetchFailureKind::UaBlocked { status } => {
+                            tracing::warn!(
+                                status,
+                                ua_index = ua_idx,
+                                port,
+                                "proxied subscription fetch blocked by status; trying next UA"
+                            );
+                            last_err = Some(attempt_err.error);
+                        }
+                    },
+                }
+            }
+        }
+    }
+
+    Err(last_err
+        .unwrap_or_else(|| AppError::Portable("拉取订阅超时或超过最大重试次数".to_string())))
+}
+
+async fn download_bounded_cancellable(
+    client: &reqwest::Client,
+    url: &str,
+    cancel: Option<&CancellationToken>,
+) -> Result<FetchedSubscription, FetchAttemptError> {
+    if let Some(tok) = cancel {
+        if tok.is_cancelled() {
+            return Err(FetchAttemptError {
+                kind: FetchFailureKind::Terminal,
+                error: AppError::Conflict("订阅拉取已取消".to_string()),
+            });
+        }
+        tokio::select! {
+            biased;
+            () = tok.cancelled() => Err(FetchAttemptError {
+                kind: FetchFailureKind::Terminal,
+                error: AppError::Conflict("订阅拉取已取消".to_string()),
+            }),
+            res = download_bounded(client, url) => res,
+        }
+    } else {
+        download_bounded(client, url).await
     }
 }
 
-async fn download_bounded(client: &reqwest::Client, url: &str) -> AppResult<FetchedSubscription> {
+async fn download_bounded(
+    client: &reqwest::Client,
+    url: &str,
+) -> Result<FetchedSubscription, FetchAttemptError> {
     // Strip URL from reqwest errors so subscription tokens never leak into logs/UI.
     let resp = client.get(url).send().await.map_err(|err| {
         let sanitized = err.without_url();
-        AppError::Portable(format!("拉取订阅失败: {sanitized}"))
+        let mut is_tls_or_redirect = sanitized.is_redirect();
+        let mut cursor: Option<&(dyn std::error::Error + 'static)> = Some(&sanitized);
+        while let Some(src) = cursor {
+            let lower = src.to_string().to_ascii_lowercase();
+            if lower.contains("certificate")
+                || lower.contains("tls")
+                || lower.contains("降级重定向")
+                || lower.contains("重定向次数过多")
+                || lower.contains("不支持的重定向协议")
+            {
+                is_tls_or_redirect = true;
+                break;
+            }
+            cursor = src.source();
+        }
+        FetchAttemptError {
+            kind: if is_tls_or_redirect {
+                FetchFailureKind::Terminal
+            } else {
+                FetchFailureKind::NetworkOrServer
+            },
+            error: AppError::Portable(format!("拉取订阅失败: {sanitized}")),
+        }
     })?;
 
-    if !resp.status().is_success() {
-        return Err(AppError::Portable(format!(
-            "订阅服务器返回异常状态码: HTTP {}",
-            resp.status().as_u16()
-        )));
+    let status = resp.status();
+    if !status.is_success() {
+        let code = status.as_u16();
+        let kind = match code {
+            403 | 406 => FetchFailureKind::UaBlocked { status: code },
+            401 | 404 | 410 => FetchFailureKind::Terminal,
+            429 => {
+                let retry_hint = resp
+                    .headers()
+                    .get(reqwest::header::RETRY_AFTER)
+                    .and_then(|v| v.to_str().ok())
+                    .and_then(retry_seconds)
+                    .map(|v| format!("（建议等待 {v} 秒后重试）"))
+                    .unwrap_or_default();
+                return Err(FetchAttemptError {
+                    kind: FetchFailureKind::Terminal,
+                    error: AppError::Portable(format!("订阅服务器限流: HTTP 429{retry_hint}")),
+                });
+            }
+            500..=599 => FetchFailureKind::NetworkOrServer,
+            _ => FetchFailureKind::Terminal,
+        };
+        return Err(FetchAttemptError {
+            kind,
+            error: AppError::Portable(format!("订阅服务器返回异常状态码: HTTP {code}")),
+        });
     }
 
     let user_info = resp
@@ -221,19 +428,28 @@ async fn download_bounded(client: &reqwest::Client, url: &str) -> AppResult<Fetc
     while let Some(chunk) = stream.next().await {
         let chunk = chunk.map_err(|err| {
             let sanitized = err.without_url();
-            AppError::Portable(format!("读取订阅响应流失败: {sanitized}"))
+            FetchAttemptError {
+                kind: FetchFailureKind::NetworkOrServer,
+                error: AppError::Portable(format!("读取订阅响应流失败: {sanitized}")),
+            }
         })?;
         if out.len().saturating_add(chunk.len()) > MAX_SUBSCRIPTION_BYTES {
-            return Err(AppError::InvalidInput(format!(
-                "订阅体积超过最大限制（{} MiB）",
-                MAX_SUBSCRIPTION_BYTES / (1024 * 1024)
-            )));
+            return Err(FetchAttemptError {
+                kind: FetchFailureKind::Terminal,
+                error: AppError::InvalidInput(format!(
+                    "订阅体积超过最大限制（{} MiB）",
+                    MAX_SUBSCRIPTION_BYTES / (1024 * 1024)
+                )),
+            });
         }
         out.extend_from_slice(&chunk);
     }
 
     if out.is_empty() {
-        return Err(AppError::InvalidInput("订阅返回内容为空".to_string()));
+        return Err(FetchAttemptError {
+            kind: FetchFailureKind::Terminal,
+            error: AppError::InvalidInput("订阅返回内容为空".to_string()),
+        });
     }
     Ok(FetchedSubscription {
         bytes: out,
@@ -470,6 +686,22 @@ pub fn last_known_good_path(profiles_dir: &Path) -> PathBuf {
 
 #[cfg(test)]
 mod tests {
+    #[test]
+    fn retry_hint_only_accepts_decimal_seconds() {
+        assert_eq!(retry_seconds(" 0042 "), Some(42));
+        for invalid in [
+            "",
+            "+42",
+            "-1",
+            "1.5",
+            "18446744073709551616",
+            "10\r\nsecret",
+            "Mon, 01 Jan",
+        ] {
+            assert_eq!(retry_seconds(invalid), None);
+        }
+        assert!(SUBSCRIPTION_USER_AGENTS[0].ends_with(env!("CARGO_PKG_VERSION")));
+    }
     use super::*;
 
     #[test]
@@ -581,5 +813,73 @@ rules:
                 .as_deref(),
             Some("MyProvider")
         );
+    }
+
+    #[tokio::test]
+    async fn fetch_subscription_retries_ua_on_403_and_stops_immediately_on_401() {
+        use std::sync::atomic::{AtomicUsize, Ordering};
+        use std::sync::Arc;
+        use tokio::io::{AsyncReadExt, AsyncWriteExt};
+        use tokio::net::TcpListener;
+
+        // 1) Server rejects first UA with 403 and accepts second UA with 200.
+        let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = listener.local_addr().unwrap();
+        let hits = Arc::new(AtomicUsize::new(0));
+        let hits_clone = hits.clone();
+        let server = tokio::spawn(async move {
+            for _ in 0..2 {
+                let (mut sock, _) = listener.accept().await.unwrap();
+                let mut buf = [0u8; 2048];
+                let n = sock.read(&mut buf).await.unwrap();
+                let req = String::from_utf8_lossy(&buf[..n]);
+                let attempt = hits_clone.fetch_add(1, Ordering::SeqCst);
+                let resp = if attempt == 0 || req.contains("Tide07/") {
+                    "HTTP/1.1 403 Forbidden\r\nContent-Length: 9\r\nConnection: close\r\n\r\nforbidden"
+                } else {
+                    "HTTP/1.1 200 OK\r\nContent-Length: 12\r\nConnection: close\r\n\r\nproxies: []\n"
+                };
+                sock.write_all(resp.as_bytes()).await.unwrap();
+            }
+        });
+
+        let fetched = fetch_subscription(&format!("http://{addr}/sub"), None, None)
+            .await
+            .expect("should succeed after UA fallback");
+        assert_eq!(fetched.bytes, b"proxies: []\n");
+        assert_eq!(hits.load(Ordering::SeqCst), 2);
+        server.await.unwrap();
+
+        // 2) Server returns 401: must terminate immediately on first attempt without retrying.
+        let listener_401 = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr_401 = listener_401.local_addr().unwrap();
+        let hits_401 = Arc::new(AtomicUsize::new(0));
+        let hits_401_clone = hits_401.clone();
+        let server_401 = tokio::spawn(async move {
+            let (mut sock, _) = listener_401.accept().await.unwrap();
+            let mut buf = [0u8; 1024];
+            let _ = sock.read(&mut buf).await;
+            hits_401_clone.fetch_add(1, Ordering::SeqCst);
+            let _ = sock
+                .write_all(
+                    b"HTTP/1.1 401 Unauthorized\r\nContent-Length: 0\r\nConnection: close\r\n\r\n",
+                )
+                .await;
+        });
+
+        let err = fetch_subscription(&format!("http://{addr_401}/sub"), None, None)
+            .await
+            .expect_err("401 should fail");
+        assert!(err.to_string().contains("401"));
+        assert_eq!(hits_401.load(Ordering::SeqCst), 1);
+        server_401.await.unwrap();
+
+        // 3) Pre-cancelled token terminates immediately.
+        let tok = CancellationToken::new();
+        tok.cancel();
+        let cancel_err = fetch_subscription(&format!("http://{addr_401}/sub"), None, Some(&tok))
+            .await
+            .expect_err("cancelled");
+        assert!(cancel_err.to_string().contains("已取消"));
     }
 }

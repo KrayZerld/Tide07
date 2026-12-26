@@ -8,7 +8,7 @@ use std::sync::Mutex;
 
 use tauri::Manager;
 #[cfg(desktop)]
-use tauri::RunEvent;
+use tauri::{Emitter, RunEvent};
 use tracing_subscriber::EnvFilter;
 
 use crate::commands::AppState;
@@ -19,7 +19,7 @@ use crate::domain::single_instance::UserInstanceGuard;
 use crate::shell::config::ConfigStore;
 #[cfg(desktop)]
 use crate::shell::tray::{
-    ensure_main_window, main_window_min_size, persist_window_geometry, setup_tray,
+    ensure_main_window, main_window_min_size, persist_window_geometry, setup_tray, sync_tray_state,
     TaskbarThemeWatcher, TrayLifecycle, TraySpec, MAIN_WINDOW_LABEL,
 };
 
@@ -79,9 +79,15 @@ pub fn run() {
     #[cfg(desktop)]
     let lifecycle_for_single_instance = lifecycle.clone();
 
+    let silent_boot = std::env::args().any(|a| a.eq_ignore_ascii_case("--silent"));
+
     #[cfg(desktop)]
     let builder = tauri::Builder::default().plugin(tauri_plugin_single_instance::init(
-        move |app, _args, _cwd| {
+        move |app, args, _cwd| {
+            // Second instance launched with `--silent` exits quietly without popping the window.
+            if args.iter().any(|a| a.eq_ignore_ascii_case("--silent")) {
+                return;
+            }
             let app_for_main = app.clone();
             let lifecycle = lifecycle_for_single_instance.clone();
             let _ = app.run_on_main_thread(move || {
@@ -112,6 +118,29 @@ pub fn run() {
             paths
                 .ensure_writable_dirs()
                 .unwrap_or_else(|err| startup_failed(err));
+            let config = Arc::new(ConfigStore::load_from_dir(paths.data_dir.clone()));
+            let profiles = Arc::new(ProfileStore::load(
+                paths.profiles_index_file.clone(),
+                paths.profiles_dir.clone(),
+            ));
+            let pinned_core_sha256 = option_env!("TIDE07_CONCORD_SHA256")
+                .map(str::trim)
+                .filter(|s| !s.is_empty())
+                .map(str::to_string);
+            let controller = TideController::new(
+                paths.clone(),
+                config.clone(),
+                profiles,
+                pinned_core_sha256,
+            );
+            controller.bind_state_events(app.handle().clone());
+            let boot_recovery = controller.recover_stale_proxy_on_boot();
+            if let Err(err) = crate::domain::geo_updater::apply_pending_geo_update(&paths) {
+                if crate::domain::geo_updater::get_geo_assets_status(&paths).pending_restart {
+                    startup_failed(format!("Geo 事务恢复失败，已保留清单与备份: {err}"));
+                }
+                tracing::warn!(%err, "discarded invalid Geo staging after restoring previous assets");
+            }
             match paths.seed_geo_assets() {
                 Ok(n) if n > 0 => {
                     tracing::info!(
@@ -123,22 +152,8 @@ pub fn run() {
                 Err(err) => tracing::warn!(%err, "failed to seed offline Geo assets"),
             }
 
-            let config = Arc::new(ConfigStore::load_from_dir(paths.data_dir.clone()));
-            let profiles = Arc::new(ProfileStore::load(
-                paths.profiles_index_file.clone(),
-                paths.profiles_dir.clone(),
-            ));
-            let pinned_core_sha256 = option_env!("TIDE07_CONCORD_SHA256")
-                .map(str::trim)
-                .filter(|s| !s.is_empty())
-                .map(str::to_string);
-            let controller = Arc::new(TideController::new(
-                paths.clone(),
-                config.clone(),
-                profiles,
-                pinned_core_sha256,
-            ));
-            controller.recover_stale_proxy_on_boot();
+            let initial_snap = controller.snapshot();
+            let controller_for_boot = controller.clone();
             TideController::spawn_auto_refresh_loop(controller.clone(), app.handle().clone());
 
             app.manage(AppState {
@@ -153,20 +168,11 @@ pub fn run() {
                     startup_failed(err);
                 }
 
-                // `tauri.conf.json` sets `create: false` so the initial WebView2
-                // is created strictly with `<AppDir>/data/webview2` as data_directory.
-                ensure_main_window(
-                    app.handle(),
-                    lifecycle_for_setup.clone(),
-                    config.clone(),
-                    Some(paths.webview2_dir.clone()),
-                );
-
                 let watcher = setup_tray(
                     app.handle(),
                     TRAY_SPEC.clone(),
                     lifecycle_for_setup.clone(),
-                    config,
+                    config.clone(),
                     Some(paths.webview2_dir.clone()),
                 )
                 .unwrap_or_else(|err| {
@@ -174,6 +180,29 @@ pub fn run() {
                     startup_failed(err)
                 });
                 app.manage(TrayWatcherState(Mutex::new(Some(watcher))));
+                sync_tray_state(app.handle(), &initial_snap);
+
+                if silent_boot {
+                    let app_handle = app.handle().clone();
+                    tauri::async_runtime::spawn(async move {
+                        if let Some(snap) = controller_for_boot
+                            .maybe_auto_connect_on_silent_boot(boot_recovery)
+                            .await
+                        {
+                            sync_tray_state(&app_handle, &snap);
+                            let _ = app_handle.emit("tide://state", &snap);
+                        }
+                    });
+                } else {
+                    // `tauri.conf.json` sets `create: false` so the initial WebView2
+                    // is created strictly with `<AppDir>/data/webview2` as data_directory.
+                    ensure_main_window(
+                        app.handle(),
+                        lifecycle_for_setup.clone(),
+                        config,
+                        Some(paths.webview2_dir.clone()),
+                    );
+                }
             }
 
             Ok(())
@@ -202,8 +231,22 @@ pub fn run() {
             commands::stop_traffic_watch,
             commands::start_log_watch,
             commands::stop_log_watch,
+            commands::start_connection_watch,
+            commands::stop_connection_watch,
+            commands::close_connections,
+            commands::toggle_favorite_node,
             commands::start_delay_test,
             commands::cancel_delay_test,
+            commands::get_autostart_status,
+            commands::set_autostart_enabled,
+            commands::get_geo_status,
+            commands::update_geo_assets,
+            commands::probe_exit_ip_info,
+            commands::probe_services_status,
+            commands::get_service_presets,
+            commands::set_service_check_ids,
+            commands::check_app_update,
+            commands::open_release_url,
         ])
         .build(tauri::generate_context!())
         .unwrap_or_else(|err| startup_failed(err));

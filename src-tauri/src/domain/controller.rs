@@ -1,4 +1,4 @@
-use std::collections::{BTreeMap, HashMap};
+use std::collections::{BTreeMap, HashMap, HashSet};
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
@@ -8,6 +8,7 @@ use serde_json::Value;
 use tokio::sync::Mutex as AsyncMutex;
 use tokio_util::sync::CancellationToken;
 
+use crate::domain::geo_updater::{self, GeoTransaction, GeoUpdateResult};
 use crate::domain::ipc::protocol::{
     ApplySource, ClientInfo, ConfigApplyParams, ConfigPatchParams, ConfigValidateParams,
     CoreInitParams, DelayRunParams, EngineStatus, HelloParams, LogWatchParams, ProfileRef,
@@ -19,15 +20,16 @@ use crate::domain::profiles::{
     ProfileStore, ProfileSummary, ProfilesIndex,
 };
 use crate::domain::ruleset::{
-    compose_pool_yaml, sanitize_prefix, PoolSource, RulesetPreset, UNIFIED_AUTO_GROUP,
-    UNIFIED_PROXY_GROUP,
+    compose_pool_yaml, sanitize_prefix, PoolSource, RulesetPreset, UNIFIED_AI_GROUP,
+    UNIFIED_AUTO_GROUP, UNIFIED_PROXY_GROUP, UNIFIED_STEAM_GROUP,
 };
 use crate::domain::sidecar::ConcordSidecar;
 use crate::domain::subscription::{
     fetch_subscription, sanitize_and_admit_clash_yaml, write_bytes_atomic,
 };
 use crate::domain::win_proxy::{
-    apply_system_proxy, restore_system_proxy, verify_loopback_port_owner, RestoreOutcome,
+    apply_system_proxy_with_guard, has_external_system_proxy, restore_system_proxy,
+    verify_loopback_port_owner, RestoreOutcome,
 };
 use crate::shell::config::ConfigStore;
 use crate::shell::error::{AppError, AppResult};
@@ -46,6 +48,13 @@ pub enum SidecarState {
     Down,
     Booting,
     Ready,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum BootRecoveryStatus {
+    Clean,
+    Restored,
+    UnsafeToAutoConnect,
 }
 
 #[derive(Debug, Clone, Copy, Serialize, Deserialize, PartialEq, Eq)]
@@ -74,10 +83,13 @@ pub struct ControllerSnapshot {
     pub engine_state: EngineRunState,
     pub proxy_state: ProxyOwnershipState,
     pub session_epoch: u64,
+    pub route_generation: u64,
     pub config_revision: u64,
     pub desired_running: bool,
     pub mode: TunnelMode,
     pub mixed_port: Option<u16>,
+    /// Current primary selected proxy node label (for Console & dynamic Tray).
+    pub active_node_label: Option<String>,
     /// Active profile ID (used when `pool_mode == false`).
     pub active_profile_id: Option<String>,
     /// Global Aggregated Pool Mode switch (`true` = pool + unified rules; `false` = single active profile).
@@ -86,6 +98,8 @@ pub struct ControllerSnapshot {
     pub pool_base_profile_id: Option<String>,
     /// Redacted summaries of all saved profiles (raw URLs with tokens are never exposed).
     pub profiles: Vec<ProfileSummary>,
+    /// User-starred proxy node names persisted across refreshes.
+    pub favorite_nodes: Vec<String>,
     /// Global background silent-refresh configuration.
     pub auto_refresh: AutoRefreshConfig,
     /// Sanitized host of the active profile (kept for concise Console display).
@@ -103,12 +117,34 @@ struct InnerState {
     node_original_names: HashMap<String, String>,
     preview_loaded_revision: Option<u64>,
     active_cancel: Option<CancellationToken>,
+    import_cancel: Option<CancellationToken>,
+    refresh_cancels: HashMap<String, (u64, CancellationToken)>,
     traffic_cancel: Option<CancellationToken>,
     log_cancel: Option<CancellationToken>,
+    connection_cancel: Option<CancellationToken>,
+    connection_watch_gen: u64,
     delay_cancel: Option<CancellationToken>,
     delay_run_id: u64,
     refresh_backoff: HashMap<String, Instant>,
     refresh_generations: HashMap<String, u64>,
+}
+
+enum RefreshOutcome {
+    Updated(Box<ControllerSnapshot>),
+    Skipped,
+}
+
+struct RefreshCancelGuard<'a> {
+    controller: &'a TideController,
+    profile_id: String,
+    gen: u64,
+}
+
+impl Drop for RefreshCancelGuard<'_> {
+    fn drop(&mut self) {
+        self.controller
+            .clear_refresh_cancel(&self.profile_id, self.gen);
+    }
 }
 
 struct EffectiveBuild {
@@ -122,6 +158,8 @@ struct EffectiveBuild {
 /// transactional switching, background silent refresh, verified Mixed Port
 /// readiness, and WinINet proxy safety.
 pub struct TideController {
+    weak: std::sync::Weak<Self>,
+    events: std::sync::OnceLock<tauri::AppHandle>,
     paths: Arc<PortablePaths>,
     config: Arc<ConfigStore>,
     profiles: Arc<ProfileStore>,
@@ -133,6 +171,54 @@ pub struct TideController {
     proxy_lock: Mutex<()>,
     sidecar: AsyncMutex<Option<ConcordSidecar>>,
     op_lock: AsyncMutex<()>,
+}
+
+// Single-profile nodes keep their YAML names. Only remove names that no
+// remaining subscription also supplies.
+fn profile_nodes(path: &std::path::Path) -> Option<HashSet<String>> {
+    let raw = std::fs::read_to_string(path).ok()?;
+    let docs = yaml_rust2::YamlLoader::load_from_str(&raw).ok()?;
+    Some(
+        docs.first()?["proxies"]
+            .as_vec()
+            .into_iter()
+            .flatten()
+            .filter_map(|node| node["name"].as_str().map(|n| n.trim().to_string()))
+            .collect(),
+    )
+}
+
+fn update_favorites(
+    index: &mut ProfilesIndex,
+    id: &str,
+    old: &str,
+    new: Option<&str>,
+    owners: &HashMap<String, String>,
+) {
+    let mut seen = HashSet::new();
+    index.favorite_nodes.retain_mut(|name| {
+        if let Some(rest) = name.strip_prefix(old) {
+            if owners.get(name).is_none_or(|owner| owner == id) {
+                let Some(prefix) = new else { return false };
+                *name = format!("{prefix}{rest}");
+            }
+        }
+        seen.insert(name.clone())
+    });
+}
+
+fn close_connection(map: &mut HashMap<String, Value>, total: &mut usize, key: &str) {
+    if map.remove(key).is_some() || *total > map.len() {
+        *total = total.saturating_sub(1).max(map.len());
+    }
+}
+
+fn conn_id_key(val: Option<&Value>) -> Option<String> {
+    match val? {
+        Value::Number(n) => Some(n.to_string()),
+        Value::String(s) if !s.trim().is_empty() => Some(s.trim().to_string()),
+        _ => None,
+    }
 }
 
 fn parse_tunnel_mode(raw: Option<&str>) -> TunnelMode {
@@ -167,7 +253,17 @@ fn sync_profiles_into_snapshot(
     snap.pool_mode = index.pool_mode;
     snap.pool_base_profile_id = index.pool_base_profile_id.clone();
     snap.profiles = index.summaries();
+    snap.favorite_nodes = index.favorite_nodes.clone();
     snap.auto_refresh = index.auto_refresh;
+    snap.active_node_label = if index.pool_mode {
+        index
+            .selections
+            .get(UNIFIED_PROXY_GROUP)
+            .cloned()
+            .or_else(|| Some(UNIFIED_AUTO_GROUP.to_string()))
+    } else {
+        index.selections.values().next().cloned()
+    };
 
     if index.pool_mode {
         let enabled_with_file: Vec<&ProfileRecord> = index
@@ -214,7 +310,7 @@ impl TideController {
         config: Arc<ConfigStore>,
         profiles: Arc<ProfileStore>,
         expected_core_sha256: Option<String>,
-    ) -> Self {
+    ) -> Arc<Self> {
         let persisted = config.get();
         let mode = parse_tunnel_mode(persisted.proxy_mode.as_deref());
         let index = profiles.snapshot();
@@ -224,14 +320,17 @@ impl TideController {
             engine_state: EngineRunState::Stopped,
             proxy_state: ProxyOwnershipState::Released,
             session_epoch: 0,
+            route_generation: 0,
             config_revision: 0,
             desired_running: false,
             mode,
             mixed_port: None,
+            active_node_label: None,
             active_profile_id: None,
             pool_mode: true,
             pool_base_profile_id: None,
             profiles: Vec::new(),
+            favorite_nodes: Vec::new(),
             auto_refresh: AutoRefreshConfig::default(),
             subscription_host: None,
             has_subscription_url: false,
@@ -242,7 +341,9 @@ impl TideController {
         };
         sync_profiles_into_snapshot(&mut snapshot, &index, &profiles);
 
-        Self {
+        Arc::new_cyclic(|weak| Self {
+            weak: weak.clone(),
+            events: Default::default(),
             paths,
             config,
             profiles,
@@ -254,8 +355,12 @@ impl TideController {
                 node_original_names: HashMap::new(),
                 preview_loaded_revision: None,
                 active_cancel: None,
+                import_cancel: None,
+                refresh_cancels: HashMap::new(),
                 traffic_cancel: None,
                 log_cancel: None,
+                connection_cancel: None,
+                connection_watch_gen: 0,
                 delay_cancel: None,
                 delay_run_id: 0,
                 refresh_backoff: HashMap::new(),
@@ -264,7 +369,11 @@ impl TideController {
             proxy_lock: Mutex::new(()),
             sidecar: AsyncMutex::new(None),
             op_lock: AsyncMutex::new(()),
-        }
+        })
+    }
+
+    pub fn bind_state_events(&self, app: tauri::AppHandle) {
+        let _ = self.events.set(app);
     }
 
     pub fn snapshot(&self) -> ControllerSnapshot {
@@ -277,23 +386,67 @@ impl TideController {
 
     /// Attempts to recover any stale system proxy left behind by a previous
     /// crash (strictly gated by `owner_sid` + `machine_id` + managed fields).
-    pub fn recover_stale_proxy_on_boot(&self) {
+    pub fn recover_stale_proxy_on_boot(&self) -> BootRecoveryStatus {
         let _proxy_guard = self.proxy_lock.lock().unwrap_or_else(|e| e.into_inner());
         match restore_system_proxy(&self.paths.proxy_backup_file) {
+            Ok(RestoreOutcome::NoRecord) => BootRecoveryStatus::Clean,
             Ok(RestoreOutcome::Restored) => {
                 tracing::info!("recovered stale system proxy from previous session");
+                BootRecoveryStatus::Restored
             }
             Ok(RestoreOutcome::OwnershipLost) => {
                 self.update_snapshot(|s| {
                     s.proxy_state = ProxyOwnershipState::OwnershipLost;
                 });
+                BootRecoveryStatus::UnsafeToAutoConnect
             }
-            Ok(RestoreOutcome::NoRecord | RestoreOutcome::ForeignRecordSkipped) => {}
+            Ok(RestoreOutcome::ForeignRecordSkipped) => BootRecoveryStatus::UnsafeToAutoConnect,
             Err(err) => {
                 tracing::warn!(%err, "failed to recover stale system proxy on boot");
                 self.update_snapshot(|s| {
                     s.last_error = Some(format!("启动时恢复残留系统代理失败: {err}"));
                 });
+                BootRecoveryStatus::UnsafeToAutoConnect
+            }
+        }
+    }
+
+    /// Evaluates silent-boot safety gates and resumes the proxy tunnel if and
+    /// only if the user previously left Tide07 connected, a valid profile exists,
+    /// boot recovery succeeded cleanly, and no external proxy/PAC is active.
+    pub async fn maybe_auto_connect_on_silent_boot(
+        &self,
+        boot_status: BootRecoveryStatus,
+    ) -> Option<ControllerSnapshot> {
+        if boot_status == BootRecoveryStatus::UnsafeToAutoConnect {
+            tracing::warn!("skipping silent auto-connect: boot proxy recovery was unsafe");
+            return None;
+        }
+        if !self.config.get().resume_on_start {
+            return None;
+        }
+        if !self.snapshot().has_profile {
+            return None;
+        }
+        match has_external_system_proxy() {
+            Ok(true) => {
+                tracing::warn!(
+                    "skipping silent auto-connect: external system proxy or PAC is already active"
+                );
+                return None;
+            }
+            Err(err) => {
+                tracing::warn!(%err, "skipping silent auto-connect: failed to inspect system proxy");
+                return None;
+            }
+            Ok(false) => {}
+        }
+
+        match self.connect_with_guard(true).await {
+            Ok(snap) => Some(snap),
+            Err(err) => {
+                tracing::warn!(%err, "silent boot auto-connect failed; staying in standby");
+                Some(self.snapshot())
             }
         }
     }
@@ -313,7 +466,7 @@ impl TideController {
         custom_name: Option<String>,
     ) -> AppResult<ControllerSnapshot> {
         self.ensure_not_shutting_down()?;
-        let cancel = self.replace_active_cancel();
+        let cancel = self.replace_import_cancel();
         let fallback_port = {
             let snap = self.snapshot();
             if snap.engine_state == EngineRunState::Running {
@@ -323,13 +476,7 @@ impl TideController {
             }
         };
 
-        let fetched = tokio::select! {
-            biased;
-            () = cancel.cancelled() => {
-                return Err(AppError::Conflict("订阅导入已取消".to_string()));
-            }
-            res = fetch_subscription(&url, fallback_port) => res?,
-        };
+        let fetched = fetch_subscription(&url, fallback_port, Some(&cancel)).await?;
 
         let raw_text = String::from_utf8(fetched.bytes).map_err(|_| {
             AppError::InvalidInput("订阅内容不是有效的 UTF-8 YAML 文本".to_string())
@@ -369,6 +516,9 @@ impl TideController {
 
         // Build prospective index to validate the added subscription (either inside pool or standalone).
         let mut prospective = current_index.clone();
+        if current_index.pool_mode || current_index.active_id.is_none() {
+            self.cancel_delay_test();
+        }
         prospective.profiles.push(new_record.clone());
         if prospective.active_id.is_none() {
             prospective.active_id = Some(id.clone());
@@ -485,6 +635,9 @@ impl TideController {
                 guard.node_original_names = orig;
             }
             guard.snapshot.config_revision += 1;
+            if applied_effective_yaml.is_some() {
+                guard.snapshot.route_generation = guard.snapshot.route_generation.saturating_add(1);
+            }
             guard.snapshot.last_error = None;
             sync_profiles_into_snapshot(&mut guard.snapshot, &next_index, &self.profiles);
         }
@@ -508,6 +661,13 @@ impl TideController {
     /// - Inactive profile: updates `<id>.yaml` and metadata without interrupting
     ///   the active connection (and in `silent` mode avoids booting Sidecar if down).
     pub async fn refresh_profile(&self, id: String, silent: bool) -> AppResult<ControllerSnapshot> {
+        match self.refresh_profile_inner(id, silent).await? {
+            RefreshOutcome::Updated(snap) => Ok(*snap),
+            RefreshOutcome::Skipped => Ok(self.snapshot()),
+        }
+    }
+
+    async fn refresh_profile_inner(&self, id: String, silent: bool) -> AppResult<RefreshOutcome> {
         self.ensure_not_shutting_down()?;
         let record = self
             .profiles
@@ -520,13 +680,16 @@ impl TideController {
             .filter(|u| !u.trim().is_empty())
             .ok_or_else(|| AppError::InvalidInput("该订阅未保存拉取地址".to_string()))?;
 
-        // Track per-profile refresh generation so a slower/stale background refresh
-        // can never overwrite a newer manual refresh that completed first.
-        let my_gen = {
-            let mut guard = self.state.lock().unwrap_or_else(|e| e.into_inner());
-            let entry = guard.refresh_generations.entry(id.clone()).or_insert(0);
-            *entry += 1;
-            *entry
+        // Atomically assign per-profile refresh generation and register cancellation token.
+        // Manual refreshes supersede existing tasks; silent refreshes skip if a refresh is already in flight.
+        // RAII guard keeps the token registered across download, YAML validation, op_lock, and commit.
+        let Some((my_gen, refresh_cancel)) = self.begin_refresh_attempt(&id, silent) else {
+            return Ok(RefreshOutcome::Skipped);
+        };
+        let _refresh_guard = RefreshCancelGuard {
+            controller: self,
+            profile_id: id.clone(),
+            gen: my_gen,
         };
 
         let fallback_port = {
@@ -538,16 +701,7 @@ impl TideController {
             }
         };
 
-        let fetched = if silent {
-            fetch_subscription(&url, fallback_port).await
-        } else {
-            let cancel = self.replace_active_cancel();
-            tokio::select! {
-                biased;
-                () = cancel.cancelled() => Err(AppError::Conflict("订阅刷新已取消".to_string())),
-                res = fetch_subscription(&url, fallback_port) => res,
-            }
-        };
+        let fetched = fetch_subscription(&url, fallback_port, Some(&refresh_cancel)).await;
 
         let fetched = match fetched {
             Ok(f) => f,
@@ -617,6 +771,9 @@ impl TideController {
         let mut new_orig_names: Option<HashMap<String, String>> = None;
         let mut applied_effective_yaml: Option<String> = None;
 
+        if is_live_participant {
+            self.cancel_delay_test();
+        }
         // P1-R05: Validate and apply using in-memory override without touching `<id>.yaml`
         // until Concord has accepted the candidate.
         let apply_step: AppResult<()> = async {
@@ -725,11 +882,15 @@ impl TideController {
             guard.refresh_backoff.remove(&id);
             guard.snapshot.config_revision += 1;
             if is_live_participant {
+                if was_running {
+                    guard.snapshot.route_generation =
+                        guard.snapshot.route_generation.saturating_add(1);
+                }
                 guard.snapshot.last_error = None;
             }
             sync_profiles_into_snapshot(&mut guard.snapshot, &next_index, &self.profiles);
         }
-        Ok(self.snapshot())
+        Ok(RefreshOutcome::Updated(Box::new(self.snapshot())))
     }
 
     /// Switches the active profile (used when `pool_mode == false`).
@@ -751,6 +912,7 @@ impl TideController {
             ));
         }
 
+        self.cancel_delay_test();
         let raw_yaml = std::fs::read_to_string(&target_yaml).map_err(AppError::Io)?;
         let was_running = self.snapshot().engine_state == EngineRunState::Running;
         let current_port = self.snapshot().mixed_port;
@@ -794,6 +956,9 @@ impl TideController {
 
         self.update_snapshot(|s| {
             s.config_revision += 1;
+            if was_running && !current_index.pool_mode {
+                s.route_generation = s.route_generation.saturating_add(1);
+            }
             s.last_error = None;
             sync_profiles_into_snapshot(s, &next_index, &self.profiles);
         });
@@ -812,6 +977,7 @@ impl TideController {
         }
 
         let mut prospective = current_index.clone();
+        self.cancel_delay_test();
         prospective.pool_mode = enabled;
         if !enabled && prospective.active_id.is_none() {
             prospective.active_id = prospective.profiles.first().map(|p| p.id.clone());
@@ -870,6 +1036,9 @@ impl TideController {
             guard.node_owner_map = new_owner_map;
             guard.node_original_names = new_orig_names;
             guard.snapshot.config_revision += 1;
+            if was_running {
+                guard.snapshot.route_generation = guard.snapshot.route_generation.saturating_add(1);
+            }
             guard.snapshot.last_error = None;
             sync_profiles_into_snapshot(&mut guard.snapshot, &next_index, &self.profiles);
         }
@@ -895,6 +1064,9 @@ impl TideController {
 
         let mut prospective = current_index.clone();
         if let Some(p) = prospective.profiles.iter_mut().find(|p| p.id == id) {
+            if current_index.pool_mode {
+                self.cancel_delay_test();
+            }
             p.enabled_in_pool = enabled;
         }
 
@@ -962,6 +1134,9 @@ impl TideController {
                 guard.node_original_names = orig;
             }
             guard.snapshot.config_revision += 1;
+            if applied_yaml.is_some() {
+                guard.snapshot.route_generation = guard.snapshot.route_generation.saturating_add(1);
+            }
             guard.snapshot.last_error = None;
             sync_profiles_into_snapshot(&mut guard.snapshot, &next_index, &self.profiles);
         }
@@ -981,6 +1156,9 @@ impl TideController {
         let Some(rec) = current_index.find(&id) else {
             return Err(AppError::InvalidInput("目标订阅不存在".to_string()));
         };
+        if current_index.pool_mode && rec.enabled_in_pool {
+            self.cancel_delay_test();
+        }
         let old_prefix = format!("[{}] ", sanitize_prefix(&rec.name));
         let new_prefix = format!("[{}] ", sanitize_prefix(&trimmed));
         let current_owner_map = {
@@ -1046,6 +1224,7 @@ impl TideController {
                     if let Some(p) = idx.profiles.iter_mut().find(|p| p.id == id) {
                         p.name = trimmed;
                     }
+                    update_favorites(idx, &id, &old_prefix, Some(&new_prefix), &current_owner_map);
                     if old_prefix != new_prefix {
                         for val in idx.selections.values_mut() {
                             let belongs_to_id = if current_owner_map.is_empty() {
@@ -1088,6 +1267,29 @@ impl TideController {
         let Some(target) = snap_index.find(&id).cloned() else {
             return Err(AppError::InvalidInput("目标订阅不存在".to_string()));
         };
+        let affects_active = if snap_index.pool_mode {
+            target.enabled_in_pool
+        } else {
+            snap_index.active_id.as_deref() == Some(id.as_str())
+        };
+        if affects_active {
+            self.cancel_delay_test();
+        }
+        let mut exclusive = HashSet::new();
+        if !snap_index.favorite_nodes.is_empty() {
+            exclusive = profile_nodes(&self.profiles.yaml_path(&id)).unwrap_or_default();
+            exclusive.retain(|name| snap_index.favorite_nodes.contains(name));
+            for other in snap_index.profiles.iter().filter(|p| p.id != id) {
+                if exclusive.is_empty() {
+                    break;
+                }
+                let Some(shared) = profile_nodes(&self.profiles.yaml_path(&other.id)) else {
+                    exclusive.clear();
+                    break;
+                };
+                exclusive.retain(|name| !shared.contains(name));
+            }
+        }
         let deleted_prefix = format!("[{}] ", sanitize_prefix(&target.name));
         let current_owner_map = {
             self.state
@@ -1169,6 +1371,8 @@ impl TideController {
                 current_mode,
                 &prev_selections,
                 |idx| {
+                    idx.favorite_nodes.retain(|name| !exclusive.contains(name));
+                    update_favorites(idx, &id, &deleted_prefix, None, &current_owner_map);
                     idx.profiles.retain(|p| p.id != id);
                     if idx.active_id.as_deref() == Some(id.as_str()) {
                         idx.active_id = idx.profiles.first().map(|p| p.id.clone());
@@ -1202,6 +1406,9 @@ impl TideController {
             guard.refresh_backoff.remove(&id);
             guard.refresh_generations.remove(&id);
             guard.snapshot.config_revision += 1;
+            if applied_yaml.is_some() {
+                guard.snapshot.route_generation = guard.snapshot.route_generation.saturating_add(1);
+            }
             sync_profiles_into_snapshot(&mut guard.snapshot, &next_index, &self.profiles);
         }
         Ok(self.snapshot())
@@ -1279,9 +1486,10 @@ impl TideController {
             if self.is_shutting_down() {
                 break;
             }
-            match self.refresh_profile(id, true).await {
-                Ok(snap) => {
-                    let _ = app.emit("tide://state", &snap);
+            match self.refresh_profile_inner(id, true).await {
+                Ok(RefreshOutcome::Updated(snap)) => {
+                    let _ = app.emit("tide://state", snap.as_ref());
+                    crate::shell::tray::sync_tray_state(app, &snap);
                     let _ = app.emit(
                         "tide://logs",
                         serde_json::json!([{
@@ -1291,8 +1499,16 @@ impl TideController {
                         }]),
                     );
                 }
+                Ok(RefreshOutcome::Skipped) => {
+                    tracing::debug!(
+                        profile = %name,
+                        "skipped background silent refresh because another refresh is already in flight"
+                    );
+                }
                 Err(err) => {
-                    let _ = app.emit("tide://state", self.snapshot());
+                    let snap = self.snapshot();
+                    let _ = app.emit("tide://state", &snap);
+                    crate::shell::tray::sync_tray_state(app, &snap);
                     let _ = app.emit(
                         "tide://logs",
                         serde_json::json!([{
@@ -1341,6 +1557,13 @@ impl TideController {
     /// Starts Concord, verifies Mixed Port ownership via `engine.state` +
     /// `GetExtendedTcpTable`, and then takes over Windows system proxy.
     pub async fn connect(&self) -> AppResult<ControllerSnapshot> {
+        self.connect_with_guard(false).await
+    }
+
+    async fn connect_with_guard(
+        &self,
+        reject_external_manual_proxy: bool,
+    ) -> AppResult<ControllerSnapshot> {
         self.ensure_not_shutting_down()?;
         let cancel = self.replace_active_cancel();
         let _guard = self.op_lock.lock().await;
@@ -1354,6 +1577,14 @@ impl TideController {
             return Ok(snap);
         }
 
+        if snap.sidecar_state == SidecarState::Ready && self.is_sidecar_dead_locked().await {
+            self.handle_exit_locked(snap.session_epoch).await;
+            if self.snapshot().proxy_state == ProxyOwnershipState::Owned {
+                return Err(AppError::Conflict(
+                    self.snapshot().last_error.unwrap_or_default(),
+                ));
+            }
+        }
         let current_index = self.profiles.snapshot();
         if current_index.profiles.is_empty() {
             return Err(AppError::InvalidInput(
@@ -1367,13 +1598,19 @@ impl TideController {
             s.last_error = None;
         });
 
-        let outcome = self.connect_inner(&current_index, &cancel).await;
+        let outcome = self
+            .connect_inner(&current_index, &cancel, reject_external_manual_proxy)
+            .await;
         match outcome {
             Ok(port) => {
+                if let Err(err) = self.config.update(|cfg| cfg.resume_on_start = true) {
+                    tracing::warn!(%err, "failed to persist resume_on_start=true");
+                }
                 self.update_snapshot(|s| {
                     s.engine_state = EngineRunState::Running;
                     s.proxy_state = ProxyOwnershipState::Owned;
                     s.mixed_port = Some(port);
+                    s.route_generation = s.route_generation.saturating_add(1);
                     s.last_error = None;
                 });
                 Ok(self.snapshot())
@@ -1398,15 +1635,23 @@ impl TideController {
     pub async fn disconnect(&self) -> AppResult<ControllerSnapshot> {
         self.stop_traffic_watch();
         self.stop_log_watch();
+        self.stop_connection_watch();
         self.cancel_delay_test();
         self.cancel_in_flight();
         let _guard = self.op_lock.lock().await;
-        self.disconnect_locked().await
+        let res = self.disconnect_locked().await;
+        if res.is_ok() {
+            if let Err(err) = self.config.update(|cfg| cfg.resume_on_start = false) {
+                tracing::warn!(%err, "failed to persist resume_on_start=false");
+            }
+        }
+        res
     }
 
     async fn disconnect_locked(&self) -> AppResult<ControllerSnapshot> {
         self.stop_traffic_watch();
         self.stop_log_watch();
+        self.stop_connection_watch();
         self.cancel_delay_test();
 
         self.update_snapshot(|s| {
@@ -1439,6 +1684,7 @@ impl TideController {
                     s.engine_state = EngineRunState::Stopped;
                     s.proxy_state = ProxyOwnershipState::OwnershipLost;
                     s.mixed_port = None;
+                    s.route_generation = s.route_generation.saturating_add(1);
                 });
                 Ok(self.snapshot())
             }
@@ -1447,6 +1693,7 @@ impl TideController {
                     s.engine_state = EngineRunState::Stopped;
                     s.proxy_state = ProxyOwnershipState::Released;
                     s.mixed_port = None;
+                    s.route_generation = s.route_generation.saturating_add(1);
                 });
                 Ok(self.snapshot())
             }
@@ -1462,11 +1709,90 @@ impl TideController {
         }
     }
 
+    pub async fn update_geo_assets(&self, active_port: Option<u16>) -> AppResult<GeoUpdateResult> {
+        let download = geo_updater::download_geo_assets(active_port).await?;
+        let _guard = self.op_lock.lock().await;
+        self.ensure_not_shutting_down()?;
+        let paths = &self.paths;
+        let mut tx = GeoTransaction::prepare(paths, &download)?;
+        let applied = match tx.replace(paths, &download) {
+            Ok(applied) => applied,
+            Err(err) => {
+                if geo_updater::get_geo_assets_status(paths).pending_restart {
+                    self.fail_session_locked(&err.to_string()).await;
+                }
+                return Err(err);
+            }
+        };
+        if applied {
+            self.cancel_delay_test();
+            if let Err(err) = tx.confirm(paths, || self.reload_geo_locked()).await {
+                if geo_updater::get_geo_assets_status(paths).pending_restart {
+                    self.fail_session_locked(&err.to_string()).await;
+                }
+                return Err(err);
+            }
+        }
+        Ok(GeoUpdateResult {
+            applied_immediately: applied,
+            pending_restart: !applied,
+            used_proxy: active_port.is_some(),
+            message: if applied {
+                "Country.mmdb 与 GeoSite.dat 已更新"
+            } else {
+                "资源已校验，文件被占用，将在重启后生效"
+            }
+            .into(),
+            status: geo_updater::get_geo_assets_status(paths),
+        })
+    }
+
+    async fn reload_geo_locked(&self) -> AppResult<()> {
+        let snap = self.snapshot();
+        let running = snap.engine_state == EngineRunState::Running;
+        let active = &self.paths.active_effective_file;
+        if !running
+            && (snap.sidecar_state == SidecarState::Down || !snap.has_profile || !active.is_file())
+        {
+            return Ok(());
+        }
+        if self.is_sidecar_dead_locked().await || !active.is_file() {
+            return Err(AppError::Internal(
+                "Concord 不可用或活动配置快照缺失".into(),
+            ));
+        }
+        let idx = self.profiles.snapshot();
+        self.validate_candidate_locked(active).await?;
+        self.apply_whole_and_verify_no_fallback(active, &idx.selections, idx.pool_mode)
+            .await?;
+        if idx.pool_mode {
+            self.verify_unified_groups_non_empty_locked().await?;
+        }
+        if running {
+            let port = snap
+                .mixed_port
+                .ok_or_else(|| AppError::Internal("运行中的内核缺少代理端口".into()))?;
+            self.reapply_controlled_patch_and_verify(port, snap.mode)
+                .await?;
+            self.update_snapshot(|s| s.route_generation = s.route_generation.saturating_add(1));
+        }
+        Ok(())
+    }
+
     /// Hot-switches tunnel mode (`rule` / `global` / `direct`).
     pub async fn set_mode(&self, mode: TunnelMode) -> AppResult<ControllerSnapshot> {
         self.ensure_not_shutting_down()?;
         let _guard = self.op_lock.lock().await;
-        if !self.is_sidecar_dead_locked().await {
+        let snap = self.snapshot();
+        let prev_mode = snap.mode;
+        let was_running = snap.engine_state == EngineRunState::Running;
+        let pool_mode = self.profiles.snapshot().pool_mode;
+        let sidecar_alive = !self.is_sidecar_dead_locked().await;
+
+        if sidecar_alive {
+            if pool_mode && mode == TunnelMode::Global {
+                self.ensure_global_points_to_proxy_locked().await?;
+            }
             self.call_rpc::<_, Value>(
                 "config.patch",
                 &ConfigPatchParams {
@@ -1476,13 +1802,46 @@ impl TideController {
             )
             .await?;
         }
+
         if let Err(err) = self
             .config
             .update(|cfg| cfg.proxy_mode = Some(tunnel_mode_str(mode).to_string()))
         {
-            tracing::warn!(%err, "failed to persist proxy mode to config.json");
+            if sidecar_alive && prev_mode != mode {
+                let rollback_res = self
+                    .call_rpc::<_, Value>(
+                        "config.patch",
+                        &ConfigPatchParams {
+                            mode: Some(prev_mode),
+                            ..Default::default()
+                        },
+                    )
+                    .await;
+                if let Err(rb_err) = rollback_res {
+                    tracing::error!(%rb_err, "failed to roll back Concord mode after config persist error");
+                    if was_running {
+                        self.fail_session_locked(&format!(
+                            "模式配置写入失败且内核回滚异常: {rb_err}"
+                        ))
+                        .await;
+                    } else {
+                        self.state
+                            .lock()
+                            .unwrap_or_else(|e| e.into_inner())
+                            .preview_loaded_revision = None;
+                        self.drop_sidecar_locked().await;
+                    }
+                }
+            }
+            return Err(err);
         }
-        self.update_snapshot(|s| s.mode = mode);
+
+        self.update_snapshot(|s| {
+            s.mode = mode;
+            if prev_mode != mode {
+                s.route_generation = s.route_generation.saturating_add(1);
+            }
+        });
         Ok(self.snapshot())
     }
 
@@ -1532,6 +1891,11 @@ impl TideController {
         self.ensure_preview_loaded_locked().await?;
 
         let idx = self.profiles.snapshot();
+        if idx.pool_mode && group == "GLOBAL" {
+            return Err(AppError::InvalidInput(
+                "聚合模式下 GLOBAL 组由 PROXY 组自动同步，无需手动修改".to_string(),
+            ));
+        }
         let prev_selections = idx.selections.clone();
         let mut next_selections = prev_selections.clone();
         next_selections.insert(group.clone(), proxy.clone());
@@ -1618,14 +1982,18 @@ impl TideController {
 
         match next_index {
             Ok(committed) => {
+                let mut guard = self.state.lock().unwrap_or_else(|e| e.into_inner());
                 if let Some(owner_map) = new_owner_map {
-                    let mut guard = self.state.lock().unwrap_or_else(|e| e.into_inner());
                     guard.node_owner_map = owner_map;
                     if let Some(orig) = new_orig_names {
                         guard.node_original_names = orig;
                     }
                     guard.preview_loaded_revision = Some(guard.snapshot.config_revision);
-                    sync_profiles_into_snapshot(&mut guard.snapshot, &committed, &self.profiles);
+                }
+                guard.snapshot.route_generation = guard.snapshot.route_generation.saturating_add(1);
+                sync_profiles_into_snapshot(&mut guard.snapshot, &committed, &self.profiles);
+                if !committed.pool_mode {
+                    guard.snapshot.active_node_label = Some(proxy.clone());
                 }
             }
             Err(err) => {
@@ -1733,6 +2101,330 @@ impl TideController {
         }
     }
 
+    /// Toggles a proxy node name in the persisted `favorite_nodes` list (max 200).
+    /// Serialized under `op_lock` so concurrent config transaction rollbacks cannot
+    /// clobber newly saved favorites.
+    pub async fn toggle_favorite_node(&self, node_name: String) -> AppResult<ControllerSnapshot> {
+        self.ensure_not_shutting_down()?;
+        let trimmed = node_name.trim().to_string();
+        if trimmed.is_empty() {
+            return Err(AppError::InvalidInput("节点名称不能为空".to_string()));
+        }
+        let _guard = self.op_lock.lock().await;
+        let next_index = self.profiles.update(|idx| {
+            if let Some(pos) = idx.favorite_nodes.iter().position(|n| n == &trimmed) {
+                idx.favorite_nodes.remove(pos);
+            } else {
+                if idx.favorite_nodes.len() >= 200 {
+                    idx.favorite_nodes.remove(0);
+                }
+                idx.favorite_nodes.push(trimmed.clone());
+            }
+        })?;
+        self.update_snapshot(|s| {
+            sync_profiles_into_snapshot(s, &next_index, &self.profiles);
+        });
+        Ok(self.snapshot())
+    }
+
+    /// Starts streaming Concord `connection.watch` snapshots (`tide://connections`)
+    /// while the user is viewing `04 CONNECTIONS`.
+    pub async fn start_connection_watch(&self, app: tauri::AppHandle) -> AppResult<()> {
+        use tauri::Emitter as _;
+
+        const MAX_TRACKED_CONNECTIONS: usize = 2000;
+        const MAX_RESYNC_RETRIES: u32 = 3;
+
+        // Atomically replace & cancel any previous watcher BEFORE the first `.await`
+        // so rapid tab switches can never leave an orphan stream running.
+        let cancel = CancellationToken::new();
+        let watch_gen = {
+            let mut guard = self.state.lock().unwrap_or_else(|e| e.into_inner());
+            if let Some(prev) = guard.connection_cancel.replace(cancel.clone()) {
+                prev.cancel();
+            }
+            guard.connection_watch_gen = guard.connection_watch_gen.saturating_add(1);
+            guard.connection_watch_gen
+        };
+
+        let client = self
+            .sidecar
+            .lock()
+            .await
+            .as_ref()
+            .filter(|s| !s.client.is_closed())
+            .map(|s| s.client.clone())
+            .ok_or_else(|| AppError::Conflict("Concord 内核未运行".to_string()))?;
+
+        if cancel.is_cancelled() {
+            return Ok(());
+        }
+
+        let initial_sub = tokio::time::timeout(
+            RPC_TIMEOUT,
+            client.subscribe(
+                "connection.watch",
+                &serde_json::json!({
+                    "intervalMs": 1000,
+                    "credit": 4
+                }),
+            ),
+        )
+        .await
+        .map_err(|_| AppError::Internal("订阅 connection.watch 超时".to_string()))?
+        .map_err(|err| AppError::Internal(format!("订阅 connection.watch 失败: {err}")))?;
+
+        if cancel.is_cancelled() {
+            let _ = tokio::time::timeout(STREAM_CTRL_TIMEOUT, initial_sub.cancel()).await;
+            return Ok(());
+        }
+
+        let insert_conn_list =
+            |map: &mut HashMap<String, Value>, list: &[Value]| -> (bool, usize) {
+                map.clear();
+                let total = list.len();
+                let truncated = total > MAX_TRACKED_CONNECTIONS;
+                for item in list.iter().take(MAX_TRACKED_CONNECTIONS) {
+                    if let Some(key) = conn_id_key(item.get("id")) {
+                        map.insert(key, item.clone());
+                    }
+                }
+                (truncated, total)
+            };
+
+        let mut active_conns: HashMap<String, Value> = HashMap::new();
+        let mut truncated = false;
+        let mut total_count = 0usize;
+        if let Some(snap) = initial_sub.snapshot.as_ref() {
+            if let Some(list) = snap.get("connections").and_then(|v| v.as_array()) {
+                let (tr, tot) = insert_conn_list(&mut active_conns, list);
+                truncated = tr;
+                total_count = tot;
+            }
+            if !cancel.is_cancelled() {
+                let _ = app.emit(
+                    "tide://connections",
+                    serde_json::json!({
+                        "watchGen": watch_gen,
+                        "truncated": truncated,
+                        "totalCount": total_count.max(active_conns.len()),
+                        "disconnected": false,
+                        "connections": active_conns.values().cloned().collect::<Vec<_>>()
+                    }),
+                );
+            }
+        }
+
+        tokio::spawn(async move {
+            let mut sub = initial_sub;
+            loop {
+                loop {
+                    tokio::select! {
+                        biased;
+                        () = cancel.cancelled() => {
+                            let _ = tokio::time::timeout(STREAM_CTRL_TIMEOUT, sub.cancel()).await;
+                            return;
+                        }
+                        batch = sub.next_batch() => {
+                            let Some(batch) = batch else {
+                                if !cancel.is_cancelled() {
+                                    let _ = app.emit(
+                                        "tide://connections",
+                                        serde_json::json!({
+                                            "watchGen": watch_gen,
+                                            "truncated": truncated,
+                                            "totalCount": total_count.max(active_conns.len()),
+                                            "disconnected": true,
+                                            "connections": active_conns.values().cloned().collect::<Vec<_>>()
+                                        }),
+                                    );
+                                }
+                                return;
+                            };
+                            for item in &batch.data {
+                                if let Some(full) = item.get("connections").and_then(|v| v.as_array()) {
+                                    let (_, tot) = insert_conn_list(&mut active_conns, full);
+                                    total_count = tot;
+                                    continue;
+                                }
+                                if let Some(opened) = item.get("opened").and_then(|v| v.as_array()) {
+                                    for conn in opened {
+                                        if let Some(key) = conn_id_key(conn.get("id")) {
+                                            if active_conns.len() < MAX_TRACKED_CONNECTIONS
+                                                || active_conns.contains_key(&key)
+                                            {
+                                                if active_conns.insert(key, conn.clone()).is_none(){
+                                                    total_count=total_count.saturating_add(1);
+                                                }
+                                            } else {
+                                                total_count = total_count.saturating_add(1);
+                                            }
+                                        }
+                                    }
+                                }
+                                if let Some(counters) = item.get("counters").and_then(|v| v.as_array()) {
+                                    for ctr in counters {
+                                        if let Some(key) = conn_id_key(ctr.get("id")) {
+                                            if let Some(existing) = active_conns.get_mut(&key) {
+                                                if let Some(obj) = existing.as_object_mut() {
+                                                    if let Some(up) = ctr.get("upload") {
+                                                        obj.insert("upload".to_string(), up.clone());
+                                                    }
+                                                    if let Some(down) = ctr.get("download") {
+                                                        obj.insert("download".to_string(), down.clone());
+                                                    }
+                                                }
+                                            }
+                                        }
+                                    }
+                                }
+                                if let Some(closed) = item.get("closed").and_then(|v| v.as_array()) {
+                                    for cid in closed {
+                                        if let Some(key) = conn_id_key(Some(cid)) {
+                                            close_connection(&mut active_conns,&mut total_count,&key);
+                                        }
+                                    }
+                                }
+                            }
+                            truncated=total_count>active_conns.len();
+                            if !cancel.is_cancelled() {
+                                let _ = app.emit(
+                                    "tide://connections",
+                                    serde_json::json!({
+                                        "watchGen": watch_gen,
+                                        "truncated": truncated,
+                                        "totalCount": total_count.max(active_conns.len()),
+                                        "disconnected": false,
+                                        "connections": active_conns.values().cloned().collect::<Vec<_>>()
+                                    }),
+                                );
+                            }
+                            if batch.resync {
+                                let _ = tokio::time::timeout(STREAM_CTRL_TIMEOUT, sub.cancel()).await;
+                                break;
+                            }
+                            let _ = tokio::time::timeout(STREAM_CTRL_TIMEOUT, sub.grant_credit(1)).await;
+                        }
+                    }
+                }
+
+                if cancel.is_cancelled() || client.is_closed() {
+                    break;
+                }
+
+                // Bounded exponential backoff retries on resync.
+                let mut reconnected: Option<crate::domain::ipc::client::StreamSubscription> = None;
+                for attempt in 0..MAX_RESYNC_RETRIES {
+                    let delay_ms = 600u64 << attempt;
+                    tokio::select! {
+                        biased;
+                        () = cancel.cancelled() => return,
+                        () = tokio::time::sleep(Duration::from_millis(delay_ms)) => {}
+                    }
+                    if cancel.is_cancelled() || client.is_closed() {
+                        return;
+                    }
+                    if let Ok(Ok(next_sub)) = tokio::time::timeout(
+                        RPC_TIMEOUT,
+                        client.subscribe(
+                            "connection.watch",
+                            &serde_json::json!({
+                                "intervalMs": 1000,
+                                "credit": 4
+                            }),
+                        ),
+                    )
+                    .await
+                    {
+                        if cancel.is_cancelled() {
+                            let _ =
+                                tokio::time::timeout(STREAM_CTRL_TIMEOUT, next_sub.cancel()).await;
+                            return;
+                        }
+                        reconnected = Some(next_sub);
+                        break;
+                    }
+                }
+
+                let Some(next_sub) = reconnected else {
+                    if !cancel.is_cancelled() {
+                        let _ = app.emit(
+                            "tide://connections",
+                            serde_json::json!({
+                                "watchGen": watch_gen,
+                                "truncated": truncated,
+                                "totalCount": total_count.max(active_conns.len()),
+                                "disconnected": true,
+                                "connections": active_conns.values().cloned().collect::<Vec<_>>()
+                            }),
+                        );
+                    }
+                    break;
+                };
+
+                if let Some(snap) = next_sub.snapshot.as_ref() {
+                    if let Some(list) = snap.get("connections").and_then(|v| v.as_array()) {
+                        let (tr, tot) = insert_conn_list(&mut active_conns, list);
+                        truncated = tr;
+                        total_count = tot;
+                    }
+                    if !cancel.is_cancelled() {
+                        let _ = app.emit(
+                            "tide://connections",
+                            serde_json::json!({
+                                "watchGen": watch_gen,
+                                "truncated": truncated,
+                                "totalCount": total_count.max(active_conns.len()),
+                                "disconnected": false,
+                                "connections": active_conns.values().cloned().collect::<Vec<_>>()
+                            }),
+                        );
+                    }
+                }
+                sub = next_sub;
+            }
+        });
+        Ok(())
+    }
+
+    /// Stops any active `connection.watch` stream.
+    pub fn stop_connection_watch(&self) {
+        let mut guard = self.state.lock().unwrap_or_else(|e| e.into_inner());
+        if let Some(prev) = guard.connection_cancel.take() {
+            prev.cancel();
+        }
+    }
+
+    /// Closes specific active connections by ID or all active connections (`all = true`).
+    pub async fn close_connections(&self, ids: Option<Vec<String>>, all: bool) -> AppResult<()> {
+        self.ensure_not_shutting_down()?;
+        let params = if all {
+            serde_json::json!({ "all": true })
+        } else {
+            let list: Vec<Value> = ids
+                .unwrap_or_default()
+                .into_iter()
+                .filter_map(|raw| {
+                    let trimmed = raw.trim();
+                    if trimmed.is_empty() {
+                        return None;
+                    }
+                    if let Ok(n) = trimmed.parse::<u64>() {
+                        Some(Value::Number(n.into()))
+                    } else {
+                        Some(Value::String(trimmed.to_string()))
+                    }
+                })
+                .collect();
+            if list.is_empty() {
+                return Err(AppError::InvalidInput("请指定要关闭的连接 ID".to_string()));
+            }
+            serde_json::json!({ "ids": list })
+        };
+        let _: Value = self.call_rpc("connection.close", &params).await?;
+        Ok(())
+    }
+
     /// Starts streaming Concord `log.watch` entries (`tide://logs`) to the
     /// frontend while the main window is visible.
     pub async fn start_log_watch(&self, app: tauri::AppHandle) -> AppResult<()> {
@@ -1816,11 +2508,24 @@ impl TideController {
         if proxies.is_empty() {
             return Ok(client_run_id.unwrap_or(0));
         }
-        self.cancel_delay_test();
+        let (run_id, cancel) = self.begin_delay_test(client_run_id);
+        let cancelled = || {
+            let _ = app.emit(
+                "tide://delay",
+                serde_json::json!({"type":"done","runId":run_id}),
+            );
+            Ok(run_id)
+        };
 
         let client = {
             let _guard = self.op_lock.lock().await;
+            if cancel.is_cancelled() {
+                return cancelled();
+            }
             self.ensure_preview_loaded_locked().await?;
+            if cancel.is_cancelled() {
+                return cancelled();
+            }
             self.sidecar
                 .lock()
                 .await
@@ -1834,22 +2539,6 @@ impl TideController {
             .filter(|u| !u.trim().is_empty())
             .unwrap_or_else(|| "http://www.gstatic.com/generate_204".to_string());
 
-        let cancel = CancellationToken::new();
-        // P0-R01: Keep client event correlation ID verbatim (separated from internal
-        // cancellation token lifecycle) so frontend events never drift out of sync.
-        let run_id = {
-            let mut guard = self.state.lock().unwrap_or_else(|e| e.into_inner());
-            let event_id = match client_run_id {
-                Some(id) => id,
-                None => {
-                    guard.delay_run_id += 1;
-                    guard.delay_run_id
-                }
-            };
-            guard.delay_cancel = Some(cancel.clone());
-            event_id
-        };
-
         let params = DelayRunParams {
             proxies,
             url: Some(test_url),
@@ -1862,6 +2551,10 @@ impl TideController {
             .map_err(|_| AppError::Internal("启动 delay.run 测速超时".to_string()))?
             .map_err(|err| AppError::Internal(format!("启动 delay.run 测速失败: {err}")))?;
 
+        if cancel.is_cancelled() {
+            let _ = tokio::time::timeout(STREAM_CTRL_TIMEOUT, sub.cancel()).await;
+            return cancelled();
+        }
         tokio::spawn(async move {
             let mut sent_done = false;
             loop {
@@ -1877,6 +2570,7 @@ impl TideController {
                         };
                         let mut finished = false;
                         for mut item in batch.data {
+                            if cancel.is_cancelled() { break; }
                             if let Some(obj) = item.as_object_mut() {
                                 obj.insert("runId".to_string(), serde_json::json!(run_id));
                                 if obj.get("type").and_then(|v| v.as_str()) == Some("done") {
@@ -1886,6 +2580,7 @@ impl TideController {
                             }
                             let _ = app.emit("tide://delay", item);
                         }
+                        if cancel.is_cancelled() { continue; }
                         if finished || batch.resync {
                             break;
                         }
@@ -1901,6 +2596,19 @@ impl TideController {
             }
         });
         Ok(run_id)
+    }
+
+    fn begin_delay_test(&self, client_run_id: Option<u64>) -> (u64, CancellationToken) {
+        let mut guard = self.state.lock().unwrap_or_else(|e| e.into_inner());
+        let cancel = CancellationToken::new();
+        if let Some(prev) = guard.delay_cancel.replace(cancel.clone()) {
+            prev.cancel();
+        }
+        let id = client_run_id.unwrap_or_else(|| {
+            guard.delay_run_id += 1;
+            guard.delay_run_id
+        });
+        (id, cancel)
     }
 
     /// Cancels an active latency test via `$/cancel`.
@@ -1945,6 +2653,7 @@ impl TideController {
         &self,
         index: &ProfilesIndex,
         cancel: &CancellationToken,
+        reject_external_manual_proxy: bool,
     ) -> AppResult<u16> {
         let is_pool = index.pool_mode;
         self.ensure_geo_assets_for_mode(is_pool)?;
@@ -1967,7 +2676,7 @@ impl TideController {
         write_bytes_atomic(&staging_file, built.yaml.as_bytes())?;
         let apply_res = async {
             self.validate_candidate_locked(&staging_file).await?;
-            self.apply_whole_and_verify_no_fallback(&staging_file, &index.selections)
+            self.apply_whole_and_verify_no_fallback(&staging_file, &index.selections, is_pool)
                 .await?;
             if is_pool {
                 self.verify_unified_groups_non_empty_locked().await?;
@@ -2017,7 +2726,12 @@ impl TideController {
                     return Err(AppError::Conflict("连接在提交代理前已取消".to_string()));
                 }
                 self.update_snapshot(|s| s.proxy_state = ProxyOwnershipState::Applying);
-                apply_system_proxy(&self.paths.proxy_backup_file, port, &session_id)?;
+                apply_system_proxy_with_guard(
+                    &self.paths.proxy_backup_file,
+                    port,
+                    &session_id,
+                    reject_external_manual_proxy,
+                )?;
                 {
                     let mut guard = self.state.lock().unwrap_or_else(|e| e.into_inner());
                     guard.node_owner_map = built.node_owner_map;
@@ -2069,8 +2783,12 @@ impl TideController {
         let mode = self.snapshot().mode;
         let res = async {
             self.validate_candidate_locked(&staging_file).await?;
-            self.apply_whole_and_verify_no_fallback(&staging_file, &index.selections)
-                .await?;
+            self.apply_whole_and_verify_no_fallback(
+                &staging_file,
+                &index.selections,
+                index.pool_mode,
+            )
+            .await?;
             if index.pool_mode {
                 self.verify_unified_groups_non_empty_locked().await?;
             }
@@ -2189,6 +2907,7 @@ impl TideController {
     }
 
     fn ensure_geo_assets_for_mode(&self, use_unified_rules: bool) -> AppResult<()> {
+        geo_updater::ensure_consistent(&self.paths)?;
         let _ = self.paths.seed_geo_assets();
         if !use_unified_rules {
             return Ok(());
@@ -2254,20 +2973,65 @@ impl TideController {
                 "内核未返回有效策略组，统一规则校验失败".to_string(),
             ));
         };
-        let has_proxy = groups
-            .iter()
-            .any(|g| g.get("name").and_then(|n| n.as_str()) == Some(UNIFIED_PROXY_GROUP));
-        let auto_members = groups
-            .iter()
-            .find(|g| g.get("name").and_then(|n| n.as_str()) == Some(UNIFIED_AUTO_GROUP))
-            .and_then(|g| g.get("all"))
-            .and_then(|a| a.as_array())
-            .map(|a| a.len())
-            .unwrap_or(0);
-        if !has_proxy || auto_members == 0 {
+        let required_groups = [
+            UNIFIED_PROXY_GROUP,
+            UNIFIED_AI_GROUP,
+            UNIFIED_STEAM_GROUP,
+            UNIFIED_AUTO_GROUP,
+        ];
+        let all_non_empty = required_groups.iter().all(|req| {
+            groups
+                .iter()
+                .find(|g| g.get("name").and_then(|n| n.as_str()) == Some(*req))
+                .and_then(|g| g.get("all"))
+                .and_then(|a| a.as_array())
+                .is_some_and(|a| !a.is_empty())
+        });
+        if !all_non_empty {
             return Err(AppError::InvalidInput(
                 "内核未接纳任何可用代理节点（节点可能均不受支持），已拒绝应用统一规则".to_string(),
             ));
+        }
+
+        // Verify Concord's built-in GLOBAL group points to PROXY so Global mode
+        // strictly follows the user's PROXY selection (including AUTO).
+        let global_now = groups
+            .iter()
+            .find(|g| g.get("name").and_then(|n| n.as_str()) == Some("GLOBAL"))
+            .and_then(|g| g.get("now"))
+            .and_then(|n| n.as_str());
+        if global_now != Some(UNIFIED_PROXY_GROUP) {
+            self.ensure_global_points_to_proxy_locked().await?;
+        }
+        Ok(())
+    }
+
+    async fn ensure_global_points_to_proxy_locked(&self) -> AppResult<()> {
+        self.call_rpc::<_, Value>(
+            "proxy.select",
+            &ProxySelectParams {
+                group: "GLOBAL".to_string(),
+                proxy: UNIFIED_PROXY_GROUP.to_string(),
+            },
+        )
+        .await?;
+        let groups_val = self
+            .call_rpc::<_, Value>("proxy.groups", &serde_json::json!({}))
+            .await?;
+        let global_now = groups_val
+            .get("groups")
+            .and_then(|v| v.as_array())
+            .and_then(|arr| {
+                arr.iter()
+                    .find(|g| g.get("name").and_then(|n| n.as_str()) == Some("GLOBAL"))
+            })
+            .and_then(|g| g.get("now"))
+            .and_then(|n| n.as_str());
+        if global_now != Some(UNIFIED_PROXY_GROUP) {
+            return Err(AppError::Internal(format!(
+                "同步 GLOBAL 组指向 PROXY 失败（当前为 {}）",
+                global_now.unwrap_or("未知")
+            )));
         }
         Ok(())
     }
@@ -2295,7 +3059,11 @@ impl TideController {
 
         let apply_res = async {
             let w = self
-                .apply_whole_and_verify_no_fallback(&staging_file, candidate_selection)
+                .apply_whole_and_verify_no_fallback(
+                    &staging_file,
+                    candidate_selection,
+                    use_unified_rules,
+                )
                 .await?;
             if use_unified_rules {
                 self.verify_unified_groups_non_empty_locked().await?;
@@ -2392,10 +3160,15 @@ impl TideController {
         cause: &AppError,
     ) {
         let active_snap = &self.paths.active_effective_file;
+        let rollback_pool_mode = self.profiles.snapshot().pool_mode;
         let rollback_ok = if active_snap.is_file() {
             let rb = async {
-                self.apply_whole_and_verify_no_fallback(active_snap, rollback_selection)
-                    .await?;
+                self.apply_whole_and_verify_no_fallback(
+                    active_snap,
+                    rollback_selection,
+                    rollback_pool_mode,
+                )
+                .await?;
                 if was_running {
                     if let Some(port) = current_port {
                         self.reapply_controlled_patch_and_verify(port, current_mode)
@@ -2410,19 +3183,27 @@ impl TideController {
             false
         };
 
-        if !rollback_ok && was_running {
-            tracing::error!(
-                %cause,
-                "rollback to staging/active.yaml failed while running; releasing proxy"
-            );
-            self.release_proxy_locked_best_effort();
-            self.drop_sidecar_locked().await;
-            self.update_snapshot(|s| {
-                s.desired_running = false;
-                s.engine_state = EngineRunState::Error;
-                s.mixed_port = None;
-                s.last_error = Some(format!("配置切换失败且回滚失败: {cause}"));
-            });
+        if !rollback_ok {
+            if was_running {
+                tracing::error!(
+                    %cause,
+                    "rollback to staging/active.yaml failed while running; releasing proxy"
+                );
+                self.fail_session_locked(&format!("配置切换失败且回滚失败: {cause}"))
+                    .await;
+            } else {
+                tracing::warn!(
+                    %cause,
+                    "rollback to staging/active.yaml failed in standby; dropping sidecar"
+                );
+                {
+                    let mut guard = self.state.lock().unwrap_or_else(|e| e.into_inner());
+                    guard.preview_loaded_revision = None;
+                    guard.snapshot.route_generation =
+                        guard.snapshot.route_generation.saturating_add(1);
+                }
+                self.drop_sidecar_locked().await;
+            }
         }
     }
 
@@ -2518,32 +3299,21 @@ impl TideController {
     }
 
     async fn ensure_sidecar_locked(&self) -> AppResult<()> {
-        // P1-R03: Centralize dead-sidecar detection & Running/WinINet cleanup across
-        // ALL Sidecar entrypoints (preview, silent refresh, switch, connect, etc.) so
-        // a crashed kernel can never be silently replaced while leaving Running/Owned intact.
-        if self.is_sidecar_dead_locked().await {
-            let was_running = self.snapshot().engine_state == EngineRunState::Running;
-            if was_running {
-                tracing::error!(
-                    "Concord Sidecar exited unexpectedly while Running; releasing system proxy"
-                );
-                self.stop_traffic_watch();
-                self.stop_log_watch();
-                self.release_proxy_locked_best_effort();
-                self.update_snapshot(|s| {
-                    s.desired_running = false;
-                    s.engine_state = EngineRunState::Error;
-                    s.mixed_port = None;
-                    s.last_error = Some("Concord 内核异常退出，已自动归还系统代理".to_string());
-                });
-            }
-            self.drop_sidecar_locked().await;
+        if self.is_sidecar_dead_locked().await
+            && self.snapshot().sidecar_state == SidecarState::Ready
+        {
+            let epoch = self.snapshot().session_epoch;
+            self.handle_exit_locked(epoch).await;
+            return Err(AppError::Conflict(
+                self.snapshot().last_error.unwrap_or_default(),
+            ));
         }
         if self.sidecar.lock().await.is_some() {
             return Ok(());
         }
 
         self.ensure_not_shutting_down()?;
+        geo_updater::ensure_consistent(&self.paths)?;
         self.update_snapshot(|s| {
             s.sidecar_state = SidecarState::Booting;
         });
@@ -2626,12 +3396,73 @@ impl TideController {
             ));
         }
 
+        let closed = sidecar.client.close_signal();
         *self.sidecar.lock().await = Some(sidecar);
         self.update_snapshot(|s| {
             s.sidecar_state = SidecarState::Ready;
             s.session_epoch += 1;
         });
+        self.watch_exit(self.snapshot().session_epoch, closed);
         Ok(())
+    }
+
+    fn watch_exit(&self, epoch: u64, closed: CancellationToken) {
+        let controller = self.weak.clone();
+        tokio::spawn(async move {
+            closed.cancelled().await;
+            if let Some(controller) = controller.upgrade() {
+                let _guard = controller.op_lock.lock().await;
+                controller.handle_exit_locked(epoch).await;
+            }
+        });
+    }
+
+    async fn handle_exit_locked(&self, epoch: u64) {
+        let snap = self.snapshot();
+        if self.is_shutting_down()
+            || snap.session_epoch != epoch
+            || snap.sidecar_state != SidecarState::Ready
+        {
+            return;
+        }
+        self.fail_session_locked("Concord 内核异常退出").await;
+    }
+
+    async fn fail_session_locked(&self, cause: &str) {
+        self.stop_traffic_watch();
+        self.stop_log_watch();
+        self.stop_connection_watch();
+        self.cancel_delay_test();
+        let mut message = cause.to_owned();
+        if matches!(
+            self.snapshot().proxy_state,
+            ProxyOwnershipState::Owned | ProxyOwnershipState::Applying
+        ) {
+            let _proxy = self.proxy_lock.lock().unwrap_or_else(|e| e.into_inner());
+            match restore_system_proxy(&self.paths.proxy_backup_file) {
+                Ok(RestoreOutcome::Restored) => {
+                    self.update_snapshot(|s| s.proxy_state = ProxyOwnershipState::Released);
+                    message.push_str("，已自动归还系统代理");
+                }
+                Ok(RestoreOutcome::OwnershipLost) => {
+                    self.update_snapshot(|s| s.proxy_state = ProxyOwnershipState::OwnershipLost);
+                    message.push_str("，系统代理已由外部修改");
+                }
+                Ok(_) => message.push_str("，恢复系统代理失败，缺少本机有效恢复记录"),
+                Err(err) => message.push_str(&format!("，恢复系统代理失败，已保留恢复记录: {err}")),
+            }
+        }
+        self.drop_sidecar_locked().await;
+        self.update_snapshot(|s| {
+            s.desired_running = false;
+            s.engine_state = EngineRunState::Error;
+            s.mixed_port = None;
+            s.route_generation = s.route_generation.saturating_add(1);
+            s.last_error = Some(message);
+        });
+        if let Some(app) = self.events.get() {
+            crate::commands::emit_and_sync_state(app, &self.snapshot());
+        }
     }
 
     async fn is_sidecar_dead_locked(&self) -> bool {
@@ -2670,13 +3501,19 @@ impl TideController {
         &self,
         yaml_path: &std::path::Path,
         selection: &BTreeMap<String, String>,
+        pool_mode: bool,
     ) -> AppResult<usize> {
+        let mut effective_selection = selection.clone();
+        if pool_mode {
+            // Derived binding only: never persisted to `profiles.json`.
+            effective_selection.insert("GLOBAL".to_string(), UNIFIED_PROXY_GROUP.to_string());
+        }
         self.call_rpc::<_, Value>(
             "config.apply",
             &ConfigApplyParams {
                 source: ApplySource::Whole {
                     path: yaml_path.to_string_lossy().into_owned(),
-                    selection: selection.clone(),
+                    selection: effective_selection,
                 },
             },
         )
@@ -2729,14 +3566,9 @@ impl TideController {
 
         match result {
             Ok(val) => Ok(val),
-            Err(err) => {
-                if client.is_closed() {
-                    self.drop_sidecar_locked().await;
-                }
-                Err(AppError::Internal(format!(
-                    "Concord RPC `{method}` 失败: {err}"
-                )))
-            }
+            Err(err) => Err(AppError::Internal(format!(
+                "Concord RPC `{method}` 失败: {err}"
+            ))),
         }
     }
 
@@ -2761,10 +3593,65 @@ impl TideController {
         next
     }
 
+    fn replace_import_cancel(&self) -> CancellationToken {
+        let mut guard = self.state.lock().unwrap_or_else(|e| e.into_inner());
+        if let Some(prev) = guard.import_cancel.take() {
+            prev.cancel();
+        }
+        let next = CancellationToken::new();
+        guard.import_cancel = Some(next.clone());
+        next
+    }
+
+    fn begin_refresh_attempt(
+        &self,
+        profile_id: &str,
+        silent: bool,
+    ) -> Option<(u64, CancellationToken)> {
+        let mut guard = self.state.lock().unwrap_or_else(|e| e.into_inner());
+        if silent {
+            if let Some((_, existing)) = guard.refresh_cancels.get(profile_id) {
+                if !existing.is_cancelled() {
+                    return None;
+                }
+            }
+        } else if let Some((_, prev)) = guard.refresh_cancels.remove(profile_id) {
+            prev.cancel();
+        }
+        let gen_entry = guard
+            .refresh_generations
+            .entry(profile_id.to_string())
+            .or_insert(0);
+        *gen_entry = gen_entry.saturating_add(1);
+        let gen = *gen_entry;
+        let next = CancellationToken::new();
+        guard
+            .refresh_cancels
+            .insert(profile_id.to_string(), (gen, next.clone()));
+        Some((gen, next))
+    }
+
+    fn clear_refresh_cancel(&self, profile_id: &str, gen: u64) {
+        let mut guard = self.state.lock().unwrap_or_else(|e| e.into_inner());
+        let matches = guard
+            .refresh_cancels
+            .get(profile_id)
+            .is_some_and(|(stored_gen, _)| *stored_gen == gen);
+        if matches {
+            guard.refresh_cancels.remove(profile_id);
+        }
+    }
+
     fn cancel_in_flight(&self) {
         let mut guard = self.state.lock().unwrap_or_else(|e| e.into_inner());
         if let Some(prev) = guard.active_cancel.take() {
             prev.cancel();
+        }
+        if let Some(prev) = guard.import_cancel.take() {
+            prev.cancel();
+        }
+        for (_, (_, tok)) in guard.refresh_cancels.drain() {
+            tok.cancel();
         }
     }
 
@@ -2777,6 +3664,100 @@ impl TideController {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    fn fixture() -> (tempfile::TempDir, Arc<TideController>) {
+        let tmp = tempfile::tempdir().unwrap();
+        let paths = Arc::new(PortablePaths::from_root(tmp.path()));
+        paths.ensure_writable_dirs().unwrap();
+        let config = Arc::new(ConfigStore::load_from_dir(paths.data_dir.clone()));
+        let profiles = Arc::new(ProfileStore::load(
+            paths.profiles_index_file.clone(),
+            paths.profiles_dir.clone(),
+        ));
+        (tmp, TideController::new(paths, config, profiles, None))
+    }
+
+    #[tokio::test]
+    async fn exit_obeys_epoch_and_lock_and_preserves_failed_recovery() {
+        let (_tmp, c) = fixture();
+        std::fs::write(&c.paths.proxy_backup_file, b"invalid").unwrap();
+        c.update_snapshot(|s| {
+            s.session_epoch = 2;
+            s.sidecar_state = SidecarState::Ready;
+            s.engine_state = EngineRunState::Running;
+            s.mixed_port = Some(7890);
+            s.proxy_state = ProxyOwnershipState::Owned;
+        });
+        let lock = c.op_lock.lock().await;
+        c.handle_exit_locked(1).await;
+        assert_eq!(c.snapshot().engine_state, EngineRunState::Running);
+        let closed = CancellationToken::new();
+        c.watch_exit(2, closed.clone());
+        closed.cancel();
+        tokio::task::yield_now().await;
+        assert_eq!(c.snapshot().engine_state, EngineRunState::Running);
+        drop(lock);
+        tokio::time::timeout(Duration::from_secs(2), async {
+            while c.snapshot().engine_state != EngineRunState::Error {
+                tokio::task::yield_now().await;
+            }
+        })
+        .await
+        .unwrap();
+        let snap = c.snapshot();
+        assert_eq!(snap.sidecar_state, SidecarState::Down);
+        assert_eq!(snap.proxy_state, ProxyOwnershipState::Owned);
+        assert_eq!(snap.mixed_port, None);
+        assert!(snap.last_error.unwrap().contains("恢复系统代理失败"));
+        assert!(c.paths.proxy_backup_file.exists());
+    }
+
+    #[tokio::test]
+    async fn replacing_delay_run_and_changing_configuration_cancel_old_tokens() {
+        let (_tmp, c) = fixture();
+        let (_, first) = c.begin_delay_test(Some(9));
+        let (id, second) = c.begin_delay_test(Some(10));
+        assert!(first.is_cancelled());
+        assert_eq!(id, 10);
+        assert!(!second.is_cancelled());
+        c.set_pool_mode(false).await.unwrap();
+        assert!(second.is_cancelled());
+        c.profiles
+            .update(|idx| {
+                idx.profiles.push(
+                    serde_json::from_value(serde_json::json!({"id":"p","name":"Alpha"})).unwrap(),
+                );
+                idx.favorite_nodes = vec![
+                    "[Alpha] JP 01".into(),
+                    "[Other] US 01".into(),
+                    "Tokyo".into(),
+                ];
+            })
+            .unwrap();
+        std::fs::write(c.profiles.yaml_path("p"), "proxies: [{name: Tokyo}]").unwrap();
+        let (_, third) = c.begin_delay_test(None);
+        c.switch_profile("p".into()).await.unwrap();
+        assert!(third.is_cancelled());
+        let renamed = c.rename_profile("p".into(), "Beta".into()).await.unwrap();
+        assert_eq!(
+            renamed.favorite_nodes,
+            ["[Beta] JP 01", "[Other] US 01", "Tokyo"]
+        );
+        c.delete_profile("p".into()).await.unwrap();
+        assert_eq!(c.profiles.snapshot().favorite_nodes, ["[Other] US 01"]);
+    }
+
+    #[test]
+    fn truncated_connection_totals_include_visible_and_hidden_closes() {
+        let mut map = HashMap::from([("1".into(), Value::Null), ("2".into(), Value::Null)]);
+        let mut total = 3;
+        close_connection(&mut map, &mut total, "1");
+        assert_eq!(total, 2);
+        close_connection(&mut map, &mut total, "3");
+        assert_eq!(total, 1);
+        close_connection(&mut map, &mut total, "3");
+        assert_eq!(total, map.len());
+    }
 
     #[tokio::test]
     async fn shutdown_blocks_subsequent_connect_and_import() {
@@ -2843,5 +3824,175 @@ mod tests {
         assert_eq!(snap.subscription_updated_at, Some(1_760_000_000_000));
         assert_eq!(snap.mode, TunnelMode::Global);
         assert_eq!(snap.profiles.len(), 1);
+    }
+
+    #[tokio::test]
+    #[ignore = "requires local target/debug/bin/concord.exe"]
+    async fn probe_concord_global_group_contract() {
+        let bin_src = std::path::PathBuf::from(env!("CARGO_MANIFEST_DIR"))
+            .join("target")
+            .join("debug")
+            .join("bin")
+            .join("concord.exe");
+        assert!(bin_src.is_file(), "missing {}", bin_src.display());
+
+        let tmp = tempfile::tempdir().unwrap();
+        let bin_dir = tmp.path().join("bin");
+        std::fs::create_dir_all(&bin_dir).unwrap();
+        std::fs::copy(&bin_src, bin_dir.join("concord.exe")).unwrap();
+        let mmdb_src = std::path::PathBuf::from(env!("CARGO_MANIFEST_DIR"))
+            .join("target")
+            .join("debug")
+            .join("data")
+            .join("concord-home")
+            .join("Country.mmdb");
+        if mmdb_src.is_file() {
+            let _ = std::fs::copy(&mmdb_src, bin_dir.join("Country.mmdb"));
+        }
+        let geosite_src = std::path::PathBuf::from(env!("CARGO_MANIFEST_DIR"))
+            .join("target")
+            .join("debug")
+            .join("bin")
+            .join("GeoSite.dat");
+        if geosite_src.is_file() {
+            let _ = std::fs::copy(&geosite_src, bin_dir.join("GeoSite.dat"));
+        }
+
+        let paths = Arc::new(PortablePaths::from_root(tmp.path()));
+        paths.ensure_writable_dirs().unwrap();
+        let _ = paths.seed_geo_assets();
+        let config = Arc::new(ConfigStore::load_from_dir(paths.data_dir.clone()));
+        let profiles = Arc::new(ProfileStore::load(
+            paths.profiles_index_file.clone(),
+            paths.profiles_dir.clone(),
+        ));
+        let controller = TideController::new(paths.clone(), config, profiles, None);
+
+        let sample_sub = r#"
+dns:
+  enable: true
+  enhanced-mode: fake-ip
+  fake-ip-range: 198.18.0.1/16
+  nameserver:
+    - 223.5.5.5
+proxies:
+  - name: "🇭🇰 HK 01"
+    type: ss
+    server: 127.0.0.1
+    port: 10001
+    cipher: aes-128-gcm
+    password: pass
+  - name: "🇯🇵 JP 01"
+    type: ss
+    server: 127.0.0.1
+    port: 10002
+    cipher: aes-128-gcm
+    password: pass
+"#;
+        let composed = compose_pool_yaml(
+            &[PoolSource {
+                id: "p-probe".to_string(),
+                name: "Probe".to_string(),
+                admitted_yaml: sample_sub.to_string(),
+            }],
+            Some("p-probe"),
+            RulesetPreset::BuiltinV1,
+        )
+        .unwrap();
+        let yaml_path = paths.staging_dir.join("probe.yaml");
+        std::fs::write(&yaml_path, &composed.yaml).unwrap();
+
+        // Copy real GeoSite.dat / Country.mmdb if present so Concord validates all GEOSITE/GEOIP rules.
+        let debug_bin =
+            std::path::PathBuf::from(env!("CARGO_MANIFEST_DIR")).join("target/debug/bin");
+        let debug_home = std::path::PathBuf::from(env!("CARGO_MANIFEST_DIR"))
+            .join("target/debug/data/concord-home");
+        for (file, dst) in [
+            ("GeoSite.dat", &paths.concord_geosite),
+            ("Country.mmdb", &paths.concord_mmdb),
+        ] {
+            let src = if debug_bin.join(file).is_file() {
+                debug_bin.join(file)
+            } else {
+                debug_home.join(file)
+            };
+            if src.is_file() {
+                let _ = std::fs::copy(&src, dst);
+            }
+        }
+
+        controller.ensure_sidecar_locked().await.unwrap();
+        controller
+            .validate_candidate_locked(&yaml_path)
+            .await
+            .unwrap();
+        let mut sel = BTreeMap::new();
+        sel.insert("PROXY".to_string(), "[Probe] HK 01".to_string());
+        sel.insert("AI".to_string(), "[Probe] JP 01".to_string());
+        sel.insert("GLOBAL".to_string(), "PROXY".to_string());
+        controller
+            .apply_whole_and_verify_no_fallback(&yaml_path, &sel, true)
+            .await
+            .unwrap();
+        controller
+            .verify_unified_groups_non_empty_locked()
+            .await
+            .unwrap();
+
+        let groups_before: Value = controller
+            .call_rpc("proxy.groups", &serde_json::json!({}))
+            .await
+            .unwrap();
+        eprintln!(
+            "=== GROUPS AFTER APPLY (with GLOBAL->PROXY) ===\n{}",
+            groups_before
+        );
+
+        let patch_res: Value = controller
+            .call_rpc(
+                "config.patch",
+                &ConfigPatchParams {
+                    mode: Some(TunnelMode::Global),
+                    ..Default::default()
+                },
+            )
+            .await
+            .unwrap();
+        eprintln!("=== PATCH GLOBAL ===\n{}", patch_res);
+
+        let select_global = controller
+            .call_rpc::<_, Value>(
+                "proxy.select",
+                &ProxySelectParams {
+                    group: "GLOBAL".to_string(),
+                    proxy: "PROXY".to_string(),
+                },
+            )
+            .await;
+        eprintln!("=== SELECT GLOBAL -> PROXY ===\n{:?}", select_global);
+
+        let groups_after: Value = controller
+            .call_rpc("proxy.groups", &serde_json::json!({}))
+            .await
+            .unwrap();
+        eprintln!("=== GROUPS AFTER GLOBAL SELECT ===\n{}", groups_after);
+
+        // Terminate only this test's own child, without touching WinINet.
+        controller
+            .sidecar
+            .lock()
+            .await
+            .as_ref()
+            .unwrap()
+            .terminate();
+        tokio::time::timeout(Duration::from_secs(5), async {
+            while controller.snapshot().engine_state != EngineRunState::Error {
+                tokio::time::sleep(Duration::from_millis(10)).await;
+            }
+        })
+        .await
+        .unwrap();
+        assert_eq!(controller.snapshot().sidecar_state, SidecarState::Down);
+        controller.shutdown_cleanup_blocking();
     }
 }

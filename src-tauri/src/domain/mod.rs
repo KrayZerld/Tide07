@@ -1,4 +1,6 @@
 pub mod controller;
+pub mod diagnostics;
+pub mod geo_updater;
 pub mod ipc;
 pub mod portable;
 pub mod profiles;

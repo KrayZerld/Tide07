@@ -1,4 +1,5 @@
 pub mod atomic_json;
+pub mod autostart;
 pub mod config;
 pub mod dpapi;
 pub mod error;

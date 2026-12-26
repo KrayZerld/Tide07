@@ -7,7 +7,7 @@ use crate::domain::subscription::write_bytes_atomic;
 use crate::domain::win_identity::{current_machine_id, current_user_sid};
 use crate::shell::error::{AppError, AppResult};
 
-pub const DEFAULT_PROXY_OVERRIDE: &str = "localhost;127.*;10.*;172.16.*;172.17.*;172.18.*;172.19.*;172.20.*;172.21.*;172.22.*;172.23.*;172.24.*;172.25.*;172.26.*;172.27.*;172.28.*;172.29.*;172.30.*;172.31.*;192.168.*;<local>";
+pub const DEFAULT_PROXY_OVERRIDE: &str = "localhost;*.localhost;127.*;[::1];10.*;100.64.*;169.254.*;172.16.*;172.17.*;172.18.*;172.19.*;172.20.*;172.21.*;172.22.*;172.23.*;172.24.*;172.25.*;172.26.*;172.27.*;172.28.*;172.29.*;172.30.*;172.31.*;192.168.*;*.local;*.lan;*.home.arpa;*.internal;*.ts.net;*.msftconnecttest.com;*.msftncsi.com;captive.apple.com;<local>";
 
 #[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
 #[serde(rename_all = "camelCase")]
@@ -184,12 +184,41 @@ pub fn verify_loopback_port_owner(port: u16, expected_pid: u32) -> AppResult<boo
     }
 }
 
+/// Returns `true` when Windows currently has an active manual system proxy or
+/// PAC script configured (used by silent autostart to avoid hijacking external
+/// proxy clients such as FlClash).
+pub fn has_external_system_proxy() -> AppResult<bool> {
+    let current = read_current_proxy()?;
+    let has_manual = current.proxy_enable != 0
+        && current
+            .proxy_server
+            .as_deref()
+            .is_some_and(|s| !s.trim().is_empty());
+    let has_pac = current
+        .auto_config_url
+        .as_deref()
+        .is_some_and(|s| !s.trim().is_empty());
+    Ok(has_manual || has_pac)
+}
+
 /// Applies the Windows system proxy for `127.0.0.1:<port>` with full recovery
 /// record persistence, duplicate-overwrite protection, and complex-PAC guard.
 pub fn apply_system_proxy(
     backup_path: &Path,
     port: u16,
     session_id: &str,
+) -> AppResult<ProxyRecoveryRecord> {
+    apply_system_proxy_with_guard(backup_path, port, session_id, false)
+}
+
+/// Applies the Windows system proxy; when `reject_external_manual_proxy` is true
+/// (used by silent autostart resume), aborts cleanly if another proxy client
+/// enabled a manual system proxy before commit time.
+pub fn apply_system_proxy_with_guard(
+    backup_path: &Path,
+    port: u16,
+    session_id: &str,
+    reject_external_manual_proxy: bool,
 ) -> AppResult<ProxyRecoveryRecord> {
     let owner_sid = current_user_sid()?;
     let machine_id = current_machine_id()?;
@@ -218,6 +247,17 @@ pub fn apply_system_proxy(
                 .to_string(),
         ));
     }
+    if reject_external_manual_proxy
+        && before.proxy_enable != 0
+        && before
+            .proxy_server
+            .as_deref()
+            .is_some_and(|s| !s.trim().is_empty())
+    {
+        return Err(AppError::Conflict(
+            "检测到外部系统代理已启用，已取消开机静默自动连接。".to_string(),
+        ));
+    }
 
     let applied = ProxySnapshot {
         proxy_enable: 1,
@@ -239,6 +279,18 @@ pub fn apply_system_proxy(
     // Persist `before` + planned `applied` *before* mutating the registry.
     let bytes = serde_json::to_vec_pretty(&record)?;
     write_bytes_atomic(backup_path, &bytes)?;
+
+    // Narrow cross-process TOCTOU window (e.g. concurrent FlClash startup): re-check
+    // current proxy snapshot immediately before writing the registry.
+    if reject_external_manual_proxy {
+        let recheck = read_current_proxy()?;
+        if recheck != record.before {
+            let _ = fs::remove_file(backup_path);
+            return Err(AppError::Conflict(
+                "检测到外部系统代理在提交前发生变化，已取消开机静默自动连接。".to_string(),
+            ));
+        }
+    }
 
     write_system_proxy(&applied)?;
 

@@ -1,4 +1,3 @@
-import { Settings } from "lucide-react";
 import { useShallow } from "zustand/react/shallow";
 import { ChannelMasthead, type ChannelItem } from "../../shell";
 import { useAppStore } from "../../store/useAppStore";
@@ -30,10 +29,17 @@ export const PRIMARY_CHANNELS: readonly (ChannelItem<TideChannel> & {
   },
   {
     index: "04",
-    label: "LOGS",
+    label: "CONNECTIONS",
     id: "logs",
-    titleCn: "运行日志",
-    tooltip: "日志 · Concord 实时运行日志流",
+    titleCn: "连接与日志",
+    tooltip: "连接 · 实时活跃连接追踪与内核日志流",
+  },
+  {
+    index: "05",
+    label: "CONFIGS",
+    id: "settings",
+    titleCn: "系统配置",
+    tooltip: "配置 · 开机启动、路由资源与便携存储",
   },
 ];
 
@@ -54,7 +60,8 @@ export function TideMasthead() {
     channel === "console" ||
     channel === "proxies" ||
     channel === "profiles" ||
-    channel === "logs"
+    channel === "logs" ||
+    channel === "settings"
       ? channel
       : null;
 
@@ -66,7 +73,7 @@ export function TideMasthead() {
       onBrandClick={() => navigate("about")}
       brandActive={channel === "about"}
       accentIndicator
-      className="swiss-masthead-darkroom border-b-0"
+      className="tide-masthead-editorial border-b-0"
       history={{
         canGoBack: historyIndex > 0,
         canGoForward: historyIndex < historyLength - 1,
@@ -74,21 +81,6 @@ export function TideMasthead() {
         onForward: goForward,
       }}
       closeTooltip="最小化到系统托盘"
-      rightSlot={
-        <button
-          type="button"
-          onClick={() => navigate("settings")}
-          aria-label="设置"
-          aria-current={channel === "settings" ? "page" : undefined}
-          aria-pressed={channel === "settings"}
-          data-tooltip="便携存储与设置"
-          data-tooltip-kbd="Ctrl+,"
-          data-tooltip-side="bottom"
-          className="w-7 h-7 inline-flex items-center justify-center swiss-toggle-btn cursor-pointer"
-        >
-          <Settings className="w-3.5 h-3.5" />
-        </button>
-      }
     />
   );
 }

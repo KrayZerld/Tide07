@@ -1,6 +1,8 @@
 import { useEffect, useMemo } from "react";
 import {
   Activity,
+  Database,
+  Globe,
   Info,
   Link2,
   Power,
@@ -40,6 +42,8 @@ export function App() {
   const setCommandPaletteOpen = useAppStore((s) => s.setCommandPaletteOpen);
   const toggleConnection = useAppStore((s) => s.toggleConnection);
   const refreshSubscription = useAppStore((s) => s.refreshSubscription);
+  const probeDiagnostics = useAppStore((s) => s.probeDiagnostics);
+  const updateGeoAssets = useAppStore((s) => s.updateGeoAssets);
 
   // Enforce permanent Darkroom surface preset (like Lumi33 / Aria01)
   useThemeSync("dark");
@@ -105,10 +109,18 @@ export function App() {
       {
         id: "nav-logs",
         group: "频道导航",
-        label: "04 LOGS · 运行日志",
+        label: "04 CONNECTIONS · 连接与日志",
         shortcut: "Ctrl+4",
         icon: <ScrollText className="w-3.5 h-3.5" />,
         run: () => navigate("logs"),
+      },
+      {
+        id: "nav-configs",
+        group: "频道导航",
+        label: "05 CONFIGS · 系统配置",
+        shortcut: "Ctrl+5",
+        icon: <Settings className="w-3.5 h-3.5" />,
+        run: () => navigate("settings"),
       },
       {
         id: "act-toggle-proxy",
@@ -120,22 +132,33 @@ export function App() {
         },
       },
       {
+        id: "act-probe-diag",
+        group: "快捷操作",
+        label: "重新探测当前 IP 与常用服务连通性",
+        icon: <Globe className="w-3.5 h-3.5" />,
+        run: () => {
+          navigate("console");
+          void probeDiagnostics();
+        },
+      },
+      {
+        id: "act-update-geo",
+        group: "快捷操作",
+        label: "在线更新离线路由资源（MMDB + GeoSite）",
+        icon: <Database className="w-3.5 h-3.5" />,
+        run: () => {
+          void updateGeoAssets();
+        },
+      },
+      {
         id: "act-refresh-sub",
         group: "快捷操作",
-        label: "刷新当前已保存订阅",
+        label: "刷新已保存订阅",
         icon: <RefreshCw className="w-3.5 h-3.5" />,
         run: () => {
           navigate("profiles");
           void refreshSubscription();
         },
-      },
-      {
-        id: "sys-settings",
-        group: "系统",
-        label: "设置 · Portable Storage",
-        shortcut: "Ctrl+,",
-        icon: <Settings className="w-3.5 h-3.5" />,
-        run: () => navigate("settings"),
       },
       {
         id: "sys-about",
@@ -145,7 +168,14 @@ export function App() {
         run: () => navigate("about"),
       },
     ];
-  }, [isRunning, navigate, refreshSubscription, toggleConnection]);
+  }, [
+    isRunning,
+    navigate,
+    probeDiagnostics,
+    refreshSubscription,
+    toggleConnection,
+    updateGeoAssets,
+  ]);
 
   return (
     <div className="w-screen h-screen flex flex-col overflow-hidden bg-[var(--swiss-bg)] text-[var(--swiss-ink)] border border-[var(--swiss-rule)]">

@@ -6,13 +6,17 @@
 
 ## 核心特性
 
-### 1. 暗房四频道瑞士工作台
+### 1. 暗房五频道瑞士工作台与 4K 宽屏适配
 
-* **四频道编号导航**：采用 `TIDE / 07` 暗房刊头与 `01 CONSOLE` / `02 PROXIES` / `03 PROFILES` / `04 LOGS` 英文编号 Tab（支持 `Ctrl+1`~`Ctrl+4` 快捷切换、`Ctrl+,` 独立设置页与 `Ctrl+K` 全局命令面板），默认紧凑横向尺寸 `960 × 640`。
-* **01 控制台与实时示波**：一键启停系统代理、三段模式热切换（`RULE` / `GLOBAL` / `DIRECT`）、1Hz 上下行速率与累计流量统计，以及 36 槽轻量实时速率波形条。
-* **02 代理节点网格**：左侧 `200px` 策略组列表 + 右侧可用节点双列网格，支持国家/地区快速筛选胶囊（常驻高频地区 + `MORE ▾` 展开）、关键词检索（同时匹配原始节点名）、原序/延迟升序切换、点击单节点延迟重测与 3 路微并发测速（2500ms 超时、随时可中止）；**未开启系统代理时亦可预载浏览并离线测速**。
-* **03 多订阅与聚合节点池（POOL）**：支持多条 Clash YAML 订阅管理、单击卡片启停、剩余流量/到期时间可视化与 12H 后台静默刷新；默认开启**聚合模式（POOL）**，将已启用订阅节点统一规范化为 `[订阅名] XX 01` 并合成克制双策略组（`PROXY` + `AUTO`）与 5 条离线 Geo 分流规则，同时按选中节点自动热切换对应原订阅的 `dns`/`sniffer` 并安全收敛跨订阅 `hosts`。
-* **04 实时运行日志**：直连 Concord 原生 `log.watch` 流式日志与宿主关键事件，支持 `ALL / INFO / WARN / ERROR` 级别过滤、关键词搜索、暂停滚动与清空。
+* **五频道编号导航**：采用 `TIDE / 07` 暗房刊头与 `01 CONSOLE` / `02 PROXIES` / `03 PROFILES` / `04 CONNECTIONS` / `05 CONFIGS` 英文编号 Tab（支持 `Ctrl+1`~`Ctrl+5`、`Ctrl+,` 快捷切换与 `Ctrl+K` 全局命令面板），默认紧凑横向尺寸 `960 × 640`，并针对 2K / 4K 宽屏统一放宽版心（`1600px`）与弹性多列网格。
+* **01 控制台、IP 纯净度与服务连通性**：
+  * 一键启停系统代理、三段模式热切换（`RULE` / `GLOBAL` / `DIRECT`，在聚合模式下 `GLOBAL` 自动派生绑定至 `PROXY` 策略组）、1Hz 上下行速率与 36 槽示波条；
+  * 主卡 Hero 实时展示当前 IP（未开启系统代理时严格直连 `no_proxy()` 探测本机 ISP IP，开启后经本地代理端口探测出口 IP）、网络类型（住宅/机房/VPN/代理）、基于证据的纯净度分级（极佳/良好/一般/高风险/数据不足）与归属地/ASN，点击 IP 即可随时重测；
+  * 独立 `SERVICE CONNECTIVITY` 卡片按 `05 CONFIGS` 中勾选的内置 HTTPS 预设（10 选 1–8，默认 **Google / GitHub / Gemini / ChatGPT / Muse**，可扩展 **Claude / YouTube / X / Steam / Telegram**）并发检测入口可达性并识别 Cloudflare 人机验证（`cf-mitigated: challenge`），底部 `RESOURCES` 卡片支持一键在线更新离线路由库。
+* **02 代理节点网格与收藏置顶**：左侧 `200px` 策略组列表（聚合模式精简为 `PROXY` / `AI` / `STEAM` / `AUTO` 四组）+ 右侧自适应节点网格（默认 2 列，宽屏/4K 自动展开 3–4 列），支持星标收藏置顶（按规范名持久化）与 `★` 仅看收藏胶囊、常驻国家快速筛选胶囊 + `MORE ▾` 展开、关键词检索（支持清空与原名匹配）、原序/延迟升序切换、单节点重测与 3 路微并发测速（外显实时进度、2500ms 超时、随时中止）；**未开启系统代理时亦可预载浏览并离线测速**。
+* **03 多订阅、增强预设分流与聚合节点池（POOL）**：支持多条 Clash YAML 订阅管理、单击卡片启停、原地二次点击防误删、剩余流量/到期时间可视化与 12H 后台静默刷新；订阅拉取内置 4-UA 梯队降级、超时/403 代理回退、30s/6 次总预算、禁止 HTTPS 降级重定向与无 `Referer` 凭据保护。聚合模式自动收敛 DNS 为 `redir-host` 防 `fake-ip` 污染，合成六层高准确度离线规则（私网/虚拟组网/NCSI 直连 → `AI` 独立出口 → `STEAM` 独立出口且 `steam.exe`/`steamwebhelper.exe` 访问 `api.steampowered.com` 与游戏下载 CDN 强制直连 → 明确海外优先拦截 → 大厂国内镜像与国内直连 → 兜底代理），并配套增强版 Windows 系统代理 Bypass 预设。
+* **04 实时连接与运行日志**：默认展示 `CONNECTIONS` 实时活跃连接视图（按需订阅 Concord `connection.watch`，支持 `ALL / PROXY / DIRECT` 筛选、域名/规则/进程过滤、暂停、单条/全部断开与一键复制，切走即退订零后台开销），顶栏可无闪屏切换至 `LOGS` 查看内核与宿主日志流。
+* **05 系统配置与动态托盘**：支持零 UAC 开机静默启动（仅写当前用户 `HKCU\...\Run` + 便携路径漂移检测 + 外部代理并发保护）、纯手动 GitHub Releases 一键检查更新（严格 SemVer 2.0.0 与官方外链白名单）、10 项服务检测预设勾选、离线路由资源（`Country.mmdb` + `GeoSite.dat`）一键在线更新与文件锁冷启自动补写，以及便携目录一键复制；系统托盘右键菜单实时同步连接状态、当前节点与规则/全局/直连三态切换。
 
 ### 2. 安全、事务化与零残留设计
 
@@ -37,7 +41,7 @@
 | | **Zustand 5** | 集中管理频道导航历史、控制器快照、实时流量、测速结果与日志环形缓冲。 |
 | | **Lucide Icons / Fontsource** | 线性矢量图标与离线内置 `Inter Variable` + `JetBrains Mono Variable` 字体栈。 |
 | **构建与测试** | **Vite 6 / pnpm** | 毫秒级 HMR 前端开发服务器、生产构建与包管理。 |
-| | **Vitest / `cargo test` / `clippy`** | 前端单元测试（24 项）与 Rust 单元/集成测试（60 项）及零警告静态检查。 |
+| | **Vitest / `cargo test` / `clippy`** | 前端单元测试（24 项）与 Rust 单元/集成测试（69 项）及零警告静态检查。 |
 
 ## 目录结构
 
@@ -63,14 +67,14 @@ Tide07/
     ├── capabilities/                     # Tauri V2 最小权限声明
     └── src/
         ├── main.rs / lib.rs              # 应用入口、单实例守卫、Geo 离线种子引导与托盘生命周期
-        ├── shell/                        # 固定桌面壳层（错误契约、原子配置、窗口几何、自适应托盘）
+        ├── shell/                        # 固定桌面壳层（错误契约、原子配置、窗口几何、开机静默启动、自适应托盘）
         ├── commands.rs                   # 异步 Tauri IPC 命令注册与事件广播
-        └── domain/                       # 核心业务领域（controller / profiles / ruleset / sidecar / ipc / subscription / win_proxy / portable）
+        └── domain/                       # 核心业务领域（controller / profiles / ruleset / sidecar / ipc / subscription / geo_updater / diagnostics / win_proxy / portable）
 ```
 
 ## 快速使用（Windows 绿色便携版）
 
-1. 下载发布包 `Tide07-v0.2.0-windows-x64-portable.zip`；
+1. 下载发布包 `Tide07-v0.4.1-windows-x64-portable.zip`；
 2. 解压至**任意可写目录**（请勿放在 `Program Files` 等只读受保护目录），双击运行 `Tide07.exe` 即可使用（无需管理员权限，卸载直接删除整个目录即可）；
 3. 进入 `03 PROFILES` 点击右上角 `+` 添加一条或多条 Clash YAML 订阅（默认汇入聚合节点池），随后在 `01 CONSOLE` 打开连接开关即可接管系统代理；
 4. **系统要求**：Windows 10 / 11 (x64)，需具备系统自带的 Microsoft Edge WebView2 Runtime。
@@ -78,15 +82,15 @@ Tide07/
 > 可通过同批次发布的 `SHA256SUMS.txt` 校验压缩包完整性：
 >
 > ```powershell
-> Get-FileHash .\Tide07-v0.2.0-windows-x64-portable.zip -Algorithm SHA256
+> Get-FileHash .\Tide07-v0.4.1-windows-x64-portable.zip -Algorithm SHA256
 > ```
 
 ## 快捷键一览
 
 | 快捷键 / 操作 | 功能说明 |
 | :--- | :--- |
-| `Ctrl + 1` ~ `Ctrl + 4` | 快速切换 `01 CONSOLE` / `02 PROXIES` / `03 PROFILES` / `04 LOGS` |
-| `Ctrl + ,` | 打开便携存储设置页 |
+| `Ctrl + 1` ~ `Ctrl + 5` | 快速切换 `01 CONSOLE` / `02 PROXIES` / `03 PROFILES` / `04 CONNECTIONS` / `05 CONFIGS` |
+| `Ctrl + ,` | 快速打开 `05 CONFIGS` 系统配置页 |
 | `Ctrl + K` | 打开 / 关闭全局命令面板 |
 | `Alt + ←` / `Alt + →` | 在频道访问历史中后退 / 前进 |
 | `Esc` | 关闭当前浮层或清空命令面板检索 |
@@ -163,11 +167,14 @@ pnpm tauri:build
 
 ## 版本演进
 
+* **v0.4.1**
+  * **瑞典杂志暗房重塑**：全站 01–05 频道与关于页统一暖炭纸色温、去卡片化 `1px` 细线跨页排版与无框单线潮汐曲线，保持模板规范字重。
+  * **内核与事务加固**：新增 Sidecar 退出独立监听并自动归还系统代理；Geo 双文件升级为带 SHA-256 与格式校验的完整事务；修复 IPC 首批事件与测速取消/切配置竞态。
+* **v0.4.0**
+  * **四组六层分流与活跃连接视图**：聚合模式收敛为 `redir-host` + `PROXY`/`AI`/`STEAM`/`AUTO` 四策略组；`04 CONNECTIONS` 支持实时连接追踪与单条/全量断开；新增节点星标收藏、手动更新检查与可勾选服务检测预设。
+* **v0.3.0**
+  * **控制台诊断与自启运维**：支持本机直连/代理出口 IP 与常用服务并发检测、聚合模式三态切换与动态托盘菜单、Geo 一键在线更新、零 UAC 开机静默启动及 `05 CONFIGS` 五频道收口。
 * **v0.2.0**
-  * **多订阅与聚合节点池（POOL）**：新增独立原子存储 `data/profiles.json`，支持多条订阅管理、单击卡片启停、剩余流量/到期时间展示与 12H 后台静默刷新；聚合模式下自动过滤非地区信息节点、规范化命名为 `[订阅名] XX 01`、合成 `PROXY`/`AUTO` 策略组与 5 条离线 Geo 分流规则，并按选中节点热切换对应原订阅的 `dns`/`sniffer` 且安全收敛跨订阅 `hosts`。
-  * **代理节点工作台升级**：`02 PROXIES` 拆分为左侧策略组 + 右侧双列节点网格，新增常驻国家快速筛选胶囊与 `MORE ▾` 浮层、原名检索/悬停提示、点击单节点测速与 3 路微并发 2500ms 测速队列；未开启系统代理时支持 Standby 预载浏览、切节点记忆与离线测速。
-  * **暗房界面精简与独立设置页**：移除顶栏状态胶囊，新增右上角齿轮 `Settings` 便携存储独立页；收紧事务提交与回滚、Sidecar 异常退出自动归还代理、`delay.run` 代次隔离及 `GeoSite.dat` 离线种子引导。
+  * **多订阅聚合节点池**：新增 `data/profiles.json` 多订阅聚合与 12H 静默刷新、`02 PROXIES` 国家快筛与 Standby 离线测速。
 * **v0.1.0**
-  * **暗房四频道工作台**：完成 `TIDE / 07` 暗房视觉定稿，`01 CONSOLE` / `02 PROXIES` / `03 PROFILES` / `04 LOGS` 四频道与独立 `ColophonPage`。
-  * **Concord Sidecar 与安全闭环**：实现 Named Pipe DACL 托管、HMAC-SHA256 双向握手、Release SHA-256 校验、单订阅事务准入/回滚、WinINet 系统代理归属保护与崩溃恢复。
-  * **绿色便携与离线冷启动**：全量数据收敛至 `data/`，内置 `Country.mmdb` 离线种子自动引导，支持订阅与模式持久化恢复及自适应无框系统托盘。
+  * **首个便携版**：完成暗房四频道工作台、Concord Sidecar 安全握手、WinINet 系统代理保护与全目录绿色便携存储。

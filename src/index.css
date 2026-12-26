@@ -1,3 +1,74 @@
 @import "./shell/styles/tokens.css";
 
-/* Project-specific styles go below */
+/* ============================================================
+   Tide07 — Swedish Editorial Darkroom Palette (Nordic Matte Ink)
+   Warm matte charcoal paper + warm off-white ink + restrained tidal blue
+   ============================================================ */
+:root[data-theme="dark"][data-surface="darkroom"] {
+  --swiss-bg: #0c0c0b;
+  --swiss-darkroom: #090908;
+  --swiss-surface: #121210;
+  --swiss-surface-alt: #181816;
+  --swiss-hover: #1d1d1a;
+  --swiss-active: #252521;
+  --swiss-ink: #f0efea;
+  --swiss-ink-secondary: #a8a69e;
+  --swiss-ink-muted: #807e76;
+  --swiss-rule: rgba(240, 239, 234, 0.095);
+  --swiss-rule-strong: rgba(240, 239, 234, 0.24);
+  --swiss-float-bg: rgba(14, 14, 13, 0.94);
+  --swiss-float-border: rgba(240, 239, 234, 0.14);
+}
+
+::selection {
+  background-color: rgba(56, 189, 248, 0.22);
+  color: var(--swiss-ink);
+}
+
+:root[data-surface="darkroom"] ::-webkit-scrollbar-thumb {
+  background: rgba(240, 239, 234, 0.12);
+}
+
+:root[data-surface="darkroom"] ::-webkit-scrollbar-thumb:hover {
+  background: rgba(240, 239, 234, 0.28);
+}
+
+@layer components {
+  /* Frameless Editorial Masthead Override */
+  .tide-masthead-editorial {
+    background: var(--swiss-bg);
+    box-shadow: inset 0 -1px 0 var(--swiss-rule);
+  }
+
+  /* Minimal Hairline Engage Bar (No Glow, No Heavy Fill) */
+  .tide-editorial-engage {
+    border-top: 1px solid var(--swiss-rule);
+    border-bottom: 1px solid var(--swiss-rule);
+    transition:
+      border-color 220ms var(--ease-swiss),
+      background-color 220ms var(--ease-swiss),
+      color 220ms var(--ease-swiss);
+  }
+
+  .tide-editorial-engage:hover:not(:disabled) {
+    border-color: var(--swiss-rule-strong);
+    background-color: rgba(240, 239, 234, 0.025);
+  }
+
+  .tide-editorial-engage[data-engaged="true"] {
+    border-top-color: rgba(56, 189, 248, 0.32);
+    border-bottom-color: rgba(56, 189, 248, 0.32);
+  }
+
+  .tide-editorial-engage[data-engaged="true"]:hover:not(:disabled) {
+    border-top-color: rgba(56, 189, 248, 0.52);
+    border-bottom-color: rgba(56, 189, 248, 0.52);
+    background-color: rgba(56, 189, 248, 0.035);
+  }
+}
+
+@media (prefers-reduced-motion: reduce) {
+  .tide-editorial-engage {
+    transition: none !important;
+  }
+}

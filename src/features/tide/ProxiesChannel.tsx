@@ -1,12 +1,12 @@
 import { useEffect, useMemo, useRef, useState } from "react";
 import {
-  ArrowDownUp,
+  ArrowUpRight,
   ChevronDown,
-  Gauge,
   Layers,
   Loader2,
   Search,
-  Square,
+  Star,
+  X,
 } from "lucide-react";
 import { PageHeader } from "../../shell";
 import { useAppStore } from "../../store/useAppStore";
@@ -32,11 +32,12 @@ const MAX_PINNED_COUNTRIES = 7;
 function parseNormalizedNode(name: string): {
   subName: string;
   country: string;
+  seq: string;
   codeSeq: string;
 } | null {
-  const m = /^\[([^\]]+)\]\s+(([A-Z]{2})\s+\d+)$/.exec(name.trim());
+  const m = /^\[([^\]]+)\]\s+(([A-Z]{2})\s+(\d+))$/.exec(name.trim());
   if (!m) return null;
-  return { subName: m[1], codeSeq: m[2], country: m[3] };
+  return { subName: m[1], codeSeq: m[2], country: m[3], seq: m[4] };
 }
 
 function extractNormalizedCountry(name: string): string | null {
@@ -70,8 +71,10 @@ function shortProtocolLabel(rawType: string | undefined): string {
 
 function delayTone(ms: number | undefined): string {
   if (ms === undefined) return "text-[var(--swiss-ink-muted)]";
-  if (ms <= 0) return "text-[var(--swiss-danger)]";
-  if (ms < 180) return "text-[var(--swiss-success)]";
+  if (ms <= 0) {
+    return "text-[var(--swiss-ink-muted)] line-through decoration-[var(--swiss-ink-muted)]/60";
+  }
+  if (ms < 180) return "text-[var(--swiss-ink)]";
   if (ms < 400) return "text-[var(--swiss-warning)]";
   return "text-[var(--swiss-danger)]";
 }
@@ -80,7 +83,7 @@ function formatDelay(ms: number | undefined): string {
   if (ms === undefined) return "—";
   if (ms === -2) return "FAIL";
   if (ms <= 0) return "TIMEOUT";
-  return `${ms} ms`;
+  return `${ms}ms`;
 }
 
 export function ProxiesChannel() {
@@ -96,16 +99,23 @@ export function ProxiesChannel() {
 
   const setActiveGroup = useAppStore((s) => s.setActiveGroup);
   const selectNode = useAppStore((s) => s.selectNode);
+  const toggleFavoriteNode = useAppStore((s) => s.toggleFavoriteNode);
   const toggleDelayTest = useAppStore((s) => s.toggleDelayTest);
   const testSingleNode = useAppStore((s) => s.testSingleNode);
   const navigate = useAppStore((s) => s.navigate);
 
   const [nodeFilter, setNodeFilter] = useState("");
   const [countryFilter, setCountryFilter] = useState<string | null>(null);
+  const [onlyFavorites, setOnlyFavorites] = useState(false);
   const [moreOpen, setMoreOpen] = useState(false);
   const [sortByDelay, setSortByDelay] = useState(false);
   const moreMenuRef = useRef<HTMLDivElement | null>(null);
   const nodeCardRefs = useRef<Map<string, HTMLDivElement>>(new Map());
+
+  const favoriteSet = useMemo(
+    () => new Set(controller?.favoriteNodes ?? []),
+    [controller?.favoriteNodes]
+  );
 
   const groupNameSet = useMemo(() => new Set(groups.map((g) => g.name)), [groups]);
 
@@ -114,7 +124,6 @@ export function ProxiesChannel() {
     [groups, activeGroup]
   );
 
-  // Extract distinct country codes present in the current group's normalized nodes.
   const availableCountries = useMemo(() => {
     const members = (currentGroup?.all ?? []).filter(
       (name) => name !== currentGroup?.name && !groupNameSet.has(name)
@@ -176,19 +185,19 @@ export function ProxiesChannel() {
     };
   }, [moreOpen]);
 
-  // Separate non-self proxy groups (pinned first) and regular proxy nodes.
   const filteredMembers = useMemo(() => {
     const members = (currentGroup?.all ?? []).filter((name) => name !== currentGroup?.name);
     const q = nodeFilter.trim().toLowerCase();
 
     const subGroups = members.filter((name) => {
       if (!groupNameSet.has(name)) return false;
-      if (countryFilter) return false;
+      if (countryFilter || onlyFavorites) return false;
       return !q || name.toLowerCase().includes(q);
     });
 
     const regularNodes = members.filter((name) => {
       if (groupNameSet.has(name)) return false;
+      if (onlyFavorites && !favoriteSet.has(name)) return false;
       if (countryFilter && extractNormalizedCountry(name) !== countryFilter) {
         return false;
       }
@@ -197,25 +206,39 @@ export function ProxiesChannel() {
       return name.toLowerCase().includes(q) || orig.includes(q);
     });
 
+    const favNodes = regularNodes.filter((name) => favoriteSet.has(name));
+    const otherNodes = regularNodes.filter((name) => !favoriteSet.has(name));
+
     if (sortByDelay) {
       const score = (v: number | undefined) => {
         if (v === undefined) return Number.MAX_SAFE_INTEGER - 1;
         if (v <= 0) return Number.MAX_SAFE_INTEGER;
         return v;
       };
-      regularNodes.sort((a, b) => score(delays[a]) - score(delays[b]));
+      favNodes.sort((a, b) => score(delays[a]) - score(delays[b]));
+      otherNodes.sort((a, b) => score(delays[a]) - score(delays[b]));
     }
 
-    return [...subGroups, ...regularNodes];
+    return [...subGroups, ...favNodes, ...otherNodes];
   }, [
     currentGroup,
     nodeFilter,
     countryFilter,
+    onlyFavorites,
+    favoriteSet,
     sortByDelay,
     delays,
     groupNameSet,
     nodeOriginalNames,
   ]);
+
+  const favoriteCountInGroup = useMemo(
+    () =>
+      (currentGroup?.all ?? []).filter(
+        (name) => name !== currentGroup?.name && !groupNameSet.has(name) && favoriteSet.has(name)
+      ).length,
+    [currentGroup, groupNameSet, favoriteSet]
+  );
 
   const totalRegularCount = useMemo(
     () =>
@@ -240,37 +263,58 @@ export function ProxiesChannel() {
 
   return (
     <div className="h-full flex flex-col overflow-hidden bg-[var(--swiss-bg)]">
-      <div className="shrink-0 w-full max-w-[1040px] mx-auto px-6 pt-5 pb-3.5">
+      <div className="shrink-0 w-full max-w-[1440px] mx-auto px-8 pt-7 pb-5">
         <PageHeader
           eyebrow="02 · PROXIES"
           title="代理节点"
           right={
-            <div className="flex items-center gap-2">
-              <div className="relative w-48">
-                <Search className="w-3.5 h-3.5 text-[var(--swiss-ink-muted)] absolute left-2.5 top-1/2 -translate-y-1/2 pointer-events-none" />
+            <div className="flex items-end gap-6">
+              {/* Frameless Bottom-Rule Search Input */}
+              <div className="relative w-44 border-b border-[var(--swiss-rule)] focus-within:border-[var(--swiss-ink)] transition-colors">
+                <Search className="w-3 h-3 text-[var(--swiss-ink-muted)] absolute left-0 top-1/2 -translate-y-1/2 pointer-events-none" />
                 <input
                   type="text"
                   value={nodeFilter}
                   onChange={(e) => setNodeFilter(e.target.value)}
                   placeholder={`筛选节点 (${filteredMembers.length})`}
-                  className="w-full h-7 pl-8 pr-2.5 text-xs swiss-field"
+                  className={`w-full h-7 pl-5 bg-transparent text-xs font-mono text-[var(--swiss-ink)] placeholder:text-[var(--swiss-ink-muted)] ${
+                    nodeFilter ? "pr-5" : "pr-1"
+                  }`}
                 />
+                {nodeFilter && (
+                  <button
+                    type="button"
+                    aria-label="清空节点筛选"
+                    onClick={() => setNodeFilter("")}
+                    className="w-4 h-4 inline-flex items-center justify-center text-[var(--swiss-ink-muted)] hover:text-[var(--swiss-ink)] absolute right-0 top-1/2 -translate-y-1/2 cursor-pointer"
+                  >
+                    <X className="w-3 h-3" />
+                  </button>
+                )}
               </div>
 
+              {/* Editorial Text Trigger: Sort */}
               <button
                 type="button"
                 aria-pressed={sortByDelay}
                 data-tooltip={sortByDelay ? "按配置原始顺序排列" : "按测速延迟升序排列"}
                 onClick={() => setSortByDelay((v) => !v)}
-                className="h-7 px-2.5 inline-flex items-center gap-1.5 text-[11.5px] font-mono border border-[var(--swiss-rule)] swiss-toggle-btn cursor-pointer"
+                className={`relative pb-1.5 font-mono text-[10.5px] tracking-[0.14em] uppercase transition-colors cursor-pointer ${
+                  sortByDelay
+                    ? "text-[var(--swiss-ink)] font-medium"
+                    : "text-[var(--swiss-ink-muted)] hover:text-[var(--swiss-ink-secondary)]"
+                }`}
               >
-                <ArrowDownUp className="w-3 h-3" />
-                <span>{sortByDelay ? "延迟升序" : "原序"}</span>
+                <span>{sortByDelay ? "BY DELAY" : "ORDER"}</span>
+                {sortByDelay && (
+                  <span className="absolute left-0 right-0 bottom-0 h-[1.5px] bg-[var(--brand-signal)]" />
+                )}
               </button>
 
+              {/* Editorial Text Trigger: Batch Delay Test */}
               <button
                 type="button"
-                disabled={visibleRegularNodes.length === 0}
+                disabled={!testingDelay && visibleRegularNodes.length === 0}
                 aria-label={testingDelay ? "停止测速" : "测速当前可见节点"}
                 data-tooltip={
                   testingDelay
@@ -280,46 +324,53 @@ export function ProxiesChannel() {
                     : `测速当前可见节点（${visibleRegularNodes.length} 个，3 路微并发）`
                 }
                 onClick={() => void toggleDelayTest(visibleRegularNodes)}
-                className={`w-7 h-7 inline-flex items-center justify-center rounded-[3px] border transition-colors cursor-pointer disabled:opacity-40 ${
+                className={`pb-1.5 inline-flex items-center gap-1.5 font-mono text-[10.5px] tracking-[0.14em] uppercase underline underline-offset-4 transition-colors cursor-pointer disabled:opacity-35 disabled:cursor-not-allowed ${
                   testingDelay
-                    ? "border-[var(--swiss-danger)]/50 bg-[var(--swiss-danger-soft)] text-[var(--swiss-danger)]"
-                    : "swiss-btn-primary border-transparent"
+                    ? "text-[var(--swiss-danger)] decoration-[var(--swiss-danger)]/60"
+                    : "text-[var(--swiss-ink-secondary)] hover:text-[var(--swiss-ink)] decoration-[var(--swiss-rule-strong)]"
                 }`}
               >
-                {testingDelay ? (
-                  <Square className="w-3 h-3 fill-current" />
-                ) : (
-                  <Gauge className="w-3.5 h-3.5" />
+                {testingDelay && (
+                  <span className="w-1.5 h-1.5 rounded-full bg-[var(--swiss-danger)] signal-pulse" />
                 )}
+                <span>
+                  {testingDelay
+                    ? delayProgress
+                      ? `STOP ${delayProgress.current}/${delayProgress.total}`
+                      : "STOP"
+                    : "TEST ALL"}
+                </span>
               </button>
             </div>
           }
         />
       </div>
 
-      {/* Split 2-Module Workspace: Left Proxy Groups (184px) + Right 3-Column Node Grid */}
-      <div className="flex-1 min-h-0 px-6 pb-5 overflow-hidden">
-        <div className="h-full w-full max-w-[1040px] mx-auto">
+      {/* Split 2-Module Swedish Editorial Catalog */}
+      <div className="flex-1 min-h-0 px-8 pb-6 overflow-hidden">
+        <div className="h-full w-full max-w-[1440px] mx-auto">
           {groups.length > 0 && currentGroup ? (
-            <div className="page-enter h-full flex gap-3.5 overflow-hidden">
-              {/* Module 1: Compact Proxy Groups Sidebar (200px) */}
-              <aside className="w-[200px] shrink-0 h-full rounded-[4px] border border-[var(--swiss-rule)] bg-[var(--swiss-surface)] flex flex-col overflow-hidden">
-                <div className="shrink-0 px-3 py-2 border-b border-[var(--swiss-rule)] flex items-center justify-between">
-                  <span className="font-mono text-[10px] tracking-[0.1em] uppercase text-[var(--swiss-ink-muted)]">
-                    GROUPS ({groups.length})
+            <div className="page-enter h-full flex gap-9 overflow-hidden">
+              {/* Left Column: Table of Contents (Proxy Groups) */}
+              <aside className="w-[216px] shrink-0 h-full border-r border-[var(--swiss-rule)] pr-6 flex flex-col overflow-hidden">
+                <div className="shrink-0 pb-2.5 border-b border-[var(--swiss-rule)] flex items-center justify-between">
+                  <span className="font-mono text-[10px] tracking-[0.22em] uppercase text-[var(--swiss-ink-muted)]">
+                    INDEX · GROUPS
+                  </span>
+                  <span className="font-mono text-[10px] tabular-nums text-[var(--swiss-ink-muted)]">
+                    {String(groups.length).padStart(2, "0")}
                   </span>
                 </div>
                 <div className="flex-1 min-h-0 overflow-y-auto divide-y divide-[var(--swiss-rule)]">
-                  {groups.map((g) => {
+                  {groups.map((g, idx) => {
                     const active = g.name === currentGroup.name;
+                    const idxLabel = String(idx + 1).padStart(2, "0");
                     return (
                       <button
                         key={g.name}
                         type="button"
                         data-tooltip={
-                          active && g.now
-                            ? `点击定位当前节点：${g.now}`
-                            : undefined
+                          active && g.now ? `点击定位当前节点：${g.now}` : undefined
                         }
                         onClick={() => {
                           if (active) {
@@ -328,32 +379,32 @@ export function ProxiesChannel() {
                             setActiveGroup(g.name);
                           }
                         }}
-                        className={`w-full px-3 py-2.5 text-left transition-colors cursor-pointer space-y-1 ${
-                          active
-                            ? "bg-[var(--swiss-accent-soft)]"
-                            : "hover:bg-[var(--swiss-hover)]"
-                        }`}
-                        style={{
-                          boxShadow: active
-                            ? "inset 2.5px 0 0 0 var(--brand-signal)"
-                            : undefined,
-                        }}
+                        className="group w-full py-3.5 text-left transition-colors cursor-pointer space-y-1 hover:bg-[var(--swiss-surface)]/45"
                       >
-                        <div className="flex items-center justify-between gap-1.5">
-                          <span
-                            className={`text-xs truncate ${
-                              active
-                                ? "font-semibold text-[var(--swiss-ink)]"
-                                : "font-medium text-[var(--swiss-ink-secondary)]"
-                            }`}
-                          >
-                            {g.name}
-                          </span>
-                          <span className="px-1 py-0.5 text-[9px] font-mono uppercase rounded-[3px] border border-[var(--swiss-rule)] bg-[var(--swiss-bg)] text-[var(--swiss-ink-muted)] shrink-0">
+                        <div className="flex items-center justify-between gap-2">
+                          <div className="min-w-0 flex items-center gap-2">
+                            {active ? (
+                              <span className="w-1.5 h-1.5 rounded-full bg-[var(--brand-signal)] shrink-0" />
+                            ) : (
+                              <span className="font-mono text-[10px] tabular-nums text-[var(--swiss-ink-muted)] shrink-0">
+                                {idxLabel}
+                              </span>
+                            )}
+                            <span
+                              className={`text-[12.5px] truncate transition-colors ${
+                                active
+                                  ? "font-medium text-[var(--swiss-ink)]"
+                                  : "font-normal text-[var(--swiss-ink-secondary)] group-hover:text-[var(--swiss-ink)]"
+                              }`}
+                            >
+                              {g.name}
+                            </span>
+                          </div>
+                          <span className="font-mono text-[9.5px] tracking-[0.1em] uppercase text-[var(--swiss-ink-muted)] shrink-0">
                             {shortProtocolLabel(g.type)}
                           </span>
                         </div>
-                        <div className="font-mono text-[10.5px] text-[var(--swiss-ink-muted)] truncate">
+                        <div className="pl-3.5 font-mono text-[10.5px] text-[var(--swiss-ink-muted)] truncate">
                           {g.now ?? "—"}
                         </div>
                       </button>
@@ -362,25 +413,58 @@ export function ProxiesChannel() {
                 </div>
               </aside>
 
-              {/* Module 2: Available Nodes & Non-Self Proxy Groups (3-Col Compact Grid) */}
+              {/* Right Column: Editorial Index Tabs + Hairline Node Catalog */}
               <section className="flex-1 min-w-0 h-full flex flex-col overflow-hidden">
-                {/* Compact Header + Pinned Country Quick-Filter + MORE Popover */}
-                <div className="shrink-0 pb-2.5 flex items-center justify-between gap-2">
+                {/* Frameless Editorial Country Index Tabs */}
+                <div className="shrink-0 pb-2.5 border-b border-[var(--swiss-rule)] flex items-end justify-between gap-4">
                   {availableCountries.length > 0 ? (
-                    <div className="flex items-center gap-1 min-w-0">
+                    <div className="flex items-center gap-4 min-w-0">
                       <button
                         type="button"
                         onClick={() => {
                           setCountryFilter(null);
+                          setOnlyFavorites(false);
                           setMoreOpen(false);
                         }}
-                        className={`h-6 px-2 text-[10.5px] font-mono rounded-[3px] border whitespace-nowrap transition-colors cursor-pointer ${
-                          countryFilter === null
-                            ? "border-[var(--swiss-accent-border)] bg-[var(--swiss-accent-soft)] text-[var(--swiss-accent)] font-semibold"
-                            : "border-[var(--swiss-rule)] bg-[var(--swiss-surface)] text-[var(--swiss-ink-secondary)] hover:text-[var(--swiss-ink)] hover:bg-[var(--swiss-hover)]"
+                        className={`relative pb-2.5 -mb-[11px] font-mono text-[11px] tracking-[0.14em] uppercase whitespace-nowrap transition-colors cursor-pointer ${
+                          countryFilter === null && !onlyFavorites
+                            ? "text-[var(--swiss-ink)] font-medium"
+                            : "text-[var(--swiss-ink-muted)] hover:text-[var(--swiss-ink-secondary)]"
                         }`}
                       >
-                        ALL
+                        <span>ALL</span>
+                        {countryFilter === null && !onlyFavorites && (
+                          <span className="absolute left-0 right-0 bottom-0 h-[1.5px] bg-[var(--brand-signal)]" />
+                        )}
+                      </button>
+
+                      <button
+                        type="button"
+                        aria-pressed={onlyFavorites}
+                        data-tooltip={
+                          onlyFavorites
+                            ? "显示全部节点"
+                            : `仅看已收藏节点（当前组 ${favoriteCountInGroup} 个）`
+                        }
+                        onClick={() => {
+                          setOnlyFavorites((v) => !v);
+                          setMoreOpen(false);
+                        }}
+                        className={`relative pb-2.5 -mb-[11px] inline-flex items-center gap-1 font-mono text-[11px] tracking-[0.1em] whitespace-nowrap transition-colors cursor-pointer ${
+                          onlyFavorites
+                            ? "text-[var(--swiss-ink)] font-medium"
+                            : "text-[var(--swiss-ink-muted)] hover:text-[var(--swiss-ink-secondary)]"
+                        }`}
+                      >
+                        <Star
+                          className={`w-2.5 h-2.5 ${onlyFavorites ? "fill-[var(--brand-signal)] text-[var(--brand-signal)]" : favoriteCountInGroup > 0 ? "fill-current" : ""}`}
+                        />
+                        {favoriteCountInGroup > 0 && (
+                          <span className="tabular-nums">{favoriteCountInGroup}</span>
+                        )}
+                        {onlyFavorites && (
+                          <span className="absolute left-0 right-0 bottom-0 h-[1.5px] bg-[var(--brand-signal)]" />
+                        )}
                       </button>
 
                       {pinnedCountries.map((code) => {
@@ -393,13 +477,16 @@ export function ProxiesChannel() {
                               setCountryFilter(active ? null : code);
                               setMoreOpen(false);
                             }}
-                            className={`h-6 px-2 text-[10.5px] font-mono rounded-[3px] border whitespace-nowrap transition-colors cursor-pointer ${
+                            className={`relative pb-2.5 -mb-[11px] font-mono text-[11px] tracking-[0.14em] uppercase whitespace-nowrap transition-colors cursor-pointer ${
                               active
-                                ? "border-[var(--swiss-accent-border)] bg-[var(--swiss-accent-soft)] text-[var(--swiss-accent)] font-semibold"
-                                : "border-[var(--swiss-rule)] bg-[var(--swiss-surface)] text-[var(--swiss-ink-secondary)] hover:text-[var(--swiss-ink)] hover:bg-[var(--swiss-hover)]"
+                                ? "text-[var(--swiss-ink)] font-medium"
+                                : "text-[var(--swiss-ink-muted)] hover:text-[var(--swiss-ink-secondary)]"
                             }`}
                           >
-                            {code}
+                            <span>{code}</span>
+                            {active && (
+                              <span className="absolute left-0 right-0 bottom-0 h-[1.5px] bg-[var(--brand-signal)]" />
+                            )}
                           </button>
                         );
                       })}
@@ -411,21 +498,24 @@ export function ProxiesChannel() {
                             aria-expanded={moreOpen}
                             data-tooltip="更多国家地区筛选"
                             onClick={() => setMoreOpen((v) => !v)}
-                            className={`h-6 px-2 inline-flex items-center gap-1 text-[10.5px] font-mono rounded-[3px] border whitespace-nowrap transition-colors cursor-pointer ${
+                            className={`relative pb-2.5 -mb-[11px] inline-flex items-center gap-1 font-mono text-[11px] tracking-[0.14em] uppercase whitespace-nowrap transition-colors cursor-pointer ${
                               selectedOverflowCountry || moreOpen
-                                ? "border-[var(--swiss-accent-border)] bg-[var(--swiss-accent-soft)] text-[var(--swiss-accent)] font-semibold"
-                                : "border-[var(--swiss-rule)] bg-[var(--swiss-surface)] text-[var(--swiss-ink-secondary)] hover:text-[var(--swiss-ink)] hover:bg-[var(--swiss-hover)]"
+                                ? "text-[var(--swiss-ink)] font-medium"
+                                : "text-[var(--swiss-ink-muted)] hover:text-[var(--swiss-ink-secondary)]"
                             }`}
                           >
                             <span>{selectedOverflowCountry ?? "MORE"}</span>
                             <ChevronDown
                               className={`w-3 h-3 transition-transform ${moreOpen ? "rotate-180" : ""}`}
                             />
+                            {selectedOverflowCountry && (
+                              <span className="absolute left-0 right-0 bottom-0 h-[1.5px] bg-[var(--brand-signal)]" />
+                            )}
                           </button>
 
                           {moreOpen && (
-                            <div className="absolute left-0 top-7 z-50 w-[212px] p-2 swiss-popover modal-enter">
-                              <div className="grid grid-cols-4 gap-1">
+                            <div className="absolute left-0 top-7 z-50 w-[212px] p-2.5 swiss-popover modal-enter">
+                              <div className="grid grid-cols-4 gap-1.5">
                                 {overflowCountries.map((code) => {
                                   const active = countryFilter === code;
                                   return (
@@ -436,10 +526,10 @@ export function ProxiesChannel() {
                                         setCountryFilter(active ? null : code);
                                         setMoreOpen(false);
                                       }}
-                                      className={`h-6 text-[10.5px] font-mono rounded-[3px] border transition-colors cursor-pointer ${
+                                      className={`h-6 text-[10.5px] font-mono tracking-[0.1em] transition-colors cursor-pointer border-b ${
                                         active
-                                          ? "border-[var(--swiss-accent-border)] bg-[var(--swiss-accent-soft)] text-[var(--swiss-accent)] font-semibold"
-                                          : "border-[var(--swiss-rule)] bg-[var(--swiss-surface)] text-[var(--swiss-ink-secondary)] hover:text-[var(--swiss-ink)] hover:bg-[var(--swiss-hover)]"
+                                          ? "border-[var(--brand-signal)] text-[var(--swiss-ink)] font-medium"
+                                          : "border-transparent text-[var(--swiss-ink-muted)] hover:text-[var(--swiss-ink)]"
                                       }`}
                                     >
                                       {code}
@@ -453,30 +543,43 @@ export function ProxiesChannel() {
                       )}
                     </div>
                   ) : (
-                    <span className="font-mono text-[10.5px] tracking-[0.1em] uppercase text-[var(--swiss-ink-muted)]">
-                      AVAILABLE NODES · {currentGroup.name} ({filteredMembers.length})
+                    <span className="font-mono text-[10px] tracking-[0.22em] uppercase text-[var(--swiss-ink-muted)]">
+                      CATALOG · {currentGroup.name}
                     </span>
                   )}
 
-                  <span className="font-mono text-[10.5px] tabular-nums text-[var(--swiss-ink-muted)] shrink-0">
-                    {countryFilter || nodeFilter.trim()
-                      ? `${visibleRegularNodes.length} / ${totalRegularCount}`
-                      : `${totalRegularCount}`}
+                  <span className="font-mono text-[10px] tracking-[0.14em] tabular-nums text-[var(--swiss-ink-muted)] shrink-0 inline-flex items-center gap-1.5">
+                    {testingDelay && delayProgress ? (
+                      <>
+                        <Loader2 className="w-3 h-3 animate-spin text-[var(--swiss-accent)]" />
+                        <span className="text-[var(--swiss-ink-secondary)]">
+                          {delayProgress.current} / {delayProgress.total}
+                        </span>
+                      </>
+                    ) : countryFilter || onlyFavorites || nodeFilter.trim() ? (
+                      `${visibleRegularNodes.length} / ${totalRegularCount}`
+                    ) : (
+                      `${totalRegularCount} NODES`
+                    )}
                   </span>
                 </div>
 
+                {/* Hairline Editorial Node Catalog */}
                 {filteredMembers.length > 0 ? (
-                  <div className="flex-1 min-h-0 overflow-y-auto pr-0.5">
-                    <div className="grid grid-cols-2 xl:grid-cols-3 gap-2.5">
+                  <div className="flex-1 min-h-0 overflow-y-auto pt-3 pr-1">
+                    <div className="grid grid-cols-[repeat(auto-fill,minmax(256px,1fr))] gap-x-8 gap-y-1">
                       {filteredMembers.map((name) => {
                         const selected = currentGroup.now === name;
                         const isSubGroup = groupNameSet.has(name);
+                        const isBuiltinDirect = name === "DIRECT";
+                        const isFavorited = !isSubGroup && !isBuiltinDirect && favoriteSet.has(name);
                         const parsed = isSubGroup ? null : parseNormalizedNode(name);
                         const protoLabel = isSubGroup
                           ? "GROUP"
                           : shortProtocolLabel(nodesByName[name]?.type);
                         const delay = delays[name];
                         const isThisTesting = testingDelay && testingNodeName === name;
+
                         return (
                           <div
                             key={name}
@@ -487,61 +590,101 @@ export function ProxiesChannel() {
                                 nodeCardRefs.current.delete(name);
                               }
                             }}
-                            className={`group rounded-[4px] border flex flex-col justify-between transition-colors ${
+                            className={`group py-3 border-b flex flex-col justify-between gap-1.5 transition-colors ${
                               selected
-                                ? "border-[var(--swiss-accent-border)] bg-[var(--swiss-accent-soft)]"
-                                : "border-[var(--swiss-rule)] bg-[var(--swiss-surface)] hover:bg-[var(--swiss-hover)] hover:border-[var(--swiss-rule-strong)]"
+                                ? "border-[var(--brand-signal)]"
+                                : "border-[var(--swiss-rule)] hover:border-[var(--swiss-rule-strong)]"
                             }`}
-                            style={{
-                              boxShadow: selected
-                                ? "inset 2.5px 0 0 0 var(--brand-signal)"
-                                : undefined,
-                            }}
                           >
-                            <button
-                              type="button"
-                              data-tooltip={
-                                nodeOriginalNames[name]
-                                  ? `原名：${nodeOriginalNames[name]}`
-                                  : undefined
-                              }
-                              onClick={() => void selectNode(currentGroup.name, name)}
-                              className="w-full px-3 pt-2.5 pb-1.5 text-left flex items-center gap-1.5 cursor-pointer"
-                            >
-                              {isSubGroup && (
-                                <Layers className="w-3.5 h-3.5 text-[var(--brand-signal)] shrink-0" />
-                              )}
-                              <span
-                                className={`font-mono text-[13px] tracking-[0.02em] leading-snug truncate ${
-                                  selected
-                                    ? "font-semibold text-[var(--swiss-ink)]"
-                                    : "font-medium text-[var(--swiss-ink)]/90 group-hover:text-[var(--swiss-ink)]"
-                                }`}
+                            {/* Top Row: Catalog Entry Title + Subtle Star */}
+                            <div className="flex items-center justify-between gap-2 min-w-0">
+                              <button
+                                type="button"
+                                data-tooltip={
+                                  nodeOriginalNames[name]
+                                    ? `原名：${nodeOriginalNames[name]}`
+                                    : undefined
+                                }
+                                onClick={() => void selectNode(currentGroup.name, name)}
+                                className="flex-1 min-w-0 text-left flex items-center gap-2 cursor-pointer"
                               >
-                                {parsed ? parsed.codeSeq : name}
-                              </span>
-                            </button>
+                                {isSubGroup ? (
+                                  <Layers className="w-3.5 h-3.5 text-[var(--swiss-ink-muted)] shrink-0" />
+                                ) : selected ? (
+                                  <span className="w-1.5 h-1.5 rounded-full bg-[var(--brand-signal)] shrink-0" />
+                                ) : null}
 
-                            <div className="px-3 pb-2.5 pt-0.5 flex items-center justify-between gap-2">
-                              <div className="min-w-0 flex items-center gap-1.5">
-                                <span
-                                  className={`px-1.5 py-0.5 text-[9px] font-mono uppercase rounded-[3px] border shrink-0 ${
-                                    isSubGroup
-                                      ? "border-[var(--swiss-accent-border)] bg-[var(--swiss-accent-soft)] text-[var(--swiss-accent)]"
-                                      : "border-[var(--swiss-rule)] bg-[var(--swiss-bg)] text-[var(--swiss-ink-muted)]"
+                                {parsed ? (
+                                  <span className="inline-flex items-baseline gap-2 min-w-0 font-mono leading-none">
+                                    <span
+                                      className={`text-[15px] tracking-[0.1em] shrink-0 transition-colors ${
+                                        selected
+                                          ? "font-semibold text-[var(--swiss-ink)]"
+                                          : "font-medium text-[var(--swiss-ink)] group-hover:text-[var(--swiss-ink)]"
+                                      }`}
+                                    >
+                                      {parsed.country}
+                                    </span>
+                                    <span
+                                      className={`text-[13px] font-normal tabular-nums tracking-[0.04em] truncate ${
+                                        selected
+                                          ? "text-[var(--swiss-ink-secondary)]"
+                                          : "text-[var(--swiss-ink-muted)] group-hover:text-[var(--swiss-ink-secondary)]"
+                                      }`}
+                                    >
+                                      {parsed.seq}
+                                    </span>
+                                  </span>
+                                ) : (
+                                  <span
+                                    className={`font-mono text-[13.5px] tracking-[0.03em] leading-none truncate ${
+                                      selected
+                                        ? "font-semibold text-[var(--swiss-ink)]"
+                                        : "font-medium text-[var(--swiss-ink)]/90 group-hover:text-[var(--swiss-ink)]"
+                                    }`}
+                                  >
+                                    {name}
+                                  </span>
+                                )}
+                              </button>
+
+                              {!isSubGroup && !isBuiltinDirect && (
+                                <button
+                                  type="button"
+                                  aria-label={isFavorited ? "取消收藏节点" : "收藏置顶此节点"}
+                                  aria-pressed={isFavorited}
+                                  data-tooltip={isFavorited ? "取消收藏" : "收藏置顶"}
+                                  onClick={() => void toggleFavoriteNode(name)}
+                                  className={`w-5 h-5 shrink-0 inline-flex items-center justify-center transition-opacity cursor-pointer ${
+                                    isFavorited
+                                      ? "text-[var(--brand-signal)] opacity-100"
+                                      : "text-[var(--swiss-ink-muted)] opacity-0 group-hover:opacity-75 focus-visible:opacity-100 hover:text-[var(--swiss-ink)]"
                                   }`}
                                 >
+                                  <Star
+                                    className={`w-3 h-3 ${isFavorited ? "fill-current" : ""}`}
+                                  />
+                                </button>
+                              )}
+                            </div>
+
+                            {/* Bottom Row: Frameless Caption (Protocol · Subscription) + Delay */}
+                            <div className="flex items-baseline justify-between gap-2 font-mono text-[10.5px]">
+                              <div className="min-w-0 flex items-center gap-1.5 text-[var(--swiss-ink-muted)] truncate">
+                                <span className="tracking-[0.1em] uppercase shrink-0">
                                   {protoLabel}
                                 </span>
                                 {parsed && (
-                                  <span className="font-mono text-[10.5px] text-[var(--swiss-ink-muted)] truncate">
-                                    {parsed.subName}
-                                  </span>
+                                  <>
+                                    <span className="text-[var(--swiss-rule-strong)]">·</span>
+                                    <span className="truncate">{parsed.subName}</span>
+                                  </>
                                 )}
                               </div>
+
                               {isSubGroup ? (
                                 <span
-                                  className={`font-mono text-[10.5px] tabular-nums font-medium shrink-0 ${delayTone(delay)}`}
+                                  className={`tabular-nums shrink-0 ${delayTone(delay)}`}
                                 >
                                   {formatDelay(delay)}
                                 </span>
@@ -550,10 +693,10 @@ export function ProxiesChannel() {
                                   type="button"
                                   data-tooltip="点击单独测速此节点"
                                   onClick={() => void testSingleNode(name)}
-                                  className={`px-1.5 py-0.5 -mr-1.5 rounded-[3px] font-mono text-[10.5px] tabular-nums font-medium inline-flex items-center gap-1 shrink-0 hover:bg-white/[0.06] transition-colors cursor-pointer ${delayTone(delay)}`}
+                                  className={`tabular-nums inline-flex items-center gap-1 shrink-0 hover:text-[var(--swiss-ink)] transition-colors cursor-pointer ${delayTone(delay)}`}
                                 >
                                   {isThisTesting ? (
-                                    <Loader2 className="w-3 h-3 animate-spin text-[var(--brand-signal)]" />
+                                    <Loader2 className="w-3 h-3 animate-spin text-[var(--swiss-accent)]" />
                                   ) : (
                                     formatDelay(delay)
                                   )}
@@ -566,15 +709,15 @@ export function ProxiesChannel() {
                     </div>
                   </div>
                 ) : (
-                  <div className="flex-1 rounded-[4px] border border-[var(--swiss-rule)] bg-[var(--swiss-surface)] flex items-center justify-center text-xs text-[var(--swiss-ink-muted)]">
+                  <div className="flex-1 flex items-center justify-center font-mono text-[11.5px] tracking-[0.06em] text-[var(--swiss-ink-muted)]">
                     未匹配到符合筛选条件的节点
                   </div>
                 )}
               </section>
             </div>
           ) : (
-            <div className="h-[320px] rounded-[4px] border border-[var(--swiss-rule)] bg-[var(--swiss-surface)] flex flex-col items-center justify-center text-center p-6 gap-3">
-              <p className="text-sm font-medium text-[var(--swiss-ink)]">
+            <div className="h-[320px] flex flex-col items-center justify-center text-center p-6 gap-3">
+              <p className="font-mono text-[13px] tracking-[0.06em] text-[var(--swiss-ink)]">
                 {!controller?.hasProfile ? "尚未导入有效订阅" : "正在加载代理组与节点…"}
               </p>
               <p className="text-xs text-[var(--swiss-ink-muted)] max-w-[340px]">
@@ -586,9 +729,10 @@ export function ProxiesChannel() {
                 <button
                   type="button"
                   onClick={() => navigate("profiles")}
-                  className="mt-1 h-8 px-3.5 text-xs font-mono swiss-btn-primary cursor-pointer"
+                  className="mt-2 inline-flex items-center gap-1 font-mono text-[11px] tracking-[0.14em] uppercase text-[var(--swiss-ink)] hover:text-[var(--swiss-accent)] underline underline-offset-4 decoration-[var(--swiss-rule-strong)] transition-colors cursor-pointer"
                 >
-                  前往 03 PROFILES
+                  <span>前往 03 PROFILES</span>
+                  <ArrowUpRight className="w-3.5 h-3.5" />
                 </button>
               )}
             </div>

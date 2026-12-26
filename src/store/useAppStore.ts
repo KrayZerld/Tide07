@@ -3,15 +3,23 @@ import { create } from "zustand";
 import { api, isTauriRuntime } from "../api/tauri";
 import { formatError, useToastStore } from "../shell";
 import type {
+  ActiveConnectionItem,
+  AppUpdateInfo,
   AutoRefreshConfig,
+  AutostartStatus,
+  ConnectionsSnapshotPayload,
   ControllerSnapshot,
   DelayRunEvent,
+  ExitIpReport,
+  GeoAssetsStatus,
   GroupInfo,
   LogEntry,
   NodeInfo,
   ProxyMode,
   RawCoreLogEntry,
   RuntimeSummary,
+  ServiceConnectivityReport,
+  ServicePresetMeta,
   TideChannel,
   TideLogLevel,
   TrafficPoint,
@@ -44,6 +52,30 @@ interface AppState {
 
   logs: LogEntry[];
   logsPaused: boolean;
+  connections: ActiveConnectionItem[];
+  connectionsPaused: boolean;
+  connectionsTruncated: boolean;
+  connectionsTotalCount: number;
+  connectionsDisconnected: boolean;
+
+  autostart: AutostartStatus | null;
+  updatingAutostart: boolean;
+  geoStatus: GeoAssetsStatus | null;
+  updatingGeo: boolean;
+
+  servicePresets: ServicePresetMeta[];
+  selectedServiceIds: string[];
+  savingServiceIds: boolean;
+  updateInfo: AppUpdateInfo | null;
+  checkingUpdate: boolean;
+  updateCheckError: string | null;
+
+  exitIp: ExitIpReport | null;
+  probingIp: boolean;
+  exitIpError: string | null;
+  services: ServiceConnectivityReport | null;
+  probingServices: boolean;
+  servicesError: string | null;
 
   bootstrap: () => Promise<void>;
   bindBackendEvents: () => Promise<() => void>;
@@ -66,12 +98,30 @@ interface AppState {
   refreshGroups: () => Promise<void>;
   setActiveGroup: (group: string) => void;
   selectNode: (group: string, proxy: string) => Promise<void>;
+  toggleFavoriteNode: (nodeName: string) => Promise<void>;
   toggleDelayTest: (visibleNodes?: string[]) => Promise<void>;
   testSingleNode: (name: string) => Promise<void>;
 
   appendHostLog: (level: TideLogLevel, text: string) => void;
   clearLogs: () => void;
   toggleLogsPaused: () => void;
+  toggleConnectionsPaused: () => void;
+  startConnectionWatch: () => Promise<void>;
+  stopConnectionWatch: () => void;
+  closeConnection: (id: string) => Promise<void>;
+  closeAllConnections: () => Promise<void>;
+
+  refreshAutostart: () => Promise<void>;
+  setAutostart: (enabled: boolean) => Promise<void>;
+  refreshGeoStatus: () => Promise<void>;
+  updateGeoAssets: () => Promise<void>;
+  refreshServicePresets: () => Promise<void>;
+  setServiceCheckIds: (ids: string[]) => Promise<void>;
+  checkAppUpdate: () => Promise<void>;
+  openReleaseUrl: (url: string) => Promise<void>;
+  probeExitIp: () => Promise<void>;
+  probeServices: () => Promise<void>;
+  probeDiagnostics: () => Promise<void>;
 }
 
 const ZERO_TRAFFIC: TrafficSample = { up: 0, down: 0, totalUp: 0, totalDown: 0 };
@@ -109,9 +159,62 @@ function pickVisibleGroups(order: string[], rawGroups: GroupInfo[]): GroupInfo[]
 
 let nextDelayRunId = 1;
 let activeDelayRunId: number | null = null;
+let nextIpProbeRunId = 1;
+let activeIpProbeRunId: number | null = null;
+let nextServiceProbeRunId = 1;
+let activeServiceProbeRunId: number | null = null;
+let autoProbedKey: string | null = null;
 let trafficWatchedEpoch: number | null = null;
 let logWatchedEpoch: number | null = null;
+let lastConnectionWatchGen = 0;
 let activeListenerEpoch = 0;
+
+function resetDelayRunState(): Pick<
+  AppState,
+  "delays" | "testingDelay" | "testingNodeName" | "delayProgress"
+> {
+  activeDelayRunId = null;
+  return {
+    delays: {},
+    testingDelay: false,
+    testingNodeName: null,
+    delayProgress: null,
+  };
+}
+
+function computeAutoProbeKey(snap: ControllerSnapshot | null): string | null {
+  if (!snap) return null;
+  if (snap.engineState === "running" && snap.proxyState === "owned") {
+    return `running:${snap.sessionEpoch}`;
+  }
+  if (snap.engineState === "stopped" || snap.engineState === "error") {
+    return "direct";
+  }
+  return null;
+}
+
+function triggerDiagnosticsIfTransitioned(
+  snap: ControllerSnapshot,
+  set: (partial: Partial<AppState>) => void,
+  probeDiagnostics: () => Promise<void>
+) {
+  const nextKey = computeAutoProbeKey(snap);
+  if (!nextKey || autoProbedKey === nextKey) {
+    return;
+  }
+  autoProbedKey = nextKey;
+  activeIpProbeRunId = null;
+  activeServiceProbeRunId = null;
+  set({
+    exitIp: null,
+    exitIpError: null,
+    probingIp: false,
+    services: null,
+    servicesError: null,
+    probingServices: false,
+  });
+  void probeDiagnostics();
+}
 
 function syncCoreWatchers(snap: ControllerSnapshot | null) {
   if (snap?.engineState === "running") {
@@ -164,6 +267,41 @@ export const useAppStore = create<AppState>((set, get) => ({
 
   logs: [],
   logsPaused: false,
+  connections: [],
+  connectionsPaused: false,
+  connectionsTruncated: false,
+  connectionsTotalCount: 0,
+  connectionsDisconnected: false,
+
+  autostart: null,
+  updatingAutostart: false,
+  geoStatus: null,
+  updatingGeo: false,
+
+  servicePresets: [
+    { id: "google", name: "Google" },
+    { id: "github", name: "GitHub" },
+    { id: "gemini", name: "Gemini" },
+    { id: "chatgpt", name: "ChatGPT" },
+    { id: "muse", name: "Muse" },
+    { id: "claude", name: "Claude" },
+    { id: "youtube", name: "YouTube" },
+    { id: "x", name: "X" },
+    { id: "steam", name: "Steam" },
+    { id: "telegram", name: "Telegram" },
+  ],
+  selectedServiceIds: ["google", "github", "gemini", "chatgpt", "muse"],
+  savingServiceIds: false,
+  updateInfo: null,
+  checkingUpdate: false,
+  updateCheckError: null,
+
+  exitIp: null,
+  probingIp: false,
+  exitIpError: null,
+  services: null,
+  probingServices: false,
+  servicesError: null,
 
   bootstrap: async () => {
     if (!isTauriRuntime()) {
@@ -175,20 +313,32 @@ export const useAppStore = create<AppState>((set, get) => ({
     }
     const run = (async () => {
       try {
-        const [summary, controller] = await Promise.all([
+        const [summary, controller, autostart, geoStatus, presetRes] = await Promise.all([
           api.getRuntimeSummary(),
           api.getControllerState(),
+          api.getAutostartStatus().catch(() => null),
+          api.getGeoStatus().catch(() => null),
+          api.getServicePresets().catch(() => null),
         ]);
         set({
           ready: true,
           runtimeSummary: summary,
           controller,
+          autostart,
+          geoStatus,
+          ...(presetRes
+            ? {
+                servicePresets: presetRes.presets,
+                selectedServiceIds: presetRes.selectedIds,
+              }
+            : {}),
         });
 
         if (controller.hasProfile) {
           void get().refreshGroups();
         }
         syncCoreWatchers(controller);
+        triggerDiagnosticsIfTransitioned(controller, set, () => get().probeDiagnostics());
       } catch (err) {
         set({ ready: true });
         useToastStore
@@ -219,24 +369,54 @@ export const useAppStore = create<AppState>((set, get) => ({
         logWatchedEpoch = null;
         void api.stopTrafficWatch().catch(() => {});
         void api.stopLogWatch().catch(() => {});
+        void api.stopConnectionWatch().catch(() => {});
       }
     };
 
     try {
       unlisteners.push(
+        await listen<ConnectionsSnapshotPayload>("tide://connections", (event) => {
+          const payload = event.payload;
+          if (typeof payload?.watchGen === "number") {
+            if (payload.watchGen < lastConnectionWatchGen) {
+              return;
+            }
+            lastConnectionWatchGen = payload.watchGen;
+          }
+          if (get().connectionsPaused && !payload?.disconnected) return;
+          const list = Array.isArray(payload?.connections) ? payload.connections : [];
+          set({
+            connections: list,
+            connectionsTruncated: Boolean(payload?.truncated),
+            connectionsTotalCount:
+              typeof payload?.totalCount === "number" ? payload.totalCount : list.length,
+            connectionsDisconnected: Boolean(payload?.disconnected),
+          });
+        })
+      );
+
+      unlisteners.push(
         await listen<ControllerSnapshot>("tide://state", (event) => {
           const snap = event.payload;
-          set((state) => ({
-            controller: snap,
-            ...(snap.engineState !== "running"
-              ? { traffic: ZERO_TRAFFIC, trafficHistory: [] }
-              : { traffic: state.traffic }),
-            ...(!snap.hasProfile ? { groups: [], nodesByName: {}, activeGroup: null } : {}),
-          }));
-          if (snap.hasProfile) {
+          set((state) => {
+            const revChanged =
+              state.controller !== null &&
+              state.controller.configRevision !== snap.configRevision;
+            return {
+              controller: snap,
+              connections: snap.engineState === "running" ? state.connections : [],
+              ...(snap.engineState !== "running"
+                ? { traffic: ZERO_TRAFFIC, trafficHistory: [] }
+                : { traffic: state.traffic }),
+              ...(!snap.hasProfile ? { groups: [], nodesByName: {}, activeGroup: null } : {}),
+              ...(revChanged ? resetDelayRunState() : {}),
+            };
+          });
+          if (snap.hasProfile && snap.engineState !== "error") {
             void get().refreshGroups();
           }
           syncCoreWatchers(snap);
+          triggerDiagnosticsIfTransitioned(snap, set, () => get().probeDiagnostics());
         })
       );
       unlisteners.push(
@@ -370,7 +550,14 @@ export const useAppStore = create<AppState>((set, get) => ({
     get().appendHostLog("info", "开始下载并校验新 Clash YAML 订阅…");
     try {
       const snap = await api.importSubscription(trimmed, name);
-      set({ controller: snap, importing: false });
+      set((state) => ({
+        controller: snap,
+        importing: false,
+        ...(state.controller !== null &&
+        state.controller.configRevision !== snap.configRevision
+          ? resetDelayRunState()
+          : {}),
+      }));
       if (snap.hasProfile) {
         await get().refreshGroups();
       }
@@ -410,11 +597,11 @@ export const useAppStore = create<AppState>((set, get) => ({
     get().appendHostLog("info", `正在刷新订阅「${targetName}」…`);
     try {
       const snap = await api.refreshProfile(id);
-      const isActive = snap.activeProfileId === id;
+      const isActive = snap.activeProfileId === id || snap.poolMode;
       set({
         controller: snap,
         refreshingProfileId: null,
-        ...(isActive ? { delays: {} } : {}),
+        ...(isActive ? resetDelayRunState() : {}),
       });
       if (isActive) {
         await get().refreshGroups();
@@ -439,7 +626,7 @@ export const useAppStore = create<AppState>((set, get) => ({
     set({ switchingProfileId: id });
     try {
       const snap = await api.switchProfile(id);
-      set({ controller: snap, switchingProfileId: null, delays: {} });
+      set({ controller: snap, switchingProfileId: null, ...resetDelayRunState() });
       if (snap.engineState === "running") {
         await get().refreshGroups();
       }
@@ -461,7 +648,13 @@ export const useAppStore = create<AppState>((set, get) => ({
     if (!isTauriRuntime()) return false;
     try {
       const snap = await api.renameProfile(id, name);
-      set({ controller: snap });
+      set((state) => ({
+        controller: snap,
+        ...(state.controller !== null &&
+        state.controller.configRevision !== snap.configRevision
+          ? resetDelayRunState()
+          : {}),
+      }));
       useToastStore.getState().pushToast("success", "订阅名称已更新");
       return true;
     } catch (err) {
@@ -481,8 +674,9 @@ export const useAppStore = create<AppState>((set, get) => ({
       const snap = await api.deleteProfile(id);
       set({
         controller: snap,
+        ...resetDelayRunState(),
         ...(snap.engineState !== "running"
-          ? { traffic: ZERO_TRAFFIC, trafficHistory: [], groups: [], nodesByName: {}, delays: {} }
+          ? { traffic: ZERO_TRAFFIC, trafficHistory: [], groups: [], nodesByName: {} }
           : {}),
       });
       const msg = wasRunningActive
@@ -504,7 +698,7 @@ export const useAppStore = create<AppState>((set, get) => ({
     set({ switchingProfileId: "__pool__" });
     try {
       const snap = await api.setPoolMode(enabled);
-      set({ controller: snap, switchingProfileId: null, delays: {} });
+      set({ controller: snap, switchingProfileId: null, ...resetDelayRunState() });
       if (snap.hasProfile) {
         await get().refreshGroups();
       }
@@ -532,7 +726,7 @@ export const useAppStore = create<AppState>((set, get) => ({
       set({
         controller: snap,
         switchingProfileId: null,
-        delays: {},
+        ...resetDelayRunState(),
         ...(snap.engineState !== "running"
           ? { traffic: ZERO_TRAFFIC, trafficHistory: [] }
           : {}),
@@ -586,12 +780,16 @@ export const useAppStore = create<AppState>((set, get) => ({
         controller: snap,
         togglingConnection: false,
         ...(snap.engineState !== "running"
-          ? { traffic: ZERO_TRAFFIC, trafficHistory: [] }
+          ? {
+              traffic: ZERO_TRAFFIC,
+              trafficHistory: [],
+            }
           : {}),
       });
       if (snap.engineState === "running") {
         await get().refreshGroups();
         syncCoreWatchers(snap);
+        triggerDiagnosticsIfTransitioned(snap, set, () => get().probeDiagnostics());
         get().appendHostLog(
           "info",
           `代理已启动并接管系统代理 · 127.0.0.1:${snap.mixedPort ?? 7890}`
@@ -601,6 +799,7 @@ export const useAppStore = create<AppState>((set, get) => ({
           .pushToast("success", `已连接 · 端口 ${snap.mixedPort ?? 7890}`);
       } else {
         syncCoreWatchers(snap);
+        triggerDiagnosticsIfTransitioned(snap, set, () => get().probeDiagnostics());
         get().appendHostLog("info", "已停止内核并归还 Windows 系统代理");
         useToastStore.getState().pushToast("info", "已断开代理并恢复系统设置");
       }
@@ -673,8 +872,8 @@ export const useAppStore = create<AppState>((set, get) => ({
     if (!isTauriRuntime()) return;
     if (get().testingDelay) {
       activeDelayRunId = null;
-      await api.cancelDelayTest().catch(() => {});
       set({ testingDelay: false, testingNodeName: null, delayProgress: null });
+      await api.cancelDelayTest().catch(() => {});
       get().appendHostLog("info", "已取消节点测速");
       return;
     }
@@ -758,4 +957,261 @@ export const useAppStore = create<AppState>((set, get) => ({
 
   clearLogs: () => set({ logs: [] }),
   toggleLogsPaused: () => set((state) => ({ logsPaused: !state.logsPaused })),
+
+  refreshAutostart: async () => {
+    if (!isTauriRuntime()) return;
+    try {
+      const autostart = await api.getAutostartStatus();
+      set({ autostart });
+    } catch {
+      // Ignore quietly on non-Windows or transient registry error.
+    }
+  },
+
+  setAutostart: async (enabled) => {
+    if (!isTauriRuntime() || get().updatingAutostart) return;
+    set({ updatingAutostart: true });
+    try {
+      const autostart = await api.setAutostartEnabled(enabled);
+      set({ autostart, updatingAutostart: false });
+      const msg = enabled
+        ? "已开启开机静默启动（用户级注册表，无需管理员权限）"
+        : "已关闭开机静默启动";
+      get().appendHostLog("info", msg);
+      useToastStore.getState().pushToast("success", msg);
+    } catch (err) {
+      set({ updatingAutostart: false });
+      useToastStore
+        .getState()
+        .pushToast("error", formatError(err, "更新开机启动设置失败").message);
+    }
+  },
+
+  refreshGeoStatus: async () => {
+    if (!isTauriRuntime()) return;
+    try {
+      const [geoStatus, runtimeSummary] = await Promise.all([
+        api.getGeoStatus(),
+        api.getRuntimeSummary(),
+      ]);
+      set({ geoStatus, runtimeSummary });
+    } catch {
+      // Ignore silently.
+    }
+  },
+
+  updateGeoAssets: async () => {
+    if (!isTauriRuntime() || get().updatingGeo) return;
+    set({ updatingGeo: true });
+    get().appendHostLog("info", "开始更新离线路由资源（Country.mmdb + GeoSite.dat）…");
+    try {
+      const res = await api.updateGeoAssets();
+      const summary = await api.getRuntimeSummary().catch(() => get().runtimeSummary);
+      set({
+        updatingGeo: false,
+        geoStatus: res.status,
+        runtimeSummary: summary,
+      });
+      get().appendHostLog(
+        res.appliedImmediately || res.pendingRestart ? "info" : "warning",
+        res.message
+      );
+      useToastStore
+        .getState()
+        .pushToast(
+          res.appliedImmediately ? "success" : res.pendingRestart ? "info" : "error",
+          res.message
+        );
+    } catch (err) {
+      set({ updatingGeo: false });
+      const msg = formatError(err, "更新离线路由资源失败").message;
+      get().appendHostLog("error", msg);
+      useToastStore.getState().pushToast("error", msg);
+    }
+  },
+
+  probeExitIp: async () => {
+    if (!isTauriRuntime()) return;
+    const ctrl = get().controller;
+    if (ctrl?.engineState === "starting" || ctrl?.engineState === "stopping") return;
+    const runId = nextIpProbeRunId++;
+    activeIpProbeRunId = runId;
+    set({ probingIp: true, exitIpError: null });
+    try {
+      const report = await api.probeExitIpInfo(runId);
+      if (activeIpProbeRunId !== runId) return;
+      const latest = get().controller;
+      const expectProxy = latest?.engineState === "running";
+      const routeMismatch =
+        report.identity.viaProxy &&
+        latest &&
+        (latest.sessionEpoch !== report.identity.sessionEpoch ||
+          latest.routeGeneration !== report.identity.routeGeneration);
+      if (!latest || report.identity.viaProxy !== expectProxy || routeMismatch) {
+        set({ probingIp: false });
+        return;
+      }
+      set({ exitIp: report, probingIp: false, exitIpError: null });
+    } catch (err) {
+      if (activeIpProbeRunId !== runId) return;
+      set({
+        probingIp: false,
+        exitIpError: formatError(err, "出口 IP 探测失败").message,
+      });
+    }
+  },
+
+  probeServices: async () => {
+    if (!isTauriRuntime()) return;
+    const ctrl = get().controller;
+    if (ctrl?.engineState === "starting" || ctrl?.engineState === "stopping") return;
+    const runId = nextServiceProbeRunId++;
+    activeServiceProbeRunId = runId;
+    set({ probingServices: true, servicesError: null });
+    try {
+      const report = await api.probeServicesStatus(runId);
+      if (activeServiceProbeRunId !== runId) return;
+      const latest = get().controller;
+      const expectProxy = latest?.engineState === "running";
+      const routeMismatch =
+        report.identity.viaProxy &&
+        latest &&
+        (latest.sessionEpoch !== report.identity.sessionEpoch ||
+          latest.routeGeneration !== report.identity.routeGeneration);
+      if (!latest || report.identity.viaProxy !== expectProxy || routeMismatch) {
+        set({ probingServices: false });
+        return;
+      }
+      set({ services: report, probingServices: false, servicesError: null });
+    } catch (err) {
+      if (activeServiceProbeRunId !== runId) return;
+      set({
+        probingServices: false,
+        servicesError: formatError(err, "服务连通性检测失败").message,
+      });
+    }
+  },
+
+  toggleFavoriteNode: async (nodeName) => {
+    if (!isTauriRuntime()) return;
+    try {
+      const snap = await api.toggleFavoriteNode(nodeName);
+      set({ controller: snap });
+    } catch (err) {
+      useToastStore
+        .getState()
+        .pushToast("error", formatError(err, "更新节点收藏失败").message);
+    }
+  },
+
+  toggleConnectionsPaused: () => set((s) => ({ connectionsPaused: !s.connectionsPaused })),
+
+  startConnectionWatch: async () => {
+    if (!isTauriRuntime()) return;
+    const ctrl = get().controller;
+    if (ctrl?.engineState !== "running") return;
+    set({ connectionsDisconnected: false });
+    try {
+      await api.startConnectionWatch();
+    } catch {
+      set({ connectionsDisconnected: true });
+    }
+  },
+
+  stopConnectionWatch: () => {
+    if (!isTauriRuntime()) return;
+    void api.stopConnectionWatch().catch(() => {});
+  },
+
+  closeConnection: async (id) => {
+    if (!isTauriRuntime()) return;
+    try {
+      await api.closeConnections([id], false);
+      set((s) => ({
+        connections: s.connections.filter((c) => String(c.id) !== id),
+      }));
+    } catch (err) {
+      useToastStore
+        .getState()
+        .pushToast("error", formatError(err, "断开连接失败").message);
+    }
+  },
+
+  closeAllConnections: async () => {
+    if (!isTauriRuntime()) return;
+    try {
+      await api.closeConnections(undefined, true);
+      set({ connections: [] });
+      useToastStore.getState().pushToast("success", "已断开全部活跃连接");
+    } catch (err) {
+      useToastStore
+        .getState()
+        .pushToast("error", formatError(err, "断开全部连接失败").message);
+    }
+  },
+
+  refreshServicePresets: async () => {
+    if (!isTauriRuntime()) return;
+    try {
+      const res = await api.getServicePresets();
+      set({
+        servicePresets: res.presets,
+        selectedServiceIds: res.selectedIds,
+      });
+    } catch {
+      // Ignore silently.
+    }
+  },
+
+  setServiceCheckIds: async (ids) => {
+    if (!isTauriRuntime() || get().savingServiceIds) return;
+    set({ savingServiceIds: true });
+    try {
+      const saved = await api.setServiceCheckIds(ids);
+      set({ selectedServiceIds: saved, savingServiceIds: false });
+      void get().probeServices();
+    } catch (err) {
+      set({ savingServiceIds: false });
+      useToastStore
+        .getState()
+        .pushToast("error", formatError(err, "保存服务检测预设失败").message);
+    }
+  },
+
+  checkAppUpdate: async () => {
+    if (!isTauriRuntime() || get().checkingUpdate) return;
+    set({ checkingUpdate: true, updateCheckError: null });
+    try {
+      const info = await api.checkAppUpdate();
+      set({ updateInfo: info, checkingUpdate: false, updateCheckError: null });
+      if (info.hasUpdate) {
+        useToastStore
+          .getState()
+          .pushToast("info", `发现新版本 v${info.latestVersion}`);
+      } else {
+        useToastStore
+          .getState()
+          .pushToast("success", `当前已是最新版本 v${info.currentVersion}`);
+      }
+    } catch (err) {
+      const msg = formatError(err, "检查更新失败").message;
+      set({ checkingUpdate: false, updateInfo: null, updateCheckError: msg });
+      useToastStore.getState().pushToast("error", msg);
+    }
+  },
+
+  openReleaseUrl: async (url) => {
+    if (!isTauriRuntime()) return;
+    try {
+      await api.openReleaseUrl(url);
+    } catch (err) {
+      useToastStore
+        .getState()
+        .pushToast("error", formatError(err, "打开下载页失败").message);
+    }
+  },
+
+  probeDiagnostics: async () => {
+    await Promise.all([get().probeExitIp(), get().probeServices()]);
+  },
 }));

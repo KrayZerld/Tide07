@@ -1,5 +1,5 @@
 use std::collections::HashMap;
-use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
+use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::{Arc, Mutex};
 
 use serde::de::DeserializeOwned;
@@ -7,6 +7,7 @@ use serde::{Deserialize, Serialize};
 use serde_json::Value;
 use tokio::io::{AsyncRead, AsyncWrite};
 use tokio::sync::{mpsc, oneshot};
+use tokio_util::sync::CancellationToken;
 
 use crate::domain::ipc::frame::{
     read_frame, write_frame, FrameError, DEFAULT_HOST_MAX_REPLY_BYTES, MAX_HOST_REQUEST_BYTES,
@@ -55,7 +56,8 @@ struct IncomingMessage {
     error: Option<RpcErrorObject>,
 }
 
-type PendingMap = Arc<Mutex<HashMap<u64, oneshot::Sender<Result<Value, RpcClientError>>>>>;
+type PendingReply = Box<dyn FnOnce(Result<Value, RpcClientError>) + Send>;
+type PendingMap = Arc<Mutex<HashMap<u64, PendingReply>>>;
 type StreamMap = Arc<Mutex<HashMap<u64, mpsc::UnboundedSender<StreamEventBatch>>>>;
 
 /// Handle to an active Concord RPC stream (`traffic.watch`, `events.watch`,
@@ -85,6 +87,16 @@ impl StreamSubscription {
     }
 }
 
+impl Drop for StreamSubscription {
+    fn drop(&mut self) {
+        self.client
+            .streams
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .remove(&self.sub);
+    }
+}
+
 /// Decoupled single-writer / independent-reader JSON-RPC 2.0 client over an
 /// authenticated Concord IPC connection.
 #[derive(Clone)]
@@ -93,13 +105,16 @@ pub struct ConcordRpcClient {
     next_id: Arc<AtomicU64>,
     pending: PendingMap,
     streams: StreamMap,
-    closed: Arc<AtomicBool>,
+    closed: CancellationToken,
 }
 
 impl ConcordRpcClient {
     /// Returns `true` once the underlying IPC reader or writer has terminated.
     pub fn is_closed(&self) -> bool {
-        self.closed.load(Ordering::Acquire) || self.writer_tx.is_closed()
+        self.closed.is_cancelled() || self.writer_tx.is_closed()
+    }
+    pub fn close_signal(&self) -> CancellationToken {
+        self.closed.child_token()
     }
     /// Spawns dedicated reader and writer tasks over an already-authenticated
     /// IPC stream. Any framing error or EOF tears down the session and fails
@@ -119,7 +134,7 @@ impl ConcordRpcClient {
         let (writer_tx, mut writer_rx) = mpsc::channel::<Vec<u8>>(64);
         let pending: PendingMap = Arc::new(Mutex::new(HashMap::new()));
         let streams: StreamMap = Arc::new(Mutex::new(HashMap::new()));
-        let closed = Arc::new(AtomicBool::new(false));
+        let closed = CancellationToken::new();
 
         let pending_for_writer = pending.clone();
         let streams_for_writer = streams.clone();
@@ -133,7 +148,7 @@ impl ConcordRpcClient {
                     break;
                 }
             }
-            closed_for_writer.store(true, Ordering::Release);
+            closed_for_writer.cancel();
             fail_all_waiters(&pending_for_writer, &streams_for_writer);
         });
 
@@ -185,11 +200,11 @@ impl ConcordRpcClient {
                         } else {
                             Ok(msg.result.unwrap_or(Value::Null))
                         };
-                        let _ = tx.send(outcome);
+                        tx(outcome);
                     }
                 }
             }
-            closed_for_reader.store(true, Ordering::Release);
+            closed_for_reader.cancel();
             fail_all_waiters(&pending_for_reader, &streams_for_reader);
         });
 
@@ -208,7 +223,7 @@ impl ConcordRpcClient {
         method: &str,
         params: &P,
     ) -> Result<R, RpcClientError> {
-        let (_, value) = self.call_raw(method, params).await?;
+        let value = self.call_raw(method, params, |_, v| Ok(v)).await?;
         Ok(serde_json::from_value(value)?)
     }
 
@@ -218,21 +233,27 @@ impl ConcordRpcClient {
         method: &str,
         params: &P,
     ) -> Result<StreamSubscription, RpcClientError> {
-        let (request_id, value) = self.call_raw(method, params).await?;
-        let opened: StreamOpenResult = serde_json::from_value(value)?;
-        let (tx, rx) = mpsc::unbounded_channel();
-        self.streams
-            .lock()
-            .unwrap_or_else(|e| e.into_inner())
-            .insert(opened.sub, tx);
-
-        Ok(StreamSubscription {
-            request_id,
-            sub: opened.sub,
-            snapshot: opened.snapshot,
-            rx,
-            client: self.clone(),
+        // Register in the reader task before waking the caller or reading another frame.
+        let client = self.clone();
+        self.call_raw(method, params, move |request_id, value| {
+            let opened: StreamOpenResult = serde_json::from_value(value)?;
+            let (tx, rx) = mpsc::unbounded_channel();
+            {
+                let mut streams = client.streams.lock().unwrap_or_else(|e| e.into_inner());
+                if client.is_closed() {
+                    return Err(RpcClientError::Closed);
+                }
+                streams.insert(opened.sub, tx);
+            }
+            Ok(StreamSubscription {
+                request_id,
+                sub: opened.sub,
+                snapshot: opened.snapshot,
+                rx,
+                client,
+            })
         })
+        .await
     }
 
     /// Sends `$/credit` notification for `sub`.
@@ -246,11 +267,12 @@ impl ConcordRpcClient {
         self.notify("$/cancel", &CancelParams { id }).await
     }
 
-    async fn call_raw<P: Serialize>(
+    async fn call_raw<P: Serialize, T: Send + 'static>(
         &self,
         method: &str,
         params: &P,
-    ) -> Result<(u64, Value), RpcClientError> {
+        decode: impl FnOnce(u64, Value) -> Result<T, RpcClientError> + Send + 'static,
+    ) -> Result<T, RpcClientError> {
         let id = self.next_id.fetch_add(1, Ordering::Relaxed);
         let payload = serde_json::to_vec(&serde_json::json!({
             "jsonrpc": "2.0",
@@ -263,18 +285,41 @@ impl ConcordRpcClient {
         self.pending
             .lock()
             .unwrap_or_else(|e| e.into_inner())
-            .insert(id, tx);
+            .insert(
+                id,
+                Box::new(move |reply| {
+                    let _ = tx.send(reply.and_then(|value| decode(id, value)));
+                }),
+            );
 
-        if self.writer_tx.send(payload).await.is_err() {
-            self.pending
-                .lock()
-                .unwrap_or_else(|e| e.into_inner())
-                .remove(&id);
+        struct PendingGuard<'a> {
+            pending: &'a PendingMap,
+            id: u64,
+            armed: bool,
+        }
+        impl Drop for PendingGuard<'_> {
+            fn drop(&mut self) {
+                if self.armed {
+                    self.pending
+                        .lock()
+                        .unwrap_or_else(|e| e.into_inner())
+                        .remove(&self.id);
+                }
+            }
+        }
+        let mut guard = PendingGuard {
+            pending: &self.pending,
+            id,
+            armed: true,
+        };
+
+        if self.is_closed() || self.writer_tx.send(payload).await.is_err() {
             return Err(RpcClientError::Closed);
         }
 
         let value = rx.await.map_err(|_| RpcClientError::Closed)??;
-        Ok((id, value))
+        guard.armed = false;
+        Ok(value)
     }
 
     async fn notify<P: Serialize>(&self, method: &str, params: &P) -> Result<(), RpcClientError> {
@@ -297,7 +342,7 @@ fn fail_all_waiters(pending: &PendingMap, streams: &StreamMap) {
         .drain()
         .collect();
     for (_, tx) in waiters {
-        let _ = tx.send(Err(RpcClientError::Closed));
+        tx(Err(RpcClientError::Closed));
     }
     streams.lock().unwrap_or_else(|e| e.into_inner()).clear();
 }
@@ -310,6 +355,32 @@ mod tests {
         ApplySource, ClientInfo, ConfigApplyParams, EventsWatchParams, HelloParams, PlatformInput,
         ProtocolRange, CONCORD_PROTOCOL_VERSION,
     };
+
+    #[tokio::test]
+    async fn subscription_receives_back_to_back_first_and_done_events() {
+        let (host, mut peer) = tokio::io::duplex(4096);
+        let client = ConcordRpcClient::spawn(host);
+        let closed = client.close_signal();
+        let server = tokio::spawn(async move {
+            read_frame(&mut peer, 4096).await.unwrap().unwrap();
+            for frame in [
+                r#"{"id":1,"result":{"sub":7}}"#,
+                r#"{"method":"$/event","params":{"sub":7,"seq":1,"data":[{"type":"result"}]}}"#,
+                r#"{"method":"$/event","params":{"sub":7,"seq":2,"data":[{"type":"done"}]}}"#,
+            ] {
+                write_frame(&mut peer, frame.as_bytes(), 4096)
+                    .await
+                    .unwrap();
+            }
+        });
+        let mut sub = client.subscribe("delay.run", &()).await.unwrap();
+        server.await.unwrap();
+        closed.cancelled().await;
+        for kind in ["result", "done"] {
+            assert_eq!(sub.next_batch().await.unwrap().data[0]["type"], kind);
+        }
+        assert!(sub.next_batch().await.is_none());
+    }
 
     #[tokio::test]
     async fn end_to_end_handshake_unary_call_stream_credit_and_cancel() {
@@ -464,6 +535,8 @@ mod tests {
         assert_eq!(batch.data[0]["kind"], "stateChanged");
 
         sub.cancel().await.expect("cancel");
+        drop(sub);
+        assert!(client.streams.lock().unwrap().is_empty());
         mock_core.await.unwrap();
     }
 }
