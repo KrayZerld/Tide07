@@ -66,7 +66,7 @@ function extractProcessName(conn: ActiveConnectionItem): string | null {
   return seg || null;
 }
 
-function formatTarget(conn: ActiveConnectionItem): string {
+function extractRuleTarget(conn: ActiveConnectionItem): string | null {
   const host =
     conn.sniffHost?.trim() ||
     conn.host?.trim() ||
@@ -74,12 +74,43 @@ function formatTarget(conn: ActiveConnectionItem): string {
     conn.destinationIp?.trim() ||
     conn.destinationIP?.trim() ||
     conn.metadata?.destinationIP?.trim() ||
-    "—";
+    "";
+  return host || null;
+}
+
+function formatTarget(conn: ActiveConnectionItem): string {
+  const host = extractRuleTarget(conn) ?? "—";
   const port = conn.destinationPort ?? conn.metadata?.destinationPort;
   if (port !== undefined && port !== null && String(port).trim() !== "") {
     return `${host}:${port}`;
   }
   return host;
+}
+
+function parseStartMs(start: string | number | undefined): number {
+  if (start === undefined || start === null || start === "") return 0;
+  if (typeof start === "number") {
+    if (!Number.isFinite(start)) return 0;
+    return start < 1_000_000_000_000 ? start * 1000 : start;
+  }
+  const parsed = Date.parse(start);
+  return Number.isFinite(parsed) ? parsed : 0;
+}
+
+export function sortConnectionsActiveFirst(
+  list: ActiveConnectionItem[]
+): ActiveConnectionItem[] {
+  return [...list].sort((a, b) => {
+    const speedA = (a.downSpeed ?? 0) + (a.upSpeed ?? 0);
+    const speedB = (b.downSpeed ?? 0) + (b.upSpeed ?? 0);
+    const activeA = speedA > 0 ? 1 : 0;
+    const activeB = speedB > 0 ? 1 : 0;
+    if (activeA !== activeB) return activeB - activeA;
+    if (activeA === 1 && speedA !== speedB) return speedB - speedA;
+    const startDiff = parseStartMs(b.start) - parseStartMs(a.start);
+    if (startDiff !== 0) return startDiff;
+    return (b.download ?? 0) + (b.upload ?? 0) - ((a.download ?? 0) + (a.upload ?? 0));
+  });
 }
 
 function formatChains(conn: ActiveConnectionItem): string {
@@ -118,6 +149,7 @@ export function LogsChannel() {
   const connectionsTruncated = useAppStore((s) => s.connectionsTruncated);
   const connectionsTotalCount = useAppStore((s) => s.connectionsTotalCount);
   const connectionsDisconnected = useAppStore((s) => s.connectionsDisconnected);
+  const savingPersonalRules = useAppStore((s) => s.savingPersonalRules);
   const controller = useAppStore((s) => s.controller);
 
   const clearLogs = useAppStore((s) => s.clearLogs);
@@ -127,6 +159,7 @@ export function LogsChannel() {
   const stopConnectionWatch = useAppStore((s) => s.stopConnectionWatch);
   const closeConnection = useAppStore((s) => s.closeConnection);
   const closeAllConnections = useAppStore((s) => s.closeAllConnections);
+  const addPersonalRule = useAppStore((s) => s.addPersonalRule);
   const pushToast = useToastStore((s) => s.pushToast);
 
   const [subView, setSubView] = useState<SubView>("connections");
@@ -193,9 +226,7 @@ export function LogsChannel() {
         proc.includes(q)
       );
     });
-    return [...list].sort(
-      (a, b) => (b.download ?? 0) + (b.upload ?? 0) - ((a.download ?? 0) + (a.upload ?? 0))
-    );
+    return sortConnectionsActiveFirst(list);
   }, [connections, connFilter, keyword]);
 
   const filteredLogs = useMemo(() => {
@@ -502,13 +533,23 @@ export function LogsChannel() {
                 const proc = extractProcessName(conn);
                 const net = (conn.network ?? conn.metadata?.network ?? "tcp").toUpperCase();
                 const connId = String(conn.id);
+                const ruleTarget = extractRuleTarget(conn);
+                const downSpeed = conn.downSpeed ?? 0;
+                const upSpeed = conn.upSpeed ?? 0;
+                const isLiveTransfer = downSpeed + upSpeed > 0;
                 return (
                   <div
                     key={connId}
                     className="group py-3 flex items-center justify-between gap-4 hover:bg-[var(--swiss-surface)]/45 transition-colors"
                   >
                     <div className="min-w-0 flex-1 space-y-1">
-                      <div className="flex items-baseline gap-2.5 min-w-0 font-mono">
+                      <div className="flex items-center gap-2.5 min-w-0 font-mono">
+                        {isLiveTransfer && (
+                          <span
+                            aria-hidden="true"
+                            className="w-1.5 h-1.5 rounded-full bg-[var(--brand-signal)] shrink-0"
+                          />
+                        )}
                         <span className="text-[10px] tracking-[0.12em] uppercase text-[var(--swiss-ink-muted)] shrink-0">
                           {net}
                         </span>
@@ -531,12 +572,44 @@ export function LogsChannel() {
                     </div>
 
                     <div className="shrink-0 flex items-center gap-4 font-mono text-[11px] tabular-nums">
+                      {ruleTarget && (
+                        <div className="flex items-center gap-1.5 text-[10px] tracking-[0.12em] uppercase opacity-0 group-hover:opacity-100 focus-within:opacity-100 transition-opacity">
+                          <button
+                            type="button"
+                            disabled={savingPersonalRules}
+                            data-tooltip={`将 ${ruleTarget} 加入始终直连`}
+                            onClick={() => void addPersonalRule(ruleTarget, "direct")}
+                            className="text-[var(--swiss-ink-muted)] hover:text-[var(--swiss-ink)] disabled:opacity-35 transition-colors cursor-pointer"
+                          >
+                            DIRECT
+                          </button>
+                          <span className="text-[var(--swiss-rule-strong)]">/</span>
+                          <button
+                            type="button"
+                            disabled={savingPersonalRules}
+                            data-tooltip={`将 ${ruleTarget} 加入始终代理`}
+                            onClick={() => void addPersonalRule(ruleTarget, "proxy")}
+                            className="text-[var(--swiss-ink-muted)] hover:text-[var(--brand-signal)] disabled:opacity-35 transition-colors cursor-pointer"
+                          >
+                            PROXY
+                          </button>
+                        </div>
+                      )}
                       <div className="text-right">
                         <div className="text-[var(--swiss-ink-secondary)]">
                           ↓ {formatBytes(conn.download ?? 0)} · ↑ {formatBytes(conn.upload ?? 0)}
                         </div>
-                        <div className="text-[10px] text-[var(--swiss-ink-muted)]">
-                          {formatDuration(conn.start)}
+                        <div className="text-[10px] flex items-center justify-end gap-2">
+                          {isLiveTransfer && (
+                            <span className="text-[var(--brand-signal)]">
+                              {downSpeed >= upSpeed
+                                ? `↓ ${formatBytes(downSpeed)}/s`
+                                : `↑ ${formatBytes(upSpeed)}/s`}
+                            </span>
+                          )}
+                          <span className="text-[var(--swiss-ink-muted)]">
+                            {formatDuration(conn.start)}
+                          </span>
                         </div>
                       </div>
                       <button

@@ -1,7 +1,14 @@
 import { useEffect, useRef, useState } from "react";
-import { ArrowUpRight, Check, Copy, RefreshCw } from "lucide-react";
+import { Check, Copy, RefreshCw } from "lucide-react";
 import { APP_META } from "../../app.meta";
-import { PageHeader, copyToClipboard, formatBytes, useToastStore } from "../../shell";
+import {
+  PageHeader,
+  ReleaseUpdateRow,
+  copyToClipboard,
+  formatBytes,
+  toUpdateState,
+  useToastStore,
+} from "../../shell";
 import { useAppStore } from "../../store/useAppStore";
 
 interface PathRow {
@@ -19,8 +26,11 @@ function formatUpdatedAt(ms: number | null | undefined): string {
 
 export function SettingsChannel() {
   const runtimeSummary = useAppStore((s) => s.runtimeSummary);
+  const controller = useAppStore((s) => s.controller);
   const autostart = useAppStore((s) => s.autostart);
   const updatingAutostart = useAppStore((s) => s.updatingAutostart);
+  const updatingIpv6 = useAppStore((s) => s.updatingIpv6);
+  const savingPersonalRules = useAppStore((s) => s.savingPersonalRules);
   const geoStatus = useAppStore((s) => s.geoStatus);
   const updatingGeo = useAppStore((s) => s.updatingGeo);
   const servicePresets = useAppStore((s) => s.servicePresets);
@@ -32,6 +42,8 @@ export function SettingsChannel() {
 
   const refreshAutostart = useAppStore((s) => s.refreshAutostart);
   const setAutostart = useAppStore((s) => s.setAutostart);
+  const setIpv6Enabled = useAppStore((s) => s.setIpv6Enabled);
+  const setPersonalRules = useAppStore((s) => s.setPersonalRules);
   const refreshGeoStatus = useAppStore((s) => s.refreshGeoStatus);
   const updateGeoAssets = useAppStore((s) => s.updateGeoAssets);
   const refreshServicePresets = useAppStore((s) => s.refreshServicePresets);
@@ -41,8 +53,20 @@ export function SettingsChannel() {
   const pushToast = useToastStore((s) => s.pushToast);
 
   const [copiedId, setCopiedId] = useState<string | null>(null);
+  const savedDirectText = (controller?.directRules ?? []).join("\n");
+  const savedProxyText = (controller?.proxyRules ?? []).join("\n");
+  const [directDraft, setDirectDraft] = useState(savedDirectText);
+  const [proxyDraft, setProxyDraft] = useState(savedProxyText);
+  const [rulesDirty, setRulesDirty] = useState(false);
   const timerRef = useRef<number | null>(null);
   const aliveRef = useRef(true);
+
+  useEffect(() => {
+    if (!rulesDirty) {
+      setDirectDraft(savedDirectText);
+      setProxyDraft(savedProxyText);
+    }
+  }, [savedDirectText, savedProxyText, rulesDirty]);
 
   useEffect(() => {
     aliveRef.current = true;
@@ -112,6 +136,22 @@ export function SettingsChannel() {
   };
 
   const autostartEnabled = autostart?.enabled ?? false;
+  const ipv6Enabled = controller?.ipv6Enabled ?? false;
+
+  const handleSavePersonalRules = async () => {
+    const directList = directDraft.split(/\r?\n/);
+    const proxyList = proxyDraft.split(/\r?\n/);
+    const ok = await setPersonalRules(directList, proxyList);
+    if (ok && aliveRef.current) {
+      setRulesDirty(false);
+    }
+  };
+
+  const handleResetPersonalRules = () => {
+    setDirectDraft(savedDirectText);
+    setProxyDraft(savedProxyText);
+    setRulesDirty(false);
+  };
 
   return (
     <div className="h-full overflow-y-auto bg-[var(--swiss-bg)]">
@@ -174,52 +214,59 @@ export function SettingsChannel() {
                 </button>
               </div>
 
-              {/* Manual GitHub Releases Update Check */}
-              <div className="py-5 flex items-start justify-between gap-4">
-                <div className="min-w-0 space-y-1">
-                  <div className="flex items-baseline gap-2.5 flex-wrap font-mono">
-                    <span className="text-[14px] font-medium text-[var(--swiss-ink)]">
-                      v{runtimeSummary?.version ?? APP_META.version}
+              {/* IPv6 Preference */}
+              <div className="py-5 flex items-start justify-between gap-6">
+                <div className="min-w-0 space-y-1.5">
+                  <div className="flex items-center gap-2.5 flex-wrap">
+                    <span className="text-[15px] font-medium text-[var(--swiss-ink)]">
+                      IPv6 解析与转发
                     </span>
-                    {updateInfo?.hasUpdate && (
-                      <span className="text-[11px] text-[var(--swiss-accent)]">
-                        / 发现 v{updateInfo.latestVersion}
-                      </span>
-                    )}
                   </div>
-                  <div className="font-mono text-[11px] text-[var(--swiss-ink-muted)] truncate">
-                    {updateCheckError
-                      ? updateCheckError
-                      : updateInfo
-                        ? updateInfo.hasUpdate
-                          ? "GitHub Releases 已有新版本可下载"
-                          : "当前已是最新版本（仅手动检查）"
-                        : "手动检查 KrayZerld/Tide07 最新版本"}
-                  </div>
+                  <p className="text-xs text-[var(--swiss-ink-secondary)] leading-relaxed">
+                    默认关闭以避免半通 IPv6 环境拖慢首包连接；开启后将同步启用 IPv6 解析与双栈转发。
+                  </p>
                 </div>
 
-                <div className="shrink-0 flex items-center gap-4 pt-0.5">
-                  {updateInfo?.hasUpdate && (
-                    <button
-                      type="button"
-                      onClick={() => void openReleaseUrl(updateInfo.releaseUrl)}
-                      className="inline-flex items-center gap-1 font-mono text-[10.5px] tracking-[0.14em] uppercase text-[var(--swiss-accent)] underline underline-offset-4 cursor-pointer"
-                    >
-                      <span>DOWNLOAD</span>
-                      <ArrowUpRight className="w-3 h-3" />
-                    </button>
-                  )}
-                  <button
-                    type="button"
-                    disabled={checkingUpdate}
-                    onClick={() => void checkAppUpdate()}
-                    className="inline-flex items-center gap-1.5 font-mono text-[10.5px] tracking-[0.14em] uppercase text-[var(--swiss-ink-secondary)] hover:text-[var(--swiss-ink)] underline underline-offset-4 decoration-[var(--swiss-rule-strong)] transition-colors cursor-pointer disabled:opacity-40"
+                <button
+                  type="button"
+                  role="switch"
+                  aria-checked={ipv6Enabled}
+                  aria-label="IPv6 解析与转发开关"
+                  disabled={updatingIpv6}
+                  onClick={() => void setIpv6Enabled(!ipv6Enabled)}
+                  className="shrink-0 pt-1 inline-flex items-center gap-2 font-mono text-[10.5px] tracking-[0.16em] uppercase transition-colors cursor-pointer disabled:opacity-35 disabled:cursor-not-allowed"
+                >
+                  <span
+                    className={
+                      ipv6Enabled
+                        ? "text-[var(--swiss-ink)] font-medium"
+                        : "text-[var(--swiss-ink-muted)] hover:text-[var(--swiss-ink-secondary)]"
+                    }
                   >
-                    <RefreshCw className={`w-3 h-3 ${checkingUpdate ? "animate-spin" : ""}`} />
-                    <span>{checkingUpdate ? "CHECKING" : "CHECK"}</span>
-                  </button>
-                </div>
+                    {ipv6Enabled ? "ON" : "OFF"}
+                  </span>
+                  <span
+                    className={`w-2 h-2 rounded-full transition-colors ${
+                      ipv6Enabled
+                        ? "bg-[var(--brand-signal)]"
+                        : "border border-[var(--swiss-ink-muted)] bg-transparent"
+                    }`}
+                  />
+                </button>
               </div>
+
+              {/* Manual GitHub Releases Update Check */}
+              <ReleaseUpdateRow
+                currentVersion={runtimeSummary?.version ?? APP_META.version}
+                repoLabel="KrayZerld/Tide07"
+                state={toUpdateState({
+                  checking: checkingUpdate,
+                  info: updateInfo,
+                  error: updateCheckError,
+                })}
+                onCheck={() => void checkAppUpdate()}
+                onOpenRelease={(url) => void openReleaseUrl(url)}
+              />
             </div>
           </div>
 
@@ -295,10 +342,90 @@ export function SettingsChannel() {
           </div>
         </section>
 
+        {/* Personal Routing Overrides: Minimal Two-Column Hairline Lists */}
+        <section className="py-7 border-b border-[var(--swiss-rule)] space-y-5">
+          <div className="flex items-center justify-between gap-4">
+            <div className="space-y-1">
+              <div className="font-mono text-[10px] tracking-[0.22em] uppercase text-[var(--swiss-ink-muted)]">
+                03 · PERSONAL ROUTING OVERRIDES
+              </div>
+              <p className="text-xs text-[var(--swiss-ink-secondary)]">
+                每行一条：域名后缀（<span className="font-mono">example.com</span>）、精确域名（
+                <span className="font-mono">=api.example.com</span>）或 IP/CIDR（
+                <span className="font-mono">10.0.0.0/8</span>），优先级仅次于局域网与私网直连。
+              </p>
+            </div>
+            <div className="shrink-0 flex items-center gap-4 font-mono text-[10.5px] tracking-[0.14em] uppercase">
+              {rulesDirty && (
+                <button
+                  type="button"
+                  disabled={savingPersonalRules}
+                  onClick={handleResetPersonalRules}
+                  className="text-[var(--swiss-ink-muted)] hover:text-[var(--swiss-ink)] transition-colors cursor-pointer disabled:opacity-40"
+                >
+                  RESET
+                </button>
+              )}
+              <button
+                type="button"
+                disabled={!rulesDirty || savingPersonalRules}
+                onClick={() => void handleSavePersonalRules()}
+                className="text-[var(--swiss-ink)] hover:text-[var(--brand-signal)] underline underline-offset-4 decoration-[var(--brand-signal)] transition-colors cursor-pointer disabled:opacity-35 disabled:no-underline disabled:cursor-not-allowed"
+              >
+                {savingPersonalRules ? "SAVING" : "SAVE RULES"}
+              </button>
+            </div>
+          </div>
+
+          <div className="grid grid-cols-1 lg:grid-cols-2 border-t border-[var(--swiss-rule)]">
+            <div className="pt-4 lg:pr-8 lg:border-r lg:border-[var(--swiss-rule)] space-y-2">
+              <div className="flex items-center justify-between font-mono text-[10px] tracking-[0.18em] uppercase text-[var(--swiss-ink-muted)]">
+                <span>ALWAYS DIRECT · 始终直连</span>
+                <span className="tabular-nums">
+                  {(controller?.directRules ?? []).length} SAVED
+                </span>
+              </div>
+              <textarea
+                aria-label="始终直连白名单"
+                rows={4}
+                disabled={savingPersonalRules}
+                value={directDraft}
+                onChange={(e) => {
+                  setDirectDraft(e.target.value);
+                  setRulesDirty(true);
+                }}
+                placeholder={"# 例如：\ncompany.internal\n=sso.example.com\n192.168.50.0/24"}
+                className="w-full py-2 bg-transparent border-b border-[var(--swiss-rule)] focus:border-[var(--swiss-ink)] font-mono text-xs leading-relaxed text-[var(--swiss-ink)] placeholder:text-[var(--swiss-ink-muted)]/60 resize-y outline-none transition-colors disabled:opacity-50"
+              />
+            </div>
+
+            <div className="pt-4 lg:pl-8 space-y-2">
+              <div className="flex items-center justify-between font-mono text-[10px] tracking-[0.18em] uppercase text-[var(--swiss-ink-muted)]">
+                <span>ALWAYS PROXY · 始终代理</span>
+                <span className="tabular-nums">
+                  {(controller?.proxyRules ?? []).length} SAVED
+                </span>
+              </div>
+              <textarea
+                aria-label="始终代理白名单"
+                rows={4}
+                disabled={savingPersonalRules}
+                value={proxyDraft}
+                onChange={(e) => {
+                  setProxyDraft(e.target.value);
+                  setRulesDirty(true);
+                }}
+                placeholder={"# 例如：\nexample.org\n=api.target.dev\n203.0.113.0/24"}
+                className="w-full py-2 bg-transparent border-b border-[var(--swiss-rule)] focus:border-[var(--swiss-ink)] font-mono text-xs leading-relaxed text-[var(--swiss-ink)] placeholder:text-[var(--swiss-ink-muted)]/60 resize-y outline-none transition-colors disabled:opacity-50"
+              />
+            </div>
+          </div>
+        </section>
+
         {/* Middle Section: Editorial Service Connectivity Presets Grid */}
         <section className="py-7 border-b border-[var(--swiss-rule)] space-y-5">
           <div className="flex items-center justify-between gap-4 font-mono text-[10px] tracking-[0.22em] uppercase text-[var(--swiss-ink-muted)]">
-            <span>03 · SERVICE CHECK PRESETS</span>
+            <span>04 · SERVICE CHECK PRESETS</span>
             <span className="tabular-nums tracking-[0.12em]">
               {selectedServiceIds.length} / 8 SELECTED
             </span>
@@ -338,7 +465,7 @@ export function SettingsChannel() {
         {/* Bottom Section: Portable Storage Index */}
         <section className="py-7 space-y-4">
           <div className="flex items-center justify-between gap-4 font-mono text-[10px] tracking-[0.22em] uppercase text-[var(--swiss-ink-muted)]">
-            <span>04 · PORTABLE STORAGE</span>
+            <span>05 · PORTABLE STORAGE</span>
             <span className="tracking-[0.12em]">CLICK ROW TO COPY</span>
           </div>
 

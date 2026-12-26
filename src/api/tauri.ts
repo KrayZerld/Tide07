@@ -8,6 +8,7 @@ import type {
   ExitIpReport,
   GeoAssetsStatus,
   GeoUpdateResult,
+  PersonalRuleAction,
   ProxyGroupsResponse,
   ProxyMode,
   RuntimeSummary,
@@ -74,6 +75,12 @@ export const api = {
   getServicePresets: () => invokeTyped<ServicePresetsResponse>("get_service_presets"),
   setServiceCheckIds: (ids: string[]) =>
     invokeTyped<string[]>("set_service_check_ids", { ids }),
+  setIpv6Enabled: (enabled: boolean) =>
+    invokeTyped<ControllerSnapshot>("set_ipv6_enabled", { enabled }),
+  setPersonalRules: (directRules: string[], proxyRules: string[]) =>
+    invokeTyped<ControllerSnapshot>("set_personal_rules", { directRules, proxyRules }),
+  addPersonalRule: (entry: string, action: PersonalRuleAction) =>
+    invokeTyped<ControllerSnapshot>("add_personal_rule", { entry, action }),
   checkAppUpdate: () => invokeTyped<AppUpdateInfo>("check_app_update"),
   openReleaseUrl: (url: string) => invokeTyped<void>("open_release_url", { url }),
 };

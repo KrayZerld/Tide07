@@ -19,9 +19,12 @@ use crate::domain::profiles::{
     extract_host_from_url, new_profile_id, AutoRefreshConfig, AutoRefreshScope, ProfileRecord,
     ProfileStore, ProfileSummary, ProfilesIndex,
 };
+#[cfg(test)]
+use crate::domain::ruleset::compose_pool_yaml;
 use crate::domain::ruleset::{
-    compose_pool_yaml, sanitize_prefix, PoolSource, RulesetPreset, UNIFIED_AI_GROUP,
-    UNIFIED_AUTO_GROUP, UNIFIED_PROXY_GROUP, UNIFIED_STEAM_GROUP,
+    apply_single_profile_tuning, compose_pool_yaml_with_tuning, parse_personal_rule_entry,
+    sanitize_personal_rules_pair, sanitize_prefix, NetworkTuning, PersonalRuleAction, PoolSource,
+    RulesetPreset, UNIFIED_AI_GROUP, UNIFIED_AUTO_GROUP, UNIFIED_PROXY_GROUP, UNIFIED_STEAM_GROUP,
 };
 use crate::domain::sidecar::ConcordSidecar;
 use crate::domain::subscription::{
@@ -102,6 +105,12 @@ pub struct ControllerSnapshot {
     pub favorite_nodes: Vec<String>,
     /// Global background silent-refresh configuration.
     pub auto_refresh: AutoRefreshConfig,
+    /// Global IPv6 switch for generated Concord configs (defaults to false).
+    pub ipv6_enabled: bool,
+    /// Personal always-DIRECT rules (`example.com`, `=exact.host`, or IP/CIDR).
+    pub direct_rules: Vec<String>,
+    /// Personal always-PROXY rules (`example.com`, `=exact.host`, or IP/CIDR).
+    pub proxy_rules: Vec<String>,
     /// Sanitized host of the active profile (kept for concise Console display).
     pub subscription_host: Option<String>,
     pub has_subscription_url: bool,
@@ -332,6 +341,9 @@ impl TideController {
             profiles: Vec::new(),
             favorite_nodes: Vec::new(),
             auto_refresh: AutoRefreshConfig::default(),
+            ipv6_enabled: persisted.ipv6_enabled,
+            direct_rules: persisted.direct_rules.clone(),
+            proxy_rules: persisted.proxy_rules.clone(),
             subscription_host: None,
             has_subscription_url: false,
             subscription_updated_at: None,
@@ -914,6 +926,7 @@ impl TideController {
 
         self.cancel_delay_test();
         let raw_yaml = std::fs::read_to_string(&target_yaml).map_err(AppError::Io)?;
+        let tuned_yaml = apply_single_profile_tuning(&raw_yaml, &self.current_network_tuning())?;
         let was_running = self.snapshot().engine_state == EngineRunState::Running;
         let current_port = self.snapshot().mixed_port;
         let current_mode = self.snapshot().mode;
@@ -924,7 +937,7 @@ impl TideController {
         if was_running && !current_index.pool_mode {
             warnings = self
                 .apply_candidate_tx_locked(
-                    &raw_yaml,
+                    &tuned_yaml,
                     false,
                     true,
                     current_port,
@@ -933,7 +946,7 @@ impl TideController {
                     &current_selections,
                 )
                 .await?;
-            applied_yaml = Some(&raw_yaml);
+            applied_yaml = Some(&tuned_yaml);
         }
 
         let next_index = self
@@ -2829,11 +2842,199 @@ impl TideController {
         Ok(())
     }
 
+    fn current_network_tuning(&self) -> NetworkTuning {
+        let cfg = self.config.get();
+        NetworkTuning {
+            ipv6_enabled: cfg.ipv6_enabled,
+            direct_rules: cfg.direct_rules,
+            proxy_rules: cfg.proxy_rules,
+        }
+    }
+
+    /// Updates global IPv6 preference and hot-reloads Concord transactionally if running.
+    pub async fn set_ipv6_enabled(&self, enabled: bool) -> AppResult<ControllerSnapshot> {
+        self.ensure_not_shutting_down()?;
+        let _guard = self.op_lock.lock().await;
+        let mut next = self.current_network_tuning();
+        if next.ipv6_enabled == enabled {
+            return Ok(self.snapshot());
+        }
+        next.ipv6_enabled = enabled;
+        self.apply_network_tuning_locked(next).await
+    }
+
+    /// Validates, persists, and transactionally hot-reloads personal DIRECT/PROXY routing rules.
+    pub async fn set_personal_rules(
+        &self,
+        raw_direct: Vec<String>,
+        raw_proxy: Vec<String>,
+    ) -> AppResult<ControllerSnapshot> {
+        self.ensure_not_shutting_down()?;
+        let (direct_rules, proxy_rules) = sanitize_personal_rules_pair(&raw_direct, &raw_proxy)?;
+        let _guard = self.op_lock.lock().await;
+        let mut next = self.current_network_tuning();
+        if next.direct_rules == direct_rules && next.proxy_rules == proxy_rules {
+            return Ok(self.snapshot());
+        }
+        next.direct_rules = direct_rules;
+        next.proxy_rules = proxy_rules;
+        self.apply_network_tuning_locked(next).await
+    }
+
+    /// Quick-adds a single entry (e.g. from 04 CONNECTIONS) to personal DIRECT or PROXY rules,
+    /// removing it from the opposite list if present, and hot-reloads without closing live flows.
+    pub async fn add_personal_rule(
+        &self,
+        raw_entry: String,
+        action: PersonalRuleAction,
+    ) -> AppResult<ControllerSnapshot> {
+        self.ensure_not_shutting_down()?;
+        let Some(norm) = parse_personal_rule_entry(&raw_entry)? else {
+            return Err(AppError::InvalidInput("规则内容不能为空".to_string()));
+        };
+        let _guard = self.op_lock.lock().await;
+        let current = self.current_network_tuning();
+        let mut direct_rules = current.direct_rules.clone();
+        let mut proxy_rules = current.proxy_rules.clone();
+
+        match action {
+            PersonalRuleAction::Direct => {
+                proxy_rules.retain(|x| x != &norm);
+                if !direct_rules.iter().any(|x| x == &norm) {
+                    direct_rules.push(norm);
+                }
+            }
+            PersonalRuleAction::Proxy => {
+                direct_rules.retain(|x| x != &norm);
+                if !proxy_rules.iter().any(|x| x == &norm) {
+                    proxy_rules.push(norm);
+                }
+            }
+        }
+
+        let (direct_rules, proxy_rules) =
+            sanitize_personal_rules_pair(&direct_rules, &proxy_rules)?;
+        if current.direct_rules == direct_rules && current.proxy_rules == proxy_rules {
+            return Ok(self.snapshot());
+        }
+        let next = NetworkTuning {
+            ipv6_enabled: current.ipv6_enabled,
+            direct_rules,
+            proxy_rules,
+        };
+        self.apply_network_tuning_locked(next).await
+    }
+
+    async fn apply_network_tuning_locked(
+        &self,
+        next_tuning: NetworkTuning,
+    ) -> AppResult<ControllerSnapshot> {
+        let current_index = self.profiles.snapshot();
+        let snap = self.snapshot();
+        let was_running = snap.engine_state == EngineRunState::Running;
+        let current_port = snap.mixed_port;
+        let current_mode = snap.mode;
+        let current_selections = current_index.selections.clone();
+
+        let mut applied_yaml: Option<String> = None;
+        if was_running && snap.has_profile {
+            self.cancel_delay_test();
+            self.ensure_geo_assets_for_mode(current_index.pool_mode)?;
+            let built = self.build_effective_from_index_with_tuning(
+                &current_index,
+                None,
+                None,
+                &next_tuning,
+            )?;
+            self.apply_candidate_tx_locked(
+                &built.yaml,
+                current_index.pool_mode,
+                true,
+                current_port,
+                current_mode,
+                &current_selections,
+                &current_selections,
+            )
+            .await?;
+            applied_yaml = Some(built.yaml);
+        }
+
+        let prev_tuning = self.current_network_tuning();
+        let tuning_for_save = next_tuning.clone();
+        if let Err(err) = self.config.update(|cfg| {
+            cfg.ipv6_enabled = tuning_for_save.ipv6_enabled;
+            cfg.direct_rules = tuning_for_save.direct_rules;
+            cfg.proxy_rules = tuning_for_save.proxy_rules;
+        }) {
+            if applied_yaml.is_some() {
+                self.rollback_to_active_snapshot_locked(
+                    true,
+                    current_port,
+                    current_mode,
+                    &current_selections,
+                    &err,
+                )
+                .await;
+            }
+            return Err(err);
+        }
+
+        if let Some(yaml) = applied_yaml.as_deref() {
+            if let Err(err) = write_bytes_atomic(&self.paths.active_effective_file, yaml.as_bytes())
+            {
+                let _ = self.config.update(|cfg| {
+                    cfg.ipv6_enabled = prev_tuning.ipv6_enabled;
+                    cfg.direct_rules = prev_tuning.direct_rules;
+                    cfg.proxy_rules = prev_tuning.proxy_rules;
+                });
+                self.rollback_to_active_snapshot_locked(
+                    true,
+                    current_port,
+                    current_mode,
+                    &current_selections,
+                    &err,
+                )
+                .await;
+                return Err(err);
+            }
+        }
+
+        {
+            let mut guard = self.state.lock().unwrap_or_else(|e| e.into_inner());
+            guard.snapshot.ipv6_enabled = next_tuning.ipv6_enabled;
+            guard.snapshot.direct_rules = next_tuning.direct_rules;
+            guard.snapshot.proxy_rules = next_tuning.proxy_rules;
+            guard.snapshot.config_revision += 1;
+            guard.preview_loaded_revision = None;
+            if applied_yaml.is_some() {
+                guard.snapshot.route_generation = guard.snapshot.route_generation.saturating_add(1);
+            }
+            guard.snapshot.last_error = None;
+        }
+        Ok(self.snapshot())
+    }
+
     fn build_effective_from_index(
         &self,
         index: &ProfilesIndex,
         preferred_base_id: Option<&str>,
         override_yaml: Option<(&str, &str)>,
+    ) -> AppResult<EffectiveBuild> {
+        let tuning = self.current_network_tuning();
+        self.build_effective_from_index_with_tuning(
+            index,
+            preferred_base_id,
+            override_yaml,
+            &tuning,
+        )
+    }
+
+    fn build_effective_from_index_with_tuning(
+        &self,
+        index: &ProfilesIndex,
+        preferred_base_id: Option<&str>,
+        override_yaml: Option<(&str, &str)>,
+        tuning: &NetworkTuning,
     ) -> AppResult<EffectiveBuild> {
         if index.pool_mode {
             let mut sources = Vec::new();
@@ -2865,7 +3066,8 @@ impl TideController {
                 });
             }
             let base_id = preferred_base_id.or(index.pool_base_profile_id.as_deref());
-            let composed = compose_pool_yaml(&sources, base_id, RulesetPreset::BuiltinV1)?;
+            let composed =
+                compose_pool_yaml_with_tuning(&sources, base_id, RulesetPreset::BuiltinV1, tuning)?;
             Ok(EffectiveBuild {
                 yaml: composed.yaml,
                 node_owner_map: composed.node_owner_map,
@@ -2897,8 +3099,9 @@ impl TideController {
                 }
                 std::fs::read_to_string(&yaml_path).map_err(AppError::Io)?
             };
+            let tuned = apply_single_profile_tuning(&raw, tuning)?;
             Ok(EffectiveBuild {
-                yaml: raw,
+                yaml: tuned,
                 node_owner_map: HashMap::new(),
                 node_original_names: HashMap::new(),
                 effective_base_profile_id: None,

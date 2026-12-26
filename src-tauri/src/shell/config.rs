@@ -121,6 +121,15 @@ pub struct AppConfig {
     /// Selected built-in service connectivity preset IDs (1..=8 items).
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub service_check_ids: Option<Vec<String>>,
+    /// Global IPv6 toggle for generated Concord configs (defaults to false to avoid broken dual-stack stalls).
+    #[serde(default)]
+    pub ipv6_enabled: bool,
+    /// Personal always-DIRECT rules (normalized entries: `example.com`, `=exact.host`, or IP/CIDR).
+    #[serde(default)]
+    pub direct_rules: Vec<String>,
+    /// Personal always-PROXY rules (normalized entries: `example.com`, `=exact.host`, or IP/CIDR).
+    #[serde(default)]
+    pub proxy_rules: Vec<String>,
 }
 
 impl Default for AppConfig {
@@ -132,6 +141,9 @@ impl Default for AppConfig {
             proxy_mode: None,
             resume_on_start: false,
             service_check_ids: None,
+            ipv6_enabled: false,
+            direct_rules: Vec::new(),
+            proxy_rules: Vec::new(),
         }
     }
 }

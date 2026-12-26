@@ -188,7 +188,7 @@ export function App() {
         {channel === "profiles" && <ProfilesChannel />}
         {channel === "logs" && <LogsChannel />}
         {channel === "settings" && <SettingsChannel />}
-        {channel === "about" && <ColophonPage />}
+        {channel === "about" && <ColophonPage maxWidthClassName="max-w-[1440px]" />}
       </main>
 
       <CommandPalette

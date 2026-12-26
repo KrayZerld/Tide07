@@ -1,5 +1,7 @@
 use std::collections::{HashMap, HashSet};
+use std::net::IpAddr;
 
+use serde::{Deserialize, Serialize};
 use yaml_rust2::{yaml::Hash, Yaml, YamlEmitter, YamlLoader};
 
 use crate::shell::error::{AppError, AppResult};
@@ -8,6 +10,23 @@ pub const UNIFIED_PROXY_GROUP: &str = "PROXY";
 pub const UNIFIED_AI_GROUP: &str = "AI";
 pub const UNIFIED_STEAM_GROUP: &str = "STEAM";
 pub const UNIFIED_AUTO_GROUP: &str = "AUTO";
+
+const MAX_PERSONAL_RULES_PER_LIST: usize = 512;
+
+/// Host-managed connection enhancements, IPv6 toggle, and personal routing overrides.
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
+pub struct NetworkTuning {
+    pub ipv6_enabled: bool,
+    pub direct_rules: Vec<String>,
+    pub proxy_rules: Vec<String>,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "lowercase")]
+pub enum PersonalRuleAction {
+    Direct,
+    Proxy,
+}
 
 const PREFERRED_COUNTRY_ORDER: &[&str] = &[
     "HK", "TW", "JP", "SG", "US", "UK", "KR", "DE", "FR", "NL", "CA", "AU", "MO",
@@ -435,6 +454,24 @@ pub fn compose_pool_yaml(
     preferred_base_profile_id: Option<&str>,
     preset: RulesetPreset,
 ) -> AppResult<ComposedPool> {
+    compose_pool_yaml_with_tuning(
+        sources,
+        preferred_base_profile_id,
+        preset,
+        &NetworkTuning::default(),
+    )
+}
+
+/// Pure YAML AST composer aggregating all enabled subscriptions into Tide07's
+/// global node pool with standardized `[SubName] XX NN` naming + restrained
+/// `PROXY` / `AI` / `STEAM` / `AUTO (smart)` groups + offline Geo ruleset +
+/// silent connection enhancements and personal routing whitelist.
+pub fn compose_pool_yaml_with_tuning(
+    sources: &[PoolSource],
+    preferred_base_profile_id: Option<&str>,
+    preset: RulesetPreset,
+    tuning: &NetworkTuning,
+) -> AppResult<ComposedPool> {
     if sources.is_empty() {
         return Err(AppError::InvalidInput(
             "聚合模式下没有已启用的订阅，请先启用或新增订阅".to_string(),
@@ -589,11 +626,12 @@ pub fn compose_pool_yaml(
         Yaml::String("bind-address".to_string()),
         Yaml::String("127.0.0.1".to_string()),
     );
+    apply_connection_enhancements(&mut out, tuning.ipv6_enabled);
 
     if let Some((_, base_map)) = base_entry {
         let dns_yaml = match get_key(base_map, "dns") {
-            Some(Yaml::Hash(dns_map)) => sanitize_unified_dns(dns_map),
-            _ => build_default_fallback_dns(),
+            Some(Yaml::Hash(dns_map)) => sanitize_unified_dns(dns_map, tuning.ipv6_enabled),
+            _ => build_default_fallback_dns(tuning.ipv6_enabled),
         };
         out.insert(Yaml::String("dns".to_string()), dns_yaml);
 
@@ -605,7 +643,7 @@ pub fn compose_pool_yaml(
     } else {
         out.insert(
             Yaml::String("dns".to_string()),
-            build_default_fallback_dns(),
+            build_default_fallback_dns(tuning.ipv6_enabled),
         );
     }
 
@@ -688,7 +726,7 @@ pub fn compose_pool_yaml(
     );
     out.insert(
         Yaml::String("rules".to_string()),
-        build_preset_rules(preset),
+        build_preset_rules(preset, &tuning.direct_rules, &tuning.proxy_rules),
     );
 
     let mut yaml = String::new();
@@ -723,7 +761,84 @@ fn is_wildcard_host_key(host: &str) -> bool {
     host.is_empty() || host.contains('*') || host.starts_with("+.") || host.starts_with('.')
 }
 
-fn sanitize_unified_dns(src_dns: &Hash) -> Yaml {
+fn apply_connection_enhancements(map: &mut Hash, ipv6_enabled: bool) {
+    // Always enforce the user's explicit IPv6 preference.
+    map.insert(
+        Yaml::String("ipv6".to_string()),
+        Yaml::Boolean(ipv6_enabled),
+    );
+    // Silently fill connection performance defaults when not explicitly set.
+    let defaults: [(&str, Yaml); 4] = [
+        ("tcp-concurrent", Yaml::Boolean(true)),
+        ("unified-delay", Yaml::Boolean(true)),
+        ("keep-alive-idle", Yaml::Integer(30)),
+        ("keep-alive-interval", Yaml::Integer(15)),
+    ];
+    for (key, value) in defaults {
+        let yaml_key = Yaml::String(key.to_string());
+        if !map.contains_key(&yaml_key) {
+            map.insert(yaml_key, value);
+        }
+    }
+}
+
+fn ensure_dns_enhancements(dns: &mut Hash, ipv6_enabled: bool) {
+    dns.insert(
+        Yaml::String("ipv6".to_string()),
+        Yaml::Boolean(ipv6_enabled),
+    );
+    if !dns.contains_key(&Yaml::String("cache-algorithm".to_string())) {
+        dns.insert(
+            Yaml::String("cache-algorithm".to_string()),
+            Yaml::String("arc".to_string()),
+        );
+    }
+    if !dns.contains_key(&Yaml::String("use-hosts".to_string())) {
+        dns.insert(Yaml::String("use-hosts".to_string()), Yaml::Boolean(true));
+    }
+
+    let has_nameserver = get_key(dns, "nameserver")
+        .and_then(|v| v.as_vec())
+        .is_some_and(|v| !v.is_empty());
+    if !has_nameserver {
+        if !dns.contains_key(&Yaml::String("default-nameserver".to_string())) {
+            dns.insert(
+                Yaml::String("default-nameserver".to_string()),
+                Yaml::Array(vec![
+                    Yaml::String("223.5.5.5".to_string()),
+                    Yaml::String("119.29.29.29".to_string()),
+                ]),
+            );
+        }
+        dns.insert(
+            Yaml::String("nameserver".to_string()),
+            Yaml::Array(vec![
+                Yaml::String("https://dns.alidns.com/dns-query".to_string()),
+                Yaml::String("https://doh.pub/dns-query".to_string()),
+            ]),
+        );
+    }
+
+    // Concord defaults `fallback-filter.geoip` to false when omitted (unlike mihomo).
+    // Fill an explicit CN GeoIP filter whenever `fallback` is configured without one.
+    let has_fallback = get_key(dns, "fallback")
+        .and_then(|v| v.as_vec())
+        .is_some_and(|v| !v.is_empty());
+    if has_fallback && !dns.contains_key(&Yaml::String("fallback-filter".to_string())) {
+        let mut filter = Hash::new();
+        filter.insert(Yaml::String("geoip".to_string()), Yaml::Boolean(true));
+        filter.insert(
+            Yaml::String("geoip-code".to_string()),
+            Yaml::String("CN".to_string()),
+        );
+        dns.insert(
+            Yaml::String("fallback-filter".to_string()),
+            Yaml::Hash(filter),
+        );
+    }
+}
+
+fn sanitize_unified_dns(src_dns: &Hash, ipv6_enabled: bool) -> Yaml {
     let mut dns = src_dns.clone();
     for stripped in [
         "listen",
@@ -742,10 +857,11 @@ fn sanitize_unified_dns(src_dns: &Hash) -> Yaml {
         Yaml::String("enhanced-mode".to_string()),
         Yaml::String("redir-host".to_string()),
     );
+    ensure_dns_enhancements(&mut dns, ipv6_enabled);
     Yaml::Hash(dns)
 }
 
-fn build_default_fallback_dns() -> Yaml {
+fn build_default_fallback_dns(ipv6_enabled: bool) -> Yaml {
     let mut dns = Hash::new();
     dns.insert(Yaml::String("enable".to_string()), Yaml::Boolean(true));
     dns.insert(
@@ -753,13 +869,310 @@ fn build_default_fallback_dns() -> Yaml {
         Yaml::String("redir-host".to_string()),
     );
     dns.insert(
-        Yaml::String("nameserver".to_string()),
+        Yaml::String("default-nameserver".to_string()),
         Yaml::Array(vec![
             Yaml::String("223.5.5.5".to_string()),
             Yaml::String("119.29.29.29".to_string()),
         ]),
     );
+    dns.insert(
+        Yaml::String("nameserver".to_string()),
+        Yaml::Array(vec![
+            Yaml::String("https://dns.alidns.com/dns-query".to_string()),
+            Yaml::String("https://doh.pub/dns-query".to_string()),
+        ]),
+    );
+    dns.insert(
+        Yaml::String("fallback".to_string()),
+        Yaml::Array(vec![
+            Yaml::String("https://1.1.1.1/dns-query".to_string()),
+            Yaml::String("https://dns.google/dns-query".to_string()),
+        ]),
+    );
+    ensure_dns_enhancements(&mut dns, ipv6_enabled);
     Yaml::Hash(dns)
+}
+
+/// Validates and normalizes a single personal routing whitelist entry.
+///
+/// Supported formats:
+/// - `example.com` (or `*.example.com` / `.example.com`) -> `example.com` (`DOMAIN-SUFFIX`)
+/// - `=api.example.com` -> `=api.example.com` (exact `DOMAIN`)
+/// - `1.2.3.4` / `10.0.0.0/8` / `2001:db8::/32` -> canonical IP / CIDR (`IP-CIDR` / `IP-CIDR6`)
+///
+/// Blank lines and `#` comments return `Ok(None)`.
+pub fn parse_personal_rule_entry(raw: &str) -> AppResult<Option<String>> {
+    let trimmed = raw.trim();
+    if trimmed.is_empty() || trimmed.starts_with('#') {
+        return Ok(None);
+    }
+
+    if let Some(exact_raw) = trimmed.strip_prefix('=') {
+        let host = exact_raw.trim().trim_end_matches('.').to_ascii_lowercase();
+        if !is_valid_domain_host(&host) {
+            return Err(AppError::InvalidInput(format!(
+                "精确域名规则格式无效: {trimmed}"
+            )));
+        }
+        return Ok(Some(format!("={host}")));
+    }
+
+    if let Ok(ip) = trimmed.parse::<IpAddr>() {
+        return Ok(Some(ip.to_string()));
+    }
+
+    if let Some((ip_part, prefix_part)) = trimmed.split_once('/') {
+        let ip = ip_part
+            .trim()
+            .parse::<IpAddr>()
+            .map_err(|_| AppError::InvalidInput(format!("IP/CIDR 规则格式无效: {trimmed}")))?;
+        let prefix = prefix_part
+            .trim()
+            .parse::<u8>()
+            .map_err(|_| AppError::InvalidInput(format!("CIDR 前缀长度无效: {trimmed}")))?;
+        let max_prefix = match ip {
+            IpAddr::V4(_) => 32,
+            IpAddr::V6(_) => 128,
+        };
+        if prefix > max_prefix {
+            return Err(AppError::InvalidInput(format!(
+                "CIDR 前缀超出范围 (0..={max_prefix}): {trimmed}"
+            )));
+        }
+        // Canonicalize host-length CIDRs (`/32` for IPv4, `/128` for IPv6) to bare IPs
+        // so `1.2.3.4` and `1.2.3.4/32` deduplicate and conflict-check identically.
+        if prefix == max_prefix {
+            return Ok(Some(ip.to_string()));
+        }
+        return Ok(Some(format!("{ip}/{prefix}")));
+    }
+
+    let stripped = trimmed
+        .strip_prefix("*.")
+        .or_else(|| trimmed.strip_prefix('.'))
+        .unwrap_or(trimmed);
+    let host = stripped.trim().trim_end_matches('.').to_ascii_lowercase();
+    if !is_valid_domain_host(&host) {
+        return Err(AppError::InvalidInput(format!(
+            "分流规则格式无效（支持域名、=精确域名、IP 或 CIDR）: {trimmed}"
+        )));
+    }
+    Ok(Some(host))
+}
+
+fn is_valid_domain_host(host: &str) -> bool {
+    if host.is_empty() || host.len() > 253 || !host.contains('.') {
+        return false;
+    }
+    host.split('.').all(|label| {
+        !label.is_empty()
+            && label.len() <= 63
+            && !label.starts_with('-')
+            && !label.ends_with('-')
+            && label
+                .bytes()
+                .all(|b| b.is_ascii_alphanumeric() || b == b'-')
+    })
+}
+
+/// Validates, normalizes, deduplicates, and enforces mutual exclusion across
+/// personal direct/proxy rule lists. Returns an error when the same normalized
+/// rule appears in both lists.
+pub fn sanitize_personal_rules_pair(
+    raw_direct: &[String],
+    raw_proxy: &[String],
+) -> AppResult<(Vec<String>, Vec<String>)> {
+    let mut direct = Vec::new();
+    let mut direct_seen = HashSet::new();
+    for line in raw_direct {
+        if let Some(norm) = parse_personal_rule_entry(line)? {
+            if direct_seen.insert(norm.clone()) {
+                direct.push(norm);
+            }
+        }
+    }
+    if direct.len() > MAX_PERSONAL_RULES_PER_LIST {
+        return Err(AppError::InvalidInput(format!(
+            "直连白名单最多支持 {MAX_PERSONAL_RULES_PER_LIST} 条规则"
+        )));
+    }
+
+    let mut proxy = Vec::new();
+    let mut proxy_seen = HashSet::new();
+    for line in raw_proxy {
+        if let Some(norm) = parse_personal_rule_entry(line)? {
+            if direct_seen.contains(&norm) {
+                return Err(AppError::InvalidInput(format!(
+                    "规则「{norm}」同时出现在直连与代理白名单中，请只保留一侧"
+                )));
+            }
+            if proxy_seen.insert(norm.clone()) {
+                proxy.push(norm);
+            }
+        }
+    }
+    if proxy.len() > MAX_PERSONAL_RULES_PER_LIST {
+        return Err(AppError::InvalidInput(format!(
+            "代理白名单最多支持 {MAX_PERSONAL_RULES_PER_LIST} 条规则"
+        )));
+    }
+
+    Ok((direct, proxy))
+}
+
+/// Compiles a normalized personal whitelist entry into a Clash/Concord rule string.
+pub fn compile_personal_rule(entry: &str, target: &str) -> Option<String> {
+    let norm = parse_personal_rule_entry(entry).ok()??;
+    if let Some(exact) = norm.strip_prefix('=') {
+        return Some(format!("DOMAIN,{exact},{target}"));
+    }
+    if let Ok(ip) = norm.parse::<IpAddr>() {
+        return match ip {
+            IpAddr::V4(v4) => Some(format!("IP-CIDR,{v4}/32,{target},no-resolve")),
+            IpAddr::V6(v6) => Some(format!("IP-CIDR6,{v6}/128,{target},no-resolve")),
+        };
+    }
+    if let Some((ip_part, prefix_part)) = norm.split_once('/') {
+        let ip = ip_part.parse::<IpAddr>().ok()?;
+        let prefix = prefix_part.parse::<u8>().ok()?;
+        return match ip {
+            IpAddr::V4(v4) => Some(format!("IP-CIDR,{v4}/{prefix},{target},no-resolve")),
+            IpAddr::V6(v6) => Some(format!("IP-CIDR6,{v6}/{prefix},{target},no-resolve")),
+        };
+    }
+    Some(format!("DOMAIN-SUFFIX,{norm},{target}"))
+}
+
+/// Computes a specificity sort key (higher = more specific) so exact domains
+/// (`=api.example.com`) and longer CIDR prefixes (`/32` before `/8`) or deeper
+/// domain suffixes (`sub.example.com` before `example.com`) always match first,
+/// regardless of which list (DIRECT vs PROXY) they belong to.
+fn personal_rule_specificity(norm: &str) -> (u8, usize) {
+    if let Some(exact) = norm.strip_prefix('=') {
+        return (3, exact.len());
+    }
+    if let Ok(ip) = norm.parse::<IpAddr>() {
+        return match ip {
+            IpAddr::V4(_) => (2, 32),
+            IpAddr::V6(_) => (2, 128),
+        };
+    }
+    if let Some((_ip, prefix)) = norm.split_once('/') {
+        let bits = prefix.parse::<usize>().unwrap_or(0);
+        return (2, bits);
+    }
+    (1, norm.len())
+}
+
+/// Compiles and orders personal DIRECT + PROXY rules by descending specificity
+/// (exact DOMAIN > longer IP/CIDR > deeper DOMAIN-SUFFIX; stable within ties).
+fn compile_ordered_personal_rules(
+    direct_rules: &[String],
+    proxy_rules: &[String],
+    proxy_target: Option<&str>,
+) -> Vec<String> {
+    let mut items: Vec<((u8, usize), usize, String)> = Vec::new();
+    let mut seq = 0usize;
+    for entry in direct_rules {
+        if let Ok(Some(norm)) = parse_personal_rule_entry(entry) {
+            if let Some(compiled) = compile_personal_rule(&norm, "DIRECT") {
+                items.push((personal_rule_specificity(&norm), seq, compiled));
+                seq += 1;
+            }
+        }
+    }
+    if let Some(target) = proxy_target {
+        for entry in proxy_rules {
+            if let Ok(Some(norm)) = parse_personal_rule_entry(entry) {
+                if let Some(compiled) = compile_personal_rule(&norm, target) {
+                    items.push((personal_rule_specificity(&norm), seq, compiled));
+                    seq += 1;
+                }
+            }
+        }
+    }
+    items.sort_by(|a, b| b.0.cmp(&a.0).then_with(|| a.1.cmp(&b.1)));
+    items.into_iter().map(|(_, _, rule)| rule).collect()
+}
+
+/// Applies silent connection enhancements, IPv6 preference, and personal routing
+/// rules to a single-profile (non-pool) admitted Clash YAML without clobbering
+/// the subscription's own DNS/groups/rules.
+pub fn apply_single_profile_tuning(raw_yaml: &str, tuning: &NetworkTuning) -> AppResult<String> {
+    let mut docs = YamlLoader::load_from_str(raw_yaml)
+        .map_err(|err| AppError::InvalidInput(format!("解析单订阅配置失败: {err}")))?;
+    let Some(mut doc) = docs.drain(..).next() else {
+        return Err(AppError::InvalidInput("单订阅 YAML 内容为空".to_string()));
+    };
+    let map = match &mut doc {
+        Yaml::Hash(map) => map,
+        _ => {
+            return Err(AppError::InvalidInput(
+                "单订阅配置顶层必须是 YAML 映射对象".to_string(),
+            ));
+        }
+    };
+
+    apply_connection_enhancements(map, tuning.ipv6_enabled);
+
+    if let Some(Yaml::Hash(dns_map)) = map.get_mut(&Yaml::String("dns".to_string())) {
+        ensure_dns_enhancements(dns_map, tuning.ipv6_enabled);
+    }
+
+    if !tuning.direct_rules.is_empty() || !tuning.proxy_rules.is_empty() {
+        let primary_proxy_group = find_primary_proxy_group(map);
+        let compiled = compile_ordered_personal_rules(
+            &tuning.direct_rules,
+            &tuning.proxy_rules,
+            primary_proxy_group.as_deref(),
+        );
+        if !compiled.is_empty() {
+            let mut injected: Vec<Yaml> = compiled.into_iter().map(Yaml::String).collect();
+            let existing = map
+                .remove(&Yaml::String("rules".to_string()))
+                .and_then(|v| v.into_vec())
+                .unwrap_or_default();
+            injected.extend(existing);
+            map.insert(Yaml::String("rules".to_string()), Yaml::Array(injected));
+        }
+    }
+
+    let mut out = String::new();
+    let mut emitter = YamlEmitter::new(&mut out);
+    emitter
+        .dump(&doc)
+        .map_err(|err| AppError::Internal(format!("序列化单订阅配置失败: {err}")))?;
+    Ok(out)
+}
+
+fn find_primary_proxy_group(map: &Hash) -> Option<String> {
+    let groups = get_key(map, "proxy-groups")?.as_vec()?;
+    let mut fallback_name: Option<String> = None;
+    for g in groups {
+        let Some(gm) = g.as_hash() else { continue };
+        let Some(name) = get_key(gm, "name").and_then(|v| v.as_str()) else {
+            continue;
+        };
+        if name.trim().is_empty() || name.contains(',') || name.chars().any(char::is_control) {
+            continue;
+        }
+        let hidden = get_key(gm, "hidden")
+            .and_then(|v| v.as_bool())
+            .unwrap_or(false);
+        if hidden || name.eq_ignore_ascii_case("GLOBAL") {
+            continue;
+        }
+        if fallback_name.is_none() {
+            fallback_name = Some(name.to_string());
+        }
+        let gtype = get_key(gm, "type")
+            .and_then(|v| v.as_str())
+            .unwrap_or_default();
+        if gtype.eq_ignore_ascii_case("select") {
+            return Some(name.to_string());
+        }
+    }
+    fallback_name
 }
 
 fn build_unified_proxy_groups(node_names: &[String]) -> Yaml {
@@ -833,9 +1246,12 @@ fn build_unified_proxy_groups(node_names: &[String]) -> Yaml {
         Yaml::String("name".to_string()),
         Yaml::String(UNIFIED_AUTO_GROUP.to_string()),
     );
+    // Concord's built-in model-free `smart` group combines probe delay with failure
+    // decay, remembers the best node per site for 1h, and fails over across up to 5
+    // members within 5s on dial/TLS errors.
     auto_group.insert(
         Yaml::String("type".to_string()),
-        Yaml::String("url-test".to_string()),
+        Yaml::String("smart".to_string()),
     );
     auto_group.insert(
         Yaml::String("url".to_string()),
@@ -843,6 +1259,7 @@ fn build_unified_proxy_groups(node_names: &[String]) -> Yaml {
     );
     auto_group.insert(Yaml::String("interval".to_string()), Yaml::Integer(300));
     auto_group.insert(Yaml::String("tolerance".to_string()), Yaml::Integer(50));
+    auto_group.insert(Yaml::String("lazy".to_string()), Yaml::Boolean(true));
     auto_group.insert(
         Yaml::String("proxies".to_string()),
         Yaml::Array(auto_members),
@@ -856,10 +1273,14 @@ fn build_unified_proxy_groups(node_names: &[String]) -> Yaml {
     ])
 }
 
-fn build_preset_rules(preset: RulesetPreset) -> Yaml {
+fn build_preset_rules(
+    preset: RulesetPreset,
+    direct_rules: &[String],
+    proxy_rules: &[String],
+) -> Yaml {
     match preset {
         RulesetPreset::BuiltinV1 => {
-            let rules = [
+            let private_rules = [
                 // 1. Local / private networks, virtual LAN (Tailscale/CGNAT), and Windows NCSI probes
                 "GEOSITE,private,DIRECT",
                 "GEOIP,private,DIRECT,no-resolve",
@@ -870,6 +1291,8 @@ fn build_preset_rules(preset: RulesetPreset) -> Yaml {
                 "DOMAIN-SUFFIX,ts.net,DIRECT",
                 "DOMAIN-SUFFIX,msftconnecttest.com,DIRECT",
                 "DOMAIN-SUFFIX,msftncsi.com,DIRECT",
+            ];
+            let layered_rules = [
                 // 2. Dedicated AI services (keeps auth/voice/API on one consistent non-HK exit)
                 "GEOSITE,openai,AI",
                 "GEOSITE,anthropic,AI",
@@ -935,12 +1358,23 @@ fn build_preset_rules(preset: RulesetPreset) -> Yaml {
                 "GEOIP,CN,DIRECT",
                 "MATCH,PROXY",
             ];
-            Yaml::Array(
-                rules
-                    .into_iter()
-                    .map(|r| Yaml::String(r.to_string()))
-                    .collect(),
-            )
+            let mut combined = Vec::with_capacity(
+                private_rules.len() + direct_rules.len() + proxy_rules.len() + layered_rules.len(),
+            );
+            for r in private_rules {
+                combined.push(Yaml::String(r.to_string()));
+            }
+            // Personal routing overrides take precedence immediately after private/LAN/NCSI,
+            // ordered by descending specificity (exact DOMAIN > longer IP/CIDR > deeper suffix).
+            for rule in
+                compile_ordered_personal_rules(direct_rules, proxy_rules, Some(UNIFIED_PROXY_GROUP))
+            {
+                combined.push(Yaml::String(rule));
+            }
+            for r in layered_rules {
+                combined.push(Yaml::String(r.to_string()));
+            }
+            Yaml::Array(combined)
         }
     }
 }
@@ -1302,5 +1736,260 @@ proxies:
         assert!(pos("GEOSITE,geolocation-!cn,PROXY") < pos("GEOSITE,cn,DIRECT"));
         assert!(pos("GEOSITE,cn,DIRECT") < pos("GEOIP,CN,DIRECT"));
         assert!(pos("GEOIP,CN,DIRECT") < pos("MATCH,PROXY"));
+    }
+
+    #[test]
+    fn enhances_connection_settings_dns_and_smart_auto_group() {
+        let fallback_no_filter_sub = r#"
+dns:
+  enable: true
+  nameserver:
+    - 223.5.5.5
+  fallback:
+    - https://1.1.1.1/dns-query
+proxies:
+  - name: "🇭🇰 HK 01"
+    type: ss
+    server: 1.1.1.1
+    port: 443
+"#;
+        let composed = compose_pool_yaml_with_tuning(
+            &[PoolSource {
+                id: "p-1".into(),
+                name: "Sub".into(),
+                admitted_yaml: fallback_no_filter_sub.into(),
+            }],
+            Some("p-1"),
+            RulesetPreset::BuiltinV1,
+            &NetworkTuning {
+                ipv6_enabled: false,
+                direct_rules: vec![],
+                proxy_rules: vec![],
+            },
+        )
+        .unwrap();
+
+        let doc = &YamlLoader::load_from_str(&composed.yaml).unwrap()[0];
+        let map = doc.as_hash().unwrap();
+        assert_eq!(get_key(map, "ipv6").and_then(|v| v.as_bool()), Some(false));
+        assert_eq!(
+            get_key(map, "tcp-concurrent").and_then(|v| v.as_bool()),
+            Some(true)
+        );
+        assert_eq!(
+            get_key(map, "unified-delay").and_then(|v| v.as_bool()),
+            Some(true)
+        );
+        assert_eq!(
+            get_key(map, "keep-alive-idle").and_then(|v| v.as_i64()),
+            Some(30)
+        );
+        assert_eq!(
+            get_key(map, "keep-alive-interval").and_then(|v| v.as_i64()),
+            Some(15)
+        );
+
+        let dns = get_key(map, "dns").unwrap().as_hash().unwrap();
+        assert_eq!(get_key(dns, "ipv6").and_then(|v| v.as_bool()), Some(false));
+        assert_eq!(
+            get_key(dns, "cache-algorithm").and_then(|v| v.as_str()),
+            Some("arc")
+        );
+        assert_eq!(
+            get_key(dns, "use-hosts").and_then(|v| v.as_bool()),
+            Some(true)
+        );
+        let filter = get_key(dns, "fallback-filter").unwrap().as_hash().unwrap();
+        assert_eq!(
+            get_key(filter, "geoip").and_then(|v| v.as_bool()),
+            Some(true)
+        );
+        assert_eq!(
+            get_key(filter, "geoip-code").and_then(|v| v.as_str()),
+            Some("CN")
+        );
+
+        let groups = get_key(map, "proxy-groups").unwrap().as_vec().unwrap();
+        let auto_group = groups[3].as_hash().unwrap();
+        assert_eq!(
+            get_key(auto_group, "name").and_then(|v| v.as_str()),
+            Some("AUTO")
+        );
+        assert_eq!(
+            get_key(auto_group, "type").and_then(|v| v.as_str()),
+            Some("smart")
+        );
+        assert_eq!(
+            get_key(auto_group, "lazy").and_then(|v| v.as_bool()),
+            Some(true)
+        );
+
+        // When base subscription omits `dns`, default DoH + fallback-filter + ARC cache are injected.
+        let no_dns_sub = r#"
+proxies:
+  - name: "🇯🇵 JP 01"
+    type: ss
+    server: 1.1.1.1
+    port: 443
+"#;
+        let composed_no_dns = compose_pool_yaml_with_tuning(
+            &[PoolSource {
+                id: "p-2".into(),
+                name: "NoDns".into(),
+                admitted_yaml: no_dns_sub.into(),
+            }],
+            Some("p-2"),
+            RulesetPreset::BuiltinV1,
+            &NetworkTuning {
+                ipv6_enabled: true,
+                direct_rules: vec![],
+                proxy_rules: vec![],
+            },
+        )
+        .unwrap();
+        let doc2 = &YamlLoader::load_from_str(&composed_no_dns.yaml).unwrap()[0];
+        let map2 = doc2.as_hash().unwrap();
+        assert_eq!(get_key(map2, "ipv6").and_then(|v| v.as_bool()), Some(true));
+        let dns2 = get_key(map2, "dns").unwrap().as_hash().unwrap();
+        assert_eq!(get_key(dns2, "ipv6").and_then(|v| v.as_bool()), Some(true));
+        assert_eq!(
+            get_key(dns2, "cache-algorithm").and_then(|v| v.as_str()),
+            Some("arc")
+        );
+        assert!(get_key(dns2, "nameserver")
+            .and_then(|v| v.as_vec())
+            .is_some_and(|v| v
+                .iter()
+                .any(|x| x.as_str() == Some("https://dns.alidns.com/dns-query"))));
+        assert!(get_key(dns2, "fallback-filter").is_some());
+    }
+
+    #[test]
+    fn parses_validates_and_injects_personal_routing_rules_in_pool_and_single_profile() {
+        let (direct, proxy) = sanitize_personal_rules_pair(
+            &[
+                "  # comment".into(),
+                "".into(),
+                "*.Internal.Corp".into(),
+                "=SSO.Example.Com.".into(),
+                "192.168.50.10".into(),
+                "10.20.0.0/16".into(),
+                "internal.corp".into(), // duplicate
+            ],
+            &["Example.Org".into(), "2001:db8::/32".into()],
+        )
+        .unwrap();
+
+        assert_eq!(
+            direct,
+            vec![
+                "internal.corp",
+                "=sso.example.com",
+                "192.168.50.10",
+                "10.20.0.0/16"
+            ]
+        );
+        assert_eq!(proxy, vec!["example.org", "2001:db8::/32"]);
+
+        // Mutual exclusion check
+        assert!(sanitize_personal_rules_pair(
+            &["conflict.example.com".into()],
+            &["CONFLICT.EXAMPLE.COM".into()]
+        )
+        .is_err());
+
+        // Malformed entry rejection
+        assert!(parse_personal_rule_entry("not_a_valid_rule").is_err());
+        assert!(parse_personal_rule_entry("10.0.0.0/99").is_err());
+
+        let tuning = NetworkTuning {
+            ipv6_enabled: false,
+            direct_rules: direct,
+            proxy_rules: proxy,
+        };
+
+        // Pool mode precedence: after private/NCSI, before AI/Steam/CN
+        let composed = compose_pool_yaml_with_tuning(
+            &[PoolSource {
+                id: "p-1".into(),
+                name: "Sub".into(),
+                admitted_yaml: SUB_A.into(),
+            }],
+            Some("p-1"),
+            RulesetPreset::BuiltinV1,
+            &tuning,
+        )
+        .unwrap();
+        let doc = &YamlLoader::load_from_str(&composed.yaml).unwrap()[0];
+        let rules: Vec<&str> = get_key(doc.as_hash().unwrap(), "rules")
+            .unwrap()
+            .as_vec()
+            .unwrap()
+            .iter()
+            .filter_map(|v| v.as_str())
+            .collect();
+        let pos = |needle: &str| rules.iter().position(|r| *r == needle).expect(needle);
+        assert!(
+            pos("DOMAIN-SUFFIX,msftncsi.com,DIRECT") < pos("DOMAIN-SUFFIX,internal.corp,DIRECT")
+        );
+        assert!(pos("DOMAIN,sso.example.com,DIRECT") < pos("GEOSITE,openai,AI"));
+        assert!(pos("IP-CIDR,192.168.50.10/32,DIRECT,no-resolve") < pos("GEOSITE,openai,AI"));
+        assert!(pos("IP-CIDR,10.20.0.0/16,DIRECT,no-resolve") < pos("GEOSITE,openai,AI"));
+        assert!(pos("DOMAIN-SUFFIX,example.org,PROXY") < pos("GEOSITE,openai,AI"));
+        assert!(pos("IP-CIDR6,2001:db8::/32,PROXY,no-resolve") < pos("GEOSITE,openai,AI"));
+
+        // Single-profile mode injection
+        let single_yaml = r#"
+proxies:
+  - name: "Node A"
+    type: ss
+    server: 1.1.1.1
+    port: 443
+proxy-groups:
+  - name: "MainSelect"
+    type: select
+    proxies:
+      - "Node A"
+rules:
+  - "MATCH,MainSelect"
+"#;
+        let tuned_single = apply_single_profile_tuning(single_yaml, &tuning).unwrap();
+        let sdoc = &YamlLoader::load_from_str(&tuned_single).unwrap()[0];
+        let smap = sdoc.as_hash().unwrap();
+        assert_eq!(
+            get_key(smap, "tcp-concurrent").and_then(|v| v.as_bool()),
+            Some(true)
+        );
+        let srules: Vec<&str> = get_key(smap, "rules")
+            .unwrap()
+            .as_vec()
+            .unwrap()
+            .iter()
+            .filter_map(|v| v.as_str())
+            .collect();
+        assert_eq!(srules[0], "DOMAIN,sso.example.com,DIRECT");
+        assert!(srules.contains(&"DOMAIN-SUFFIX,internal.corp,DIRECT"));
+        assert!(srules.contains(&"DOMAIN-SUFFIX,example.org,MainSelect"));
+        assert_eq!(srules.last().copied(), Some("MATCH,MainSelect"));
+
+        // Host-length CIDR canonicalization (`/32` == bare IP) & specificity ordering
+        assert_eq!(
+            parse_personal_rule_entry("1.2.3.4/32").unwrap().as_deref(),
+            Some("1.2.3.4")
+        );
+        assert!(sanitize_personal_rules_pair(&["1.2.3.4".into()], &["1.2.3.4/32".into()]).is_err());
+
+        // Exact PROXY rule beats suffix DIRECT rule on the same parent domain
+        let ordered = compile_ordered_personal_rules(
+            &["example.com".into(), "10.0.0.0/8".into()],
+            &["=api.example.com".into(), "10.0.0.1".into()],
+            Some("PROXY"),
+        );
+        let opos = |needle: &str| ordered.iter().position(|r| r == needle).expect(needle);
+        assert!(opos("DOMAIN,api.example.com,PROXY") < opos("DOMAIN-SUFFIX,example.com,DIRECT"));
+        assert!(
+            opos("IP-CIDR,10.0.0.1/32,PROXY,no-resolve")
+                < opos("IP-CIDR,10.0.0.0/8,DIRECT,no-resolve")
+        );
     }
 }

@@ -1,10 +1,9 @@
 import { useEffect, useRef, useState } from "react";
-import { getVersion } from "@tauri-apps/api/app";
 import { Check, Globe, Mail } from "lucide-react";
 import { APP_META } from "../../app.meta";
 import aboutAvatar from "../assets/about-avatar.webp";
 import { copyToClipboard } from "../lib/clipboard";
-import { isTauriRuntime } from "../lib/tauriRuntime";
+import { useAppVersion } from "../lib/useAppVersion";
 import { useToastStore } from "../lib/useToastStore";
 import { ModalShell } from "./ModalShell";
 
@@ -19,23 +18,10 @@ export interface ColophonModalProps {
  */
 export function ColophonModal({ open, onClose }: ColophonModalProps) {
   const pushToast = useToastStore((s) => s.pushToast);
-  const [version, setVersion] = useState(APP_META.version);
+  const version = useAppVersion(APP_META.version);
   const [copiedField, setCopiedField] = useState<"homepage" | "email" | null>(null);
   const timerRef = useRef<number | null>(null);
   const aliveRef = useRef(true);
-
-  useEffect(() => {
-    if (!isTauriRuntime()) return;
-    let alive = true;
-    void getVersion()
-      .then((v) => {
-        if (alive && v) setVersion(v);
-      })
-      .catch(() => {});
-    return () => {
-      alive = false;
-    };
-  }, []);
 
   useEffect(() => {
     aliveRef.current = true;

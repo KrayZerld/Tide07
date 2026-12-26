@@ -1,46 +1,41 @@
-import { useEffect, useRef, useState } from "react";
-import { getVersion } from "@tauri-apps/api/app";
+import { useEffect, useRef, useState, type ReactNode } from "react";
 import { Check, Globe, Mail } from "lucide-react";
 import { APP_META } from "../../app.meta";
 import aboutAvatar from "../assets/about-avatar.webp";
 import { copyToClipboard } from "../lib/clipboard";
-import { isTauriRuntime } from "../lib/tauriRuntime";
+import { useAppVersion } from "../lib/useAppVersion";
 import { useToastStore } from "../lib/useToastStore";
 import { PageHeader } from "./PageHeader";
 
 export interface ColophonPageProps {
   /** Optional extra className for the outer container */
   className?: string;
+  /** Optional max-width container class (default: "max-w-[1120px]") */
+  maxWidthClassName?: string;
+  /** Optional right-aligned header slot (defaults to `NAME / XX · vX.Y.Z`) */
+  headerRight?: ReactNode;
   /**
-   * Set true when rendered inside an app-level scrollable `<main>` container (like Aria01)
+   * Set true when rendered inside an app-level scrollable `<main>` container
    * to avoid nested scrollbars and duplicate outer padding.
    */
   embedded?: boolean;
 }
 
 /**
- * Standalone full-page Swiss Colophon view for multi-channel gallery/darkroom apps (like Aria01 / Lumi33).
- * Shares the same `APP_META` source, runtime version lookup, and 2-column hairline copy strip as `ColophonModal`.
+ * Standard full-page Swiss Frameless Editorial Colophon view.
+ * Shares the same `APP_META` source, runtime version lookup, 4px square avatar, and 2-column hairline copy strip.
  */
-export function ColophonPage({ className = "", embedded = false }: ColophonPageProps) {
+export function ColophonPage({
+  className = "",
+  maxWidthClassName = "max-w-[1120px]",
+  headerRight,
+  embedded = false,
+}: ColophonPageProps) {
   const pushToast = useToastStore((s) => s.pushToast);
-  const [version, setVersion] = useState(APP_META.version);
+  const version = useAppVersion(APP_META.version);
   const [copiedField, setCopiedField] = useState<"homepage" | "email" | null>(null);
   const timerRef = useRef<number | null>(null);
   const aliveRef = useRef(true);
-
-  useEffect(() => {
-    if (!isTauriRuntime()) return;
-    let alive = true;
-    void getVersion()
-      .then((v) => {
-        if (alive && v) setVersion(v);
-      })
-      .catch(() => {});
-    return () => {
-      alive = false;
-    };
-  }, []);
 
   useEffect(() => {
     aliveRef.current = true;
@@ -77,17 +72,19 @@ export function ColophonPage({ className = "", embedded = false }: ColophonPageP
     <div
       className={
         embedded
-          ? `w-full max-w-[1440px] mx-auto ${className}`
-          : "page-enter w-full max-w-[1440px] mx-auto px-8 py-7"
+          ? `w-full ${maxWidthClassName} mx-auto ${className}`
+          : `page-enter w-full ${maxWidthClassName} mx-auto px-6 sm:px-8 py-7 pb-14`
       }
     >
       <PageHeader
         eyebrow="ABOUT · COLOPHON"
         title="关于"
         right={
-          <div className="font-mono text-[11px] tracking-[0.16em] uppercase text-[var(--swiss-ink-secondary)]">
-            {APP_META.brandWord} / {APP_META.code} · v{version}
-          </div>
+          headerRight ?? (
+            <div className="font-mono text-[11px] tracking-[0.16em] uppercase text-[var(--swiss-ink-secondary)]">
+              {APP_META.brandWord} / {APP_META.code} · v{version}
+            </div>
+          )
         }
       />
 
@@ -181,5 +178,11 @@ export function ColophonPage({ className = "", embedded = false }: ColophonPageP
 
   if (embedded) return content;
 
-  return <div className={`h-full overflow-y-auto bg-[var(--swiss-bg)] ${className}`}>{content}</div>;
+  return (
+    <div
+      className={`h-full w-full min-h-0 overflow-y-auto bg-[var(--swiss-bg)] text-[var(--swiss-ink)] ${className}`}
+    >
+      {content}
+    </div>
+  );
 }

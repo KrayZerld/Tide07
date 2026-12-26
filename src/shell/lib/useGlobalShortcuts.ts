@@ -28,7 +28,7 @@ function isEditableElement(target: EventTarget | null): boolean {
   }
   return (
     target.closest(
-      '[role="combobox"], [role="listbox"], [role="switch"], [aria-haspopup="listbox"]'
+      '[role="combobox"], [role="listbox"], [role="switch"], [role="radio"], [role="radiogroup"], [aria-haspopup="listbox"]'
     ) !== null
   );
 }

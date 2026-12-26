@@ -835,138 +835,81 @@ const GITHUB_LATEST_RELEASE_API: &str =
 const ALLOWED_RELEASE_URL_PREFIX: &str = "https://github.com/KrayZerld/Tide07/releases";
 const ALLOWED_RELEASE_PATH_PREFIX: &str = "/KrayZerld/Tide07/releases";
 
-/// Parses, normalizes, and strictly validates that a URL points to the official
-/// `https://github.com/KrayZerld/Tide07/releases` path (preventing path traversal
-/// such as `/releases/../issues`, non-HTTPS schemes, custom ports, or userinfo).
+fn parse_strict_semver(raw: &str) -> Option<semver::Version> {
+    let trimmed = raw.trim();
+    let stripped = trimmed
+        .strip_prefix('v')
+        .or_else(|| trimmed.strip_prefix('V'))
+        .unwrap_or(trimmed);
+    semver::Version::parse(stripped).ok()
+}
+
+#[cfg(test)]
+fn is_newer_semver(current: &str, latest: &str) -> bool {
+    match (parse_strict_semver(current), parse_strict_semver(latest)) {
+        (Some(cur), Some(lat)) => lat.cmp_precedence(&cur).is_gt(),
+        _ => false,
+    }
+}
+
+fn is_valid_release_tag(tag: &str) -> bool {
+    !tag.is_empty()
+        && !tag.contains('/')
+        && !tag.contains('\\')
+        && !tag.contains("..")
+        && parse_strict_semver(tag).is_some()
+}
+
+/// Strictly validates that a URL points to one of the official Tide07 GitHub Releases pages:
+/// - `https://github.com/KrayZerld/Tide07/releases`
+/// - `https://github.com/KrayZerld/Tide07/releases/latest`
+/// - `https://github.com/KrayZerld/Tide07/releases/tag/{valid_semver_tag}`
+///
+/// Rejects download asset paths (`/releases/download/...`), query strings, fragments,
+/// custom ports, userinfo, backslashes, or encoded path separators.
 pub fn normalize_allowed_release_url(raw: &str) -> Option<String> {
-    let parsed = reqwest::Url::parse(raw.trim()).ok()?;
+    let trimmed = raw.trim();
+    if trimmed.contains('\\') {
+        return None;
+    }
+    let lower = trimmed.to_ascii_lowercase();
+    if lower.contains("%2f") || lower.contains("%5c") {
+        return None;
+    }
+
+    let parsed = reqwest::Url::parse(trimmed).ok()?;
     if parsed.scheme() != "https" {
         return None;
     }
     if parsed.host_str() != Some("github.com") {
         return None;
     }
-    if parsed.port().is_some() || !parsed.username().is_empty() || parsed.password().is_some() {
+    if parsed.port().is_some()
+        || !parsed.username().is_empty()
+        || parsed.password().is_some()
+        || parsed.query().is_some()
+        || parsed.fragment().is_some()
+    {
         return None;
     }
-    let path = parsed.path();
-    let path_ok = path == ALLOWED_RELEASE_PATH_PREFIX
-        || path.starts_with(&format!("{ALLOWED_RELEASE_PATH_PREFIX}/"));
-    if !path_ok {
-        return None;
+
+    let path = parsed.path().trim_end_matches('/');
+    if path == ALLOWED_RELEASE_PATH_PREFIX {
+        return Some(ALLOWED_RELEASE_URL_PREFIX.to_string());
     }
-    Some(parsed.to_string())
+    if path == format!("{ALLOWED_RELEASE_PATH_PREFIX}/latest") {
+        return Some(format!("{ALLOWED_RELEASE_URL_PREFIX}/latest"));
+    }
+    if let Some(tag) = path.strip_prefix(&format!("{ALLOWED_RELEASE_PATH_PREFIX}/tag/")) {
+        if is_valid_release_tag(tag) {
+            return Some(format!("{ALLOWED_RELEASE_URL_PREFIX}/tag/{tag}"));
+        }
+    }
+    None
 }
 
 pub fn is_allowed_release_url(url: &str) -> bool {
     normalize_allowed_release_url(url).is_some()
-}
-
-#[derive(Debug, Clone, PartialEq, Eq)]
-struct StrictSemver {
-    major: u64,
-    minor: u64,
-    patch: u64,
-    prerelease: Vec<String>,
-}
-
-fn parse_semver_num_no_leading_zero(seg: &str) -> Option<u64> {
-    if seg.is_empty() || !seg.bytes().all(|b| b.is_ascii_digit()) {
-        return None;
-    }
-    if seg.len() > 1 && seg.starts_with('0') {
-        return None;
-    }
-    seg.parse::<u64>().ok()
-}
-
-fn is_valid_semver_ident(seg: &str) -> bool {
-    !seg.is_empty() && seg.bytes().all(|b| b.is_ascii_alphanumeric() || b == b'-')
-}
-
-fn parse_strict_semver(raw: &str) -> Option<StrictSemver> {
-    let trimmed = raw.trim();
-    let stripped = trimmed
-        .strip_prefix('v')
-        .or_else(|| trimmed.strip_prefix('V'))
-        .unwrap_or(trimmed);
-    let (without_build, build_meta) = match stripped.split_once('+') {
-        Some((rest, build)) => (rest, Some(build)),
-        None => (stripped, None),
-    };
-    if let Some(build) = build_meta {
-        if build.is_empty() || !build.split('.').all(is_valid_semver_ident) {
-            return None;
-        }
-    }
-    let (core, pre_raw) = match without_build.split_once('-') {
-        Some((c, p)) if !p.is_empty() => (c, Some(p)),
-        Some(_) => return None,
-        None => (without_build, None),
-    };
-    let mut parts = core.split('.');
-    let major = parse_semver_num_no_leading_zero(parts.next()?)?;
-    let minor = parse_semver_num_no_leading_zero(parts.next()?)?;
-    let patch = parse_semver_num_no_leading_zero(parts.next()?)?;
-    if parts.next().is_some() {
-        return None;
-    }
-    let prerelease = match pre_raw {
-        Some(p) => {
-            let mut segs = Vec::new();
-            for s in p.split('.') {
-                if !is_valid_semver_ident(s) {
-                    return None;
-                }
-                if s.bytes().all(|b| b.is_ascii_digit()) && s.len() > 1 && s.starts_with('0') {
-                    return None;
-                }
-                segs.push(s.to_string());
-            }
-            segs
-        }
-        None => Vec::new(),
-    };
-    Some(StrictSemver {
-        major,
-        minor,
-        patch,
-        prerelease,
-    })
-}
-
-fn cmp_semver_precedence(a: &StrictSemver, b: &StrictSemver) -> std::cmp::Ordering {
-    use std::cmp::Ordering;
-    match (a.major, a.minor, a.patch).cmp(&(b.major, b.minor, b.patch)) {
-        Ordering::Equal => {}
-        ord => return ord,
-    }
-    match (a.prerelease.is_empty(), b.prerelease.is_empty()) {
-        (true, true) => Ordering::Equal,
-        (true, false) => Ordering::Greater,
-        (false, true) => Ordering::Less,
-        (false, false) => {
-            for (sa, sb) in a.prerelease.iter().zip(b.prerelease.iter()) {
-                let ord = match (sa.parse::<u64>(), sb.parse::<u64>()) {
-                    (Ok(na), Ok(nb)) => na.cmp(&nb),
-                    (Ok(_), Err(_)) => Ordering::Less,
-                    (Err(_), Ok(_)) => Ordering::Greater,
-                    (Err(_), Err(_)) => sa.cmp(sb),
-                };
-                if ord != Ordering::Equal {
-                    return ord;
-                }
-            }
-            a.prerelease.len().cmp(&b.prerelease.len())
-        }
-    }
-}
-
-fn is_newer_semver(current: &str, latest: &str) -> bool {
-    match (parse_strict_semver(current), parse_strict_semver(latest)) {
-        (Some(cur), Some(lat)) => cmp_semver_precedence(&lat, &cur) == std::cmp::Ordering::Greater,
-        _ => false,
-    }
 }
 
 fn check_release_status(status: reqwest::StatusCode) -> AppResult<()> {
@@ -974,6 +917,13 @@ fn check_release_status(status: reqwest::StatusCode) -> AppResult<()> {
         return Err(AppError::Portable(
             "GitHub 暂无公开发行版或无法获取版本信息（HTTP 404）".into(),
         ));
+    }
+    if status == reqwest::StatusCode::FORBIDDEN || status == reqwest::StatusCode::TOO_MANY_REQUESTS
+    {
+        return Err(AppError::Portable(format!(
+            "GitHub API 访问受限，请稍后重试（HTTP {}）",
+            status.as_u16()
+        )));
     }
     if !status.is_success() {
         return Err(AppError::Portable(format!(
@@ -990,13 +940,24 @@ pub async fn check_app_update(
     current_version: &str,
     mixed_port: Option<u16>,
 ) -> AppResult<AppUpdateInfo> {
+    let current_parsed = parse_strict_semver(current_version)
+        .ok_or_else(|| AppError::InvalidInput(format!("当前版本号格式无效: {current_version}")))?;
+
     let client = build_probe_client(mixed_port, Duration::from_secs(8))?;
     let resp = client
         .get(GITHUB_LATEST_RELEASE_API)
+        .timeout(Duration::from_secs(10))
         .header(reqwest::header::ACCEPT, "application/vnd.github+json")
         .send()
         .await
-        .map_err(|err| AppError::Portable(format!("检查更新失败: {}", err.without_url())))?;
+        .map_err(|err| {
+            let msg = if err.is_timeout() {
+                "检查更新超时，请检查网络连接或代理设置".to_string()
+            } else {
+                format!("检查更新失败: {}", err.without_url())
+            };
+            AppError::Portable(msg)
+        })?;
 
     check_release_status(resp.status())?;
 
@@ -1010,23 +971,15 @@ pub async fn check_app_update(
         .map(str::trim)
         .filter(|s| !s.is_empty())
         .ok_or_else(|| AppError::Portable("GitHub Release 缺少 tag_name 字段".to_string()))?;
-    // Strictly validate raw tag before stripping at most a single leading `v`/`V`.
-    if parse_strict_semver(tag).is_none() {
-        return Err(AppError::Portable(format!(
-            "GitHub Release 版本号格式无效: {tag}"
-        )));
-    }
-    let latest_version = tag
-        .strip_prefix('v')
-        .or_else(|| tag.strip_prefix('V'))
-        .unwrap_or(tag)
-        .to_string();
+    let latest_parsed = parse_strict_semver(tag)
+        .ok_or_else(|| AppError::Portable(format!("GitHub Release 版本号格式无效: {tag}")))?;
+    let latest_version = latest_parsed.to_string();
 
     let raw_url = json
         .get("html_url")
         .and_then(|v| v.as_str())
         .map(str::trim)
-        .unwrap_or(ALLOWED_RELEASE_URL_PREFIX);
+        .unwrap_or("");
     let release_url = normalize_allowed_release_url(raw_url)
         .unwrap_or_else(|| ALLOWED_RELEASE_URL_PREFIX.to_string());
     let published_at = json
@@ -1035,9 +988,9 @@ pub async fn check_app_update(
         .map(|s| s.trim().to_string())
         .filter(|s| !s.is_empty());
 
-    let has_update = is_newer_semver(current_version, &latest_version);
+    let has_update = latest_parsed.cmp_precedence(&current_parsed).is_gt();
     Ok(AppUpdateInfo {
-        current_version: current_version.to_string(),
+        current_version: current_parsed.to_string(),
         latest_version,
         has_update,
         release_url,

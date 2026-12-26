@@ -1,6 +1,7 @@
 import type { ThemeMode, UiScale } from "../shell";
 
 export type ProxyMode = "rule" | "global" | "direct";
+export type PersonalRuleAction = "direct" | "proxy";
 export type SidecarState = "down" | "booting" | "ready";
 export type EngineRunState = "stopped" | "starting" | "running" | "stopping" | "error";
 export type ProxyOwnershipState = "released" | "applying" | "owned" | "ownershipLost";
@@ -39,6 +40,9 @@ export interface AppConfig {
   theme: ThemeMode;
   uiScale?: UiScale;
   proxyMode?: ProxyMode | null;
+  ipv6Enabled?: boolean;
+  directRules?: string[];
+  proxyRules?: string[];
 }
 
 export interface RuntimeSummary {
@@ -70,6 +74,9 @@ export interface ControllerSnapshot {
   profiles: ProfileSummary[];
   favoriteNodes: string[];
   autoRefresh: AutoRefreshConfig;
+  ipv6Enabled: boolean;
+  directRules: string[];
+  proxyRules: string[];
   subscriptionHost: string | null;
   hasSubscriptionUrl: boolean;
   subscriptionUpdatedAt: number | null;
@@ -240,6 +247,9 @@ export interface ActiveConnectionItem {
   processPath?: string;
   upload?: number;
   download?: number;
+  /** Instantaneous bytes/sec computed between consecutive connection snapshots. */
+  upSpeed?: number;
+  downSpeed?: number;
   start?: string | number;
   chains?: string[];
   rule?: string;

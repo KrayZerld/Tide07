@@ -16,6 +16,7 @@ use crate::domain::geo_updater::{get_geo_assets_status, GeoAssetsStatus, GeoUpda
 use crate::domain::ipc::protocol::TunnelMode;
 use crate::domain::portable::PortablePaths;
 use crate::domain::profiles::AutoRefreshConfig;
+use crate::domain::ruleset::PersonalRuleAction;
 use crate::shell::autostart::{
     get_autostart_status as read_autostart_status,
     set_autostart_enabled as write_autostart_enabled, AutostartStatus,
@@ -515,6 +516,44 @@ pub async fn check_app_update(
     };
     let current_ver = app.package_info().version.to_string();
     fetch_app_update(&current_ver, mixed_port).await
+}
+
+#[tauri::command]
+pub async fn set_ipv6_enabled(
+    enabled: bool,
+    app: AppHandle,
+    state: State<'_, AppState>,
+) -> AppResult<ControllerSnapshot> {
+    let snap = state.controller.set_ipv6_enabled(enabled).await?;
+    emit_and_sync_state(&app, &snap);
+    Ok(snap)
+}
+
+#[tauri::command]
+pub async fn set_personal_rules(
+    direct_rules: Vec<String>,
+    proxy_rules: Vec<String>,
+    app: AppHandle,
+    state: State<'_, AppState>,
+) -> AppResult<ControllerSnapshot> {
+    let snap = state
+        .controller
+        .set_personal_rules(direct_rules, proxy_rules)
+        .await?;
+    emit_and_sync_state(&app, &snap);
+    Ok(snap)
+}
+
+#[tauri::command]
+pub async fn add_personal_rule(
+    entry: String,
+    action: PersonalRuleAction,
+    app: AppHandle,
+    state: State<'_, AppState>,
+) -> AppResult<ControllerSnapshot> {
+    let snap = state.controller.add_personal_rule(entry, action).await?;
+    emit_and_sync_state(&app, &snap);
+    Ok(snap)
 }
 
 #[tauri::command]

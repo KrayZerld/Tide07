@@ -15,6 +15,7 @@ import type {
   GroupInfo,
   LogEntry,
   NodeInfo,
+  PersonalRuleAction,
   ProxyMode,
   RawCoreLogEntry,
   RuntimeSummary,
@@ -66,6 +67,8 @@ interface AppState {
   servicePresets: ServicePresetMeta[];
   selectedServiceIds: string[];
   savingServiceIds: boolean;
+  updatingIpv6: boolean;
+  savingPersonalRules: boolean;
   updateInfo: AppUpdateInfo | null;
   checkingUpdate: boolean;
   updateCheckError: string | null;
@@ -117,6 +120,9 @@ interface AppState {
   updateGeoAssets: () => Promise<void>;
   refreshServicePresets: () => Promise<void>;
   setServiceCheckIds: (ids: string[]) => Promise<void>;
+  setIpv6Enabled: (enabled: boolean) => Promise<void>;
+  setPersonalRules: (directRules: string[], proxyRules: string[]) => Promise<boolean>;
+  addPersonalRule: (entry: string, action: PersonalRuleAction) => Promise<boolean>;
   checkAppUpdate: () => Promise<void>;
   openReleaseUrl: (url: string) => Promise<void>;
   probeExitIp: () => Promise<void>;
@@ -168,6 +174,81 @@ let trafficWatchedEpoch: number | null = null;
 let logWatchedEpoch: number | null = null;
 let lastConnectionWatchGen = 0;
 let activeListenerEpoch = 0;
+let nodeSwitchProbeTimer: ReturnType<typeof setTimeout> | null = null;
+let nodeSelectSeqByGroup = new Map<string, number>();
+let prevConnStats = new Map<string, { down: number; up: number; ts: number }>();
+
+const NODE_SWITCH_PROBE_DEBOUNCE_MS = 500;
+
+function clearNodeSwitchProbeTimer() {
+  if (nodeSwitchProbeTimer !== null) {
+    clearTimeout(nodeSwitchProbeTimer);
+    nodeSwitchProbeTimer = null;
+  }
+}
+
+export function isPrimaryExitGroupForProbe(
+  group: string,
+  controller: ControllerSnapshot | null,
+  groups: GroupInfo[]
+): boolean {
+  if (
+    !controller ||
+    controller.engineState !== "running" ||
+    controller.proxyState !== "owned" ||
+    controller.mode === "direct"
+  ) {
+    return false;
+  }
+  if (controller.poolMode) {
+    if (group === "PROXY" || (controller.mode === "global" && group === "GLOBAL")) {
+      return true;
+    }
+    if (group === "AUTO" && groups.find((g) => g.name === "PROXY")?.now === "AUTO") {
+      return true;
+    }
+    return false;
+  }
+  if (controller.mode === "global" && group === "GLOBAL") {
+    return true;
+  }
+  const primarySelect = groups.find((g) => g.type.toLowerCase() === "select") ?? groups[0];
+  return primarySelect?.name === group;
+}
+
+function enrichConnectionSpeeds(
+  list: ActiveConnectionItem[],
+  nowMs: number,
+  resetBaseline: boolean
+): ActiveConnectionItem[] {
+  if (resetBaseline) {
+    prevConnStats.clear();
+  }
+  const nextStats = new Map<string, { down: number; up: number; ts: number }>();
+  const enriched = list.map((item) => {
+    const key = String(item.id);
+    const down = item.download ?? 0;
+    const up = item.upload ?? 0;
+    const prev = prevConnStats.get(key);
+    let downSpeed = 0;
+    let upSpeed = 0;
+    if (prev) {
+      const dtSec = (nowMs - prev.ts) / 1000;
+      if (dtSec > 0.05) {
+        downSpeed = Math.max(0, Math.round((down - prev.down) / dtSec));
+        upSpeed = Math.max(0, Math.round((up - prev.up) / dtSec));
+      }
+    }
+    nextStats.set(key, { down, up, ts: nowMs });
+    return {
+      ...item,
+      downSpeed,
+      upSpeed,
+    };
+  });
+  prevConnStats = nextStats;
+  return enriched;
+}
 
 function resetDelayRunState(): Pick<
   AppState,
@@ -203,6 +284,7 @@ function triggerDiagnosticsIfTransitioned(
     return;
   }
   autoProbedKey = nextKey;
+  clearNodeSwitchProbeTimer();
   activeIpProbeRunId = null;
   activeServiceProbeRunId = null;
   set({
@@ -292,6 +374,8 @@ export const useAppStore = create<AppState>((set, get) => ({
   ],
   selectedServiceIds: ["google", "github", "gemini", "chatgpt", "muse"],
   savingServiceIds: false,
+  updatingIpv6: false,
+  savingPersonalRules: false,
   updateInfo: null,
   checkingUpdate: false,
   updateCheckError: null,
@@ -377,14 +461,23 @@ export const useAppStore = create<AppState>((set, get) => ({
       unlisteners.push(
         await listen<ConnectionsSnapshotPayload>("tide://connections", (event) => {
           const payload = event.payload;
+          let genChanged = false;
           if (typeof payload?.watchGen === "number") {
             if (payload.watchGen < lastConnectionWatchGen) {
               return;
             }
+            if (payload.watchGen > lastConnectionWatchGen) {
+              genChanged = true;
+            }
             lastConnectionWatchGen = payload.watchGen;
           }
           if (get().connectionsPaused && !payload?.disconnected) return;
-          const list = Array.isArray(payload?.connections) ? payload.connections : [];
+          const rawList = Array.isArray(payload?.connections) ? payload.connections : [];
+          const list = enrichConnectionSpeeds(
+            rawList,
+            Date.now(),
+            genChanged || Boolean(payload?.disconnected)
+          );
           set({
             connections: list,
             connectionsTruncated: Boolean(payload?.truncated),
@@ -855,12 +948,34 @@ export const useAppStore = create<AppState>((set, get) => ({
 
   selectNode: async (group, proxy) => {
     if (!isTauriRuntime()) return;
+    const seq = (nodeSelectSeqByGroup.get(group) ?? 0) + 1;
+    nodeSelectSeqByGroup.set(group, seq);
     try {
       await api.selectProxyNode(group, proxy);
+      if (nodeSelectSeqByGroup.get(group) !== seq) {
+        return;
+      }
       set((state) => ({
         groups: state.groups.map((g) => (g.name === group ? { ...g, now: proxy } : g)),
       }));
       get().appendHostLog("info", `策略组 [${group}] 已切换至节点 ${proxy}`);
+
+      const latest = get();
+      if (isPrimaryExitGroupForProbe(group, latest.controller, latest.groups)) {
+        clearNodeSwitchProbeTimer();
+        activeIpProbeRunId = null;
+        activeServiceProbeRunId = null;
+        set({ probingIp: true, probingServices: true, exitIpError: null, servicesError: null });
+        nodeSwitchProbeTimer = setTimeout(() => {
+          nodeSwitchProbeTimer = null;
+          const curr = get();
+          if (isPrimaryExitGroupForProbe(group, curr.controller, curr.groups)) {
+            void curr.probeDiagnostics();
+          } else {
+            set({ probingIp: false, probingServices: false });
+          }
+        }, NODE_SWITCH_PROBE_DEBOUNCE_MS);
+      }
     } catch (err) {
       useToastStore
         .getState()
@@ -1104,7 +1219,14 @@ export const useAppStore = create<AppState>((set, get) => ({
     }
   },
 
-  toggleConnectionsPaused: () => set((s) => ({ connectionsPaused: !s.connectionsPaused })),
+  toggleConnectionsPaused: () =>
+    set((s) => {
+      if (s.connectionsPaused) {
+        // Resuming from pause: reset byte baseline so first frame after resume doesn't spike.
+        prevConnStats.clear();
+      }
+      return { connectionsPaused: !s.connectionsPaused };
+    }),
 
   startConnectionWatch: async () => {
     if (!isTauriRuntime()) return;
@@ -1175,6 +1297,62 @@ export const useAppStore = create<AppState>((set, get) => ({
       useToastStore
         .getState()
         .pushToast("error", formatError(err, "保存服务检测预设失败").message);
+    }
+  },
+
+  setIpv6Enabled: async (enabled) => {
+    if (!isTauriRuntime() || get().updatingIpv6) return;
+    set({ updatingIpv6: true });
+    try {
+      const snap = await api.setIpv6Enabled(enabled);
+      set({ controller: snap, updatingIpv6: false });
+      const msg = enabled ? "已开启 IPv6 解析与转发" : "已关闭 IPv6（优先 IPv4 首包）";
+      get().appendHostLog("info", msg);
+      useToastStore.getState().pushToast("success", msg);
+    } catch (err) {
+      set({ updatingIpv6: false });
+      useToastStore
+        .getState()
+        .pushToast("error", formatError(err, "更新 IPv6 设置失败").message);
+    }
+  },
+
+  setPersonalRules: async (directRules, proxyRules) => {
+    if (!isTauriRuntime() || get().savingPersonalRules) return false;
+    set({ savingPersonalRules: true });
+    try {
+      const snap = await api.setPersonalRules(directRules, proxyRules);
+      set({ controller: snap, savingPersonalRules: false });
+      const msg = `已保存个人分流白名单（直连 ${snap.directRules.length} · 代理 ${snap.proxyRules.length}）`;
+      get().appendHostLog("info", msg);
+      useToastStore.getState().pushToast("success", msg);
+      return true;
+    } catch (err) {
+      set({ savingPersonalRules: false });
+      useToastStore
+        .getState()
+        .pushToast("error", formatError(err, "保存个人分流白名单失败").message);
+      return false;
+    }
+  },
+
+  addPersonalRule: async (entry, action) => {
+    if (!isTauriRuntime() || get().savingPersonalRules) return false;
+    set({ savingPersonalRules: true });
+    try {
+      const snap = await api.addPersonalRule(entry, action);
+      set({ controller: snap, savingPersonalRules: false });
+      const label = action === "direct" ? "直连" : "代理";
+      const msg = `已将 ${entry} 加入${label}白名单（新连接生效）`;
+      get().appendHostLog("info", msg);
+      useToastStore.getState().pushToast("success", msg);
+      return true;
+    } catch (err) {
+      set({ savingPersonalRules: false });
+      useToastStore
+        .getState()
+        .pushToast("error", formatError(err, "加入个人分流白名单失败").message);
+      return false;
     }
   },
 

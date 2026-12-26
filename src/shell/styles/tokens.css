@@ -17,6 +17,7 @@
   /* Product Brand Identity — Tide07 (Tidal Blue) */
   --brand-signal: #0284c7;
   --swiss-accent: #0369a1;
+  --swiss-accent-fill: var(--swiss-accent);
   --swiss-accent-ink: #fcfcfb;
   --swiss-accent-soft: rgba(2, 132, 199, 0.09);
   --swiss-accent-border: rgba(3, 105, 161, 0.36);
@@ -64,6 +65,7 @@
   color-scheme: dark;
 
   --swiss-accent: #38bdf8;
+  --swiss-accent-fill: var(--swiss-accent);
   --swiss-accent-ink: #0f1012;
   --swiss-accent-soft: rgba(56, 189, 248, 0.14);
   --swiss-accent-border: rgba(56, 189, 248, 0.42);
@@ -231,9 +233,9 @@
   }
 
   .swiss-btn-primary {
-    background-color: var(--swiss-accent);
+    background-color: var(--swiss-accent-fill, var(--swiss-accent));
     color: var(--swiss-accent-ink);
-    border: 1px solid color-mix(in srgb, var(--swiss-accent) 84%, #000000);
+    border: 1px solid color-mix(in srgb, var(--swiss-accent-fill, var(--swiss-accent)) 84%, #000000);
     border-radius: var(--radius-control);
     transition: filter 130ms ease, transform 100ms ease, opacity 130ms ease;
   }

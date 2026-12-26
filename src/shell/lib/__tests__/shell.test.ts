@@ -5,6 +5,11 @@ import {
   type CommandPaletteItem,
 } from "../../components/CommandPalette";
 import {
+  findNextEnabledRadioIndex,
+  resolveRadioTabbableIndex,
+} from "../../components/SwissRadioGroup";
+import { toUpdateState } from "../updateCheck";
+import {
   canGoChannelBack,
   canGoChannelForward,
   createChannelHistory,
@@ -632,5 +637,65 @@ describe("shell/uiScale", () => {
     expect(sanitizeUiScale(1.08)).toBe(1.1);
     expect(sanitizeUiScale(1.18)).toBe(1.2);
     expect(sanitizeUiScale(2.5)).toBe(1.2);
+  });
+});
+
+describe("shell/SwissRadioGroup helpers", () => {
+  const opts = [
+    { value: "a", label: "A", disabled: true },
+    { value: "b", label: "B" },
+    { value: "c", label: "C", disabled: true },
+    { value: "d", label: "D" },
+  ] as const;
+
+  it("skips disabled options when stepping forward or backward", () => {
+    expect(findNextEnabledRadioIndex(opts, 0, 1)).toBe(1);
+    expect(findNextEnabledRadioIndex(opts, 2, 1)).toBe(3);
+    expect(findNextEnabledRadioIndex(opts, 2, -1)).toBe(1);
+    expect(findNextEnabledRadioIndex(opts, 0, -1)).toBe(3);
+    expect(
+      findNextEnabledRadioIndex(
+        [
+          { value: "x", label: "X", disabled: true },
+          { value: "y", label: "Y", disabled: true },
+        ],
+        0,
+        1
+      )
+    ).toBe(-1);
+  });
+
+  it("falls back to first enabled option when selected value is missing or disabled", () => {
+    expect(resolveRadioTabbableIndex(opts, "d")).toBe(3);
+    expect(resolveRadioTabbableIndex(opts, "a")).toBe(1);
+    expect(resolveRadioTabbableIndex(opts, "missing")).toBe(1);
+    expect(resolveRadioTabbableIndex(opts, "d", true)).toBe(-1);
+  });
+});
+
+describe("shell/updateCheck toUpdateState", () => {
+  const sampleInfo = {
+    currentVersion: "0.1.0",
+    latestVersion: "0.2.0",
+    hasUpdate: true,
+    releaseUrl: "https://github.com/KrayZerld/Demo00/releases/tag/v0.2.0",
+    publishedAt: null,
+  };
+
+  it("prioritizes checking > error > success > idle", () => {
+    expect(toUpdateState({ checking: true, info: sampleInfo, error: "err" })).toEqual({
+      status: "checking",
+    });
+    expect(toUpdateState({ checking: false, info: sampleInfo, error: "网络超时" })).toEqual({
+      status: "error",
+      message: "网络超时",
+    });
+    expect(toUpdateState({ checking: false, info: sampleInfo, error: null })).toEqual({
+      status: "success",
+      info: sampleInfo,
+    });
+    expect(toUpdateState({ checking: false, info: null, error: null })).toEqual({
+      status: "idle",
+    });
   });
 });

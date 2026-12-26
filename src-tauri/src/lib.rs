@@ -245,6 +245,9 @@ pub fn run() {
             commands::probe_services_status,
             commands::get_service_presets,
             commands::set_service_check_ids,
+            commands::set_ipv6_enabled,
+            commands::set_personal_rules,
+            commands::add_personal_rule,
             commands::check_app_update,
             commands::open_release_url,
         ])

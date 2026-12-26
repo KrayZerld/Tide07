@@ -23,6 +23,17 @@ export {
 export { ModalShell, type ModalShellProps } from "./components/ModalShell";
 export { PageHeader, type PageHeaderProps } from "./components/PageHeader";
 export {
+  ReleaseUpdateRow,
+  type ReleaseUpdateRowProps,
+} from "./components/ReleaseUpdateRow";
+export {
+  SwissRadioGroup,
+  findNextEnabledRadioIndex,
+  resolveRadioTabbableIndex,
+  type SwissRadioGroupProps,
+  type SwissRadioOption,
+} from "./components/SwissRadioGroup";
+export {
   SwissSelect,
   type SwissSelectOption,
   type SwissSelectProps,
@@ -97,6 +108,12 @@ export {
   type UiScale,
 } from "./lib/uiScale";
 export { useAnimatedPresence } from "./lib/useAnimatedPresence";
+export { useAppVersion } from "./lib/useAppVersion";
+export {
+  toUpdateState,
+  type AppUpdateInfo,
+  type UpdateState,
+} from "./lib/updateCheck";
 export {
   useGlobalShortcuts,
   type GlobalShortcutHandlers,
