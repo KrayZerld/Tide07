@@ -13,16 +13,13 @@ import type {
   ExitIpReport,
   GeoAssetsStatus,
   GroupInfo,
-  LogEntry,
   NodeInfo,
   PersonalRuleAction,
   ProxyMode,
-  RawCoreLogEntry,
   RuntimeSummary,
   ServiceConnectivityReport,
   ServicePresetMeta,
   TideChannel,
-  TideLogLevel,
   TrafficPoint,
   TrafficSample,
 } from "../types";
@@ -47,13 +44,12 @@ interface AppState {
   testingNodeName: string | null;
   delayProgress: { current: number; total: number } | null;
   importing: boolean;
-  refreshingProfileId: string | null;
+  refreshingProfileIds: Record<string, number>;
   switchingProfileId: string | null;
   togglingConnection: boolean;
 
-  logs: LogEntry[];
-  logsPaused: boolean;
   connections: ActiveConnectionItem[];
+  connectionHistory: ActiveConnectionItem[];
   connectionsPaused: boolean;
   connectionsTruncated: boolean;
   connectionsTotalCount: number;
@@ -105,9 +101,7 @@ interface AppState {
   toggleDelayTest: (visibleNodes?: string[]) => Promise<void>;
   testSingleNode: (name: string) => Promise<void>;
 
-  appendHostLog: (level: TideLogLevel, text: string) => void;
-  clearLogs: () => void;
-  toggleLogsPaused: () => void;
+  clearConnectionHistory: () => void;
   toggleConnectionsPaused: () => void;
   startConnectionWatch: () => Promise<void>;
   stopConnectionWatch: () => void;
@@ -132,23 +126,10 @@ interface AppState {
 
 const ZERO_TRAFFIC: TrafficSample = { up: 0, down: 0, totalUp: 0, totalDown: 0 };
 const MAX_TRAFFIC_POINTS = 36;
-const MAX_LOG_ENTRIES = 500;
+export const CONNECTION_ACTIVE_COOLDOWN_MS = 4000;
+export const MAX_CONNECTION_HISTORY = 200;
 
 let bootstrapInFlight: Promise<void> | null = null;
-let nextLogId = 1;
-
-function normalizeLogLevel(raw: string): TideLogLevel {
-  const lower = raw.trim().toLowerCase();
-  if (lower === "error" || lower === "err") return "error";
-  if (lower === "warning" || lower === "warn") return "warning";
-  if (lower === "debug" || lower === "trace") return "debug";
-  return "info";
-}
-
-function normalizeTimeMs(raw: number): number {
-  if (!Number.isFinite(raw) || raw <= 0) return Date.now();
-  return raw < 1_000_000_000_000 ? raw * 1000 : raw;
-}
 
 function pickVisibleGroups(order: string[], rawGroups: GroupInfo[]): GroupInfo[] {
   const byName = new Map(rawGroups.map((g) => [g.name, g]));
@@ -171,12 +152,58 @@ let nextServiceProbeRunId = 1;
 let activeServiceProbeRunId: number | null = null;
 let autoProbedKey: string | null = null;
 let trafficWatchedEpoch: number | null = null;
-let logWatchedEpoch: number | null = null;
 let lastConnectionWatchGen = 0;
 let activeListenerEpoch = 0;
 let nodeSwitchProbeTimer: ReturnType<typeof setTimeout> | null = null;
 let nodeSelectSeqByGroup = new Map<string, number>();
-let prevConnStats = new Map<string, { down: number; up: number; ts: number }>();
+interface PrevConnRecord {
+  down: number;
+  up: number;
+  ts: number;
+  lastActiveAt: number;
+  item: ActiveConnectionItem;
+}
+
+let prevConnStats = new Map<string, PrevConnRecord>();
+let resetConnectionBaselinePending = false;
+let prevConnectionsTruncated = false;
+let connectionWatchRequestSeq = 0;
+let nextProfileRefreshSeq = 1;
+const latestProfileRefreshSeqById = new Map<string, number>();
+
+const CLEAR_CONNECTION_VIEW_STATE = {
+  connections: [] as ActiveConnectionItem[],
+  connectionHistory: [] as ActiveConnectionItem[],
+  connectionsTruncated: false,
+  connectionsTotalCount: 0,
+  connectionsDisconnected: false,
+};
+
+function resetConnectionTrackingRefs() {
+  prevConnStats.clear();
+  resetConnectionBaselinePending = false;
+  prevConnectionsTruncated = false;
+}
+
+export function resolveDisconnectToast(
+  snap: Pick<ControllerSnapshot, "proxyState" | "lastError">,
+  releasedMessage: string
+): { kind: "info" | "warning"; message: string } {
+  if (snap.proxyState === "released") {
+    return { kind: "info", message: releasedMessage };
+  }
+  if (snap.proxyState === "ownershipLost") {
+    return {
+      kind: "warning",
+      message: snap.lastError || "已断开代理，检测到系统代理已被外部修改，未强行覆盖",
+    };
+  }
+  return {
+    kind: "warning",
+    message:
+      snap.lastError || "已停止代理内核，但系统代理未能确认恢复，请检查网络代理设置",
+  };
+}
 
 const NODE_SWITCH_PROBE_DEBOUNCE_MS = 500;
 
@@ -216,38 +243,96 @@ export function isPrimaryExitGroupForProbe(
   return primarySelect?.name === group;
 }
 
-function enrichConnectionSpeeds(
-  list: ActiveConnectionItem[],
+export function reconcileConnectionSnapshot(
+  prevMap: Map<string, PrevConnRecord>,
+  prevHistory: ActiveConnectionItem[],
+  incomingList: ActiveConnectionItem[],
   nowMs: number,
-  resetBaseline: boolean
-): ActiveConnectionItem[] {
-  if (resetBaseline) {
-    prevConnStats.clear();
-  }
-  const nextStats = new Map<string, { down: number; up: number; ts: number }>();
-  const enriched = list.map((item) => {
+  resetBaseline: boolean,
+  suppressMissingClose = false
+): {
+  active: ActiveConnectionItem[];
+  history: ActiveConnectionItem[];
+  nextMap: Map<string, PrevConnRecord>;
+} {
+  const baseline = resetBaseline ? new Map<string, PrevConnRecord>() : prevMap;
+  const nextMap = new Map<string, PrevConnRecord>();
+  const activeIds = new Set<string>();
+
+  const active = incomingList.map((item) => {
     const key = String(item.id);
+    activeIds.add(key);
     const down = item.download ?? 0;
     const up = item.upload ?? 0;
-    const prev = prevConnStats.get(key);
+    const prev = baseline.get(key);
     let downSpeed = 0;
     let upSpeed = 0;
+    let lastActiveAt = prev?.lastActiveAt ?? 0;
+
     if (prev) {
+      const deltaDown = Math.max(0, down - prev.down);
+      const deltaUp = Math.max(0, up - prev.up);
       const dtSec = (nowMs - prev.ts) / 1000;
       if (dtSec > 0.05) {
-        downSpeed = Math.max(0, Math.round((down - prev.down) / dtSec));
-        upSpeed = Math.max(0, Math.round((up - prev.up) / dtSec));
+        downSpeed = Math.round(deltaDown / dtSec);
+        upSpeed = Math.round(deltaUp / dtSec);
       }
+      if (deltaDown + deltaUp > 0) {
+        lastActiveAt = nowMs;
+      }
+    } else if (!resetBaseline && down + up > 0) {
+      // Newly observed connection that already transferred bytes in its first frame.
+      lastActiveAt = nowMs;
     }
-    nextStats.set(key, { down, up, ts: nowMs });
-    return {
+
+    const enriched: ActiveConnectionItem = {
       ...item,
       downSpeed,
       upSpeed,
+      lastActiveAt,
+      closedAt: undefined,
     };
+    nextMap.set(key, { down, up, ts: nowMs, lastActiveAt, item: enriched });
+    return enriched;
   });
-  prevConnStats = nextStats;
-  return enriched;
+
+  if (resetBaseline || suppressMissingClose) {
+    return { active, history: prevHistory, nextMap };
+  }
+
+  const newlyClosed: ActiveConnectionItem[] = [];
+  for (const [key, prev] of baseline.entries()) {
+    if (!activeIds.has(key)) {
+      newlyClosed.push({
+        ...prev.item,
+        downSpeed: 0,
+        upSpeed: 0,
+        closedAt: nowMs,
+      });
+    }
+  }
+
+  if (newlyClosed.length === 0) {
+    return { active, history: prevHistory, nextMap };
+  }
+
+  newlyClosed.sort((a, b) => {
+    const actDiff = (b.lastActiveAt ?? 0) - (a.lastActiveAt ?? 0);
+    if (actDiff !== 0) return actDiff;
+    return String(b.id).localeCompare(String(a.id));
+  });
+
+  const seen = new Set<string>();
+  const mergedHistory: ActiveConnectionItem[] = [];
+  for (const entry of [...newlyClosed, ...prevHistory]) {
+    const key = String(entry.id);
+    if (activeIds.has(key) || seen.has(key)) continue;
+    seen.add(key);
+    mergedHistory.push(entry);
+    if (mergedHistory.length >= MAX_CONNECTION_HISTORY) break;
+  }
+
+  return { active, history: mergedHistory, nextMap };
 }
 
 function resetDelayRunState(): Pick<
@@ -309,17 +394,8 @@ function syncCoreWatchers(snap: ControllerSnapshot | null) {
         }
       });
     }
-    if (logWatchedEpoch !== epoch) {
-      logWatchedEpoch = epoch;
-      void api.startLogWatch().catch(() => {
-        if (logWatchedEpoch === epoch) {
-          logWatchedEpoch = null;
-        }
-      });
-    }
   } else {
     trafficWatchedEpoch = null;
-    logWatchedEpoch = null;
   }
 }
 
@@ -343,13 +419,12 @@ export const useAppStore = create<AppState>((set, get) => ({
   testingNodeName: null,
   delayProgress: null,
   importing: false,
-  refreshingProfileId: null,
+  refreshingProfileIds: {},
   switchingProfileId: null,
   togglingConnection: false,
 
-  logs: [],
-  logsPaused: false,
   connections: [],
+  connectionHistory: [],
   connectionsPaused: false,
   connectionsTruncated: false,
   connectionsTotalCount: 0,
@@ -450,9 +525,8 @@ export const useAppStore = create<AppState>((set, get) => ({
       // Only the currently active listener instance may stop shared host watchers.
       if (activeListenerEpoch === listenerEpoch) {
         trafficWatchedEpoch = null;
-        logWatchedEpoch = null;
+        connectionWatchRequestSeq += 1;
         void api.stopTrafficWatch().catch(() => {});
-        void api.stopLogWatch().catch(() => {});
         void api.stopConnectionWatch().catch(() => {});
       }
     };
@@ -473,16 +547,30 @@ export const useAppStore = create<AppState>((set, get) => ({
           }
           if (get().connectionsPaused && !payload?.disconnected) return;
           const rawList = Array.isArray(payload?.connections) ? payload.connections : [];
-          const list = enrichConnectionSpeeds(
+          const isTruncated = Boolean(payload?.truncated);
+          const resetBaseline =
+            genChanged ||
+            Boolean(payload?.disconnected) ||
+            Boolean(payload?.baselineReset) ||
+            resetConnectionBaselinePending;
+          const suppressMissingClose = isTruncated || prevConnectionsTruncated;
+          const { active, history, nextMap } = reconcileConnectionSnapshot(
+            prevConnStats,
+            get().connectionHistory,
             rawList,
             Date.now(),
-            genChanged || Boolean(payload?.disconnected)
+            resetBaseline,
+            suppressMissingClose
           );
+          prevConnStats = nextMap;
+          resetConnectionBaselinePending = false;
+          prevConnectionsTruncated = isTruncated;
           set({
-            connections: list,
-            connectionsTruncated: Boolean(payload?.truncated),
+            connections: active,
+            connectionHistory: history,
+            connectionsTruncated: isTruncated,
             connectionsTotalCount:
-              typeof payload?.totalCount === "number" ? payload.totalCount : list.length,
+              typeof payload?.totalCount === "number" ? payload.totalCount : active.length,
             connectionsDisconnected: Boolean(payload?.disconnected),
           });
         })
@@ -495,9 +583,16 @@ export const useAppStore = create<AppState>((set, get) => ({
             const revChanged =
               state.controller !== null &&
               state.controller.configRevision !== snap.configRevision;
+            const epochChanged =
+              state.controller !== null &&
+              state.controller.sessionEpoch !== snap.sessionEpoch;
+            const resetConns = snap.engineState !== "running" || epochChanged;
+            if (resetConns) {
+              resetConnectionTrackingRefs();
+            }
             return {
               controller: snap,
-              connections: snap.engineState === "running" ? state.connections : [],
+              ...(resetConns ? CLEAR_CONNECTION_VIEW_STATE : {}),
               ...(snap.engineState !== "running"
                 ? { traffic: ZERO_TRAFFIC, trafficHistory: [] }
                 : { traffic: state.traffic }),
@@ -562,27 +657,6 @@ export const useAppStore = create<AppState>((set, get) => ({
           }));
         })
       );
-      unlisteners.push(
-        await listen<RawCoreLogEntry[]>("tide://logs", (event) => {
-          if (get().logsPaused) return;
-          const incoming = event.payload;
-          if (!Array.isArray(incoming) || incoming.length === 0) return;
-          const mapped: LogEntry[] = incoming.map((entry) => ({
-            id: nextLogId++,
-            source: "core",
-            level: normalizeLogLevel(entry.level ?? "info"),
-            timeMs: normalizeTimeMs(entry.time),
-            text: entry.text ?? "",
-          }));
-          set((state) => {
-            const merged = [...state.logs, ...mapped];
-            if (merged.length > MAX_LOG_ENTRIES) {
-              merged.splice(0, merged.length - MAX_LOG_ENTRIES);
-            }
-            return { logs: merged };
-          });
-        })
-      );
     } catch (err) {
       cleanup();
       throw err;
@@ -640,7 +714,6 @@ export const useAppStore = create<AppState>((set, get) => ({
     }
     const prevCount = get().controller?.profiles.length ?? 0;
     set({ importing: true });
-    get().appendHostLog("info", "开始下载并校验新 Clash YAML 订阅…");
     try {
       const snap = await api.importSubscription(trimmed, name);
       set((state) => ({
@@ -659,13 +732,11 @@ export const useAppStore = create<AppState>((set, get) => ({
         prevCount === 0
           ? `已导入并启用订阅「${added?.name ?? "默认订阅"}」`
           : `已添加订阅「${added?.name ?? "新订阅"}」到列表`;
-      get().appendHostLog("info", msg);
       useToastStore.getState().pushToast("success", msg);
       return true;
     } catch (err) {
       set({ importing: false });
       const message = formatError(err, "导入订阅失败").message;
-      get().appendHostLog("error", `订阅导入失败: ${message}`);
       useToastStore.getState().pushToast("error", message);
       return false;
     }
@@ -686,28 +757,43 @@ export const useAppStore = create<AppState>((set, get) => ({
       return false;
     }
     const targetName = get().controller?.profiles.find((p) => p.id === id)?.name ?? id;
-    set({ refreshingProfileId: id });
-    get().appendHostLog("info", `正在刷新订阅「${targetName}」…`);
+    const seq = nextProfileRefreshSeq++;
+    latestProfileRefreshSeqById.set(id, seq);
+    const isLatest = () => latestProfileRefreshSeqById.get(id) === seq;
+    set((state) => ({
+      refreshingProfileIds: { ...state.refreshingProfileIds, [id]: seq },
+    }));
+    const clearRefreshing = (state: AppState): Partial<AppState> => {
+      if (state.refreshingProfileIds[id] !== seq) return {};
+      const next = { ...state.refreshingProfileIds };
+      delete next[id];
+      return { refreshingProfileIds: next };
+    };
     try {
       const snap = await api.refreshProfile(id);
+      if (!isLatest()) {
+        set((state) => clearRefreshing(state));
+        return false;
+      }
       const isActive = snap.activeProfileId === id || snap.poolMode;
-      set({
+      set((state) => ({
         controller: snap,
-        refreshingProfileId: null,
+        ...clearRefreshing(state),
         ...(isActive ? resetDelayRunState() : {}),
-      });
-      if (isActive) {
+      }));
+      if (isActive && isLatest()) {
         await get().refreshGroups();
       }
-      get().appendHostLog("info", `订阅「${targetName}」已刷新并原子保存`);
+      if (!isLatest()) return false;
       useToastStore.getState().pushToast("success", `订阅「${targetName}」已更新`);
       return true;
     } catch (err) {
-      set({ refreshingProfileId: null });
+      set((state) => clearRefreshing(state));
+      if (!isLatest()) return false;
       const latest = await api.getControllerState().catch(() => null);
+      if (!isLatest()) return false;
       if (latest) set({ controller: latest });
       const message = formatError(err, "刷新订阅失败").message;
-      get().appendHostLog("error", `订阅「${targetName}」刷新失败: ${message}`);
       useToastStore.getState().pushToast("error", message);
       return false;
     }
@@ -723,7 +809,6 @@ export const useAppStore = create<AppState>((set, get) => ({
       if (snap.engineState === "running") {
         await get().refreshGroups();
       }
-      get().appendHostLog("info", `已切换至订阅「${targetName}」`);
       useToastStore.getState().pushToast("success", `已切换至「${targetName}」`);
       return true;
     } catch (err) {
@@ -731,7 +816,6 @@ export const useAppStore = create<AppState>((set, get) => ({
       const latest = await api.getControllerState().catch(() => null);
       if (latest) set({ controller: latest });
       const message = formatError(err, "切换订阅失败").message;
-      get().appendHostLog("error", `切换订阅「${targetName}」失败: ${message}`);
       useToastStore.getState().pushToast("error", message);
       return false;
     }
@@ -760,23 +844,37 @@ export const useAppStore = create<AppState>((set, get) => ({
 
   deleteProfile: async (id) => {
     if (!isTauriRuntime()) return false;
-    const target = get().controller?.profiles.find((p) => p.id === id);
-    const wasRunningActive =
-      target?.isActive && get().controller?.engineState === "running";
+    const prevCtrl = get().controller;
+    const target = prevCtrl?.profiles.find((p) => p.id === id);
+    const wasRunning = prevCtrl?.engineState === "running";
     try {
       const snap = await api.deleteProfile(id);
+      const stoppedNow = wasRunning && snap.engineState !== "running";
+      if (stoppedNow) {
+        resetConnectionTrackingRefs();
+      }
       set({
         controller: snap,
         ...resetDelayRunState(),
         ...(snap.engineState !== "running"
-          ? { traffic: ZERO_TRAFFIC, trafficHistory: [], groups: [], nodesByName: {} }
+          ? {
+              ...CLEAR_CONNECTION_VIEW_STATE,
+              traffic: ZERO_TRAFFIC,
+              trafficHistory: [],
+              groups: [],
+              nodesByName: {},
+            }
           : {}),
       });
-      const msg = wasRunningActive
-        ? `已断开代理并删除订阅「${target?.name ?? ""}」`
-        : `已删除订阅「${target?.name ?? ""}」`;
-      get().appendHostLog("info", msg);
-      useToastStore.getState().pushToast("info", msg);
+      if (stoppedNow) {
+        const toast = resolveDisconnectToast(
+          snap,
+          `已断开代理并删除订阅「${target?.name ?? ""}」`
+        );
+        useToastStore.getState().pushToast(toast.kind, toast.message);
+      } else {
+        useToastStore.getState().pushToast("info", `已删除订阅「${target?.name ?? ""}」`);
+      }
       return true;
     } catch (err) {
       useToastStore
@@ -796,7 +894,6 @@ export const useAppStore = create<AppState>((set, get) => ({
         await get().refreshGroups();
       }
       const label = enabled ? "已开启聚合模式（POOL）" : "已关闭聚合模式，恢复订阅原生配置";
-      get().appendHostLog("info", label);
       useToastStore.getState().pushToast("success", label);
       return true;
     } catch (err) {
@@ -804,7 +901,6 @@ export const useAppStore = create<AppState>((set, get) => ({
       const latest = await api.getControllerState().catch(() => null);
       if (latest) set({ controller: latest });
       const message = formatError(err, "切换聚合模式失败").message;
-      get().appendHostLog("error", message);
       useToastStore.getState().pushToast("error", message);
       return false;
     }
@@ -812,34 +908,46 @@ export const useAppStore = create<AppState>((set, get) => ({
 
   setProfilePoolEnabled: async (id, enabled) => {
     if (!isTauriRuntime()) return false;
-    const targetName = get().controller?.profiles.find((p) => p.id === id)?.name ?? id;
+    const prevCtrl = get().controller;
+    const targetName = prevCtrl?.profiles.find((p) => p.id === id)?.name ?? id;
+    const wasRunning = prevCtrl?.engineState === "running";
     set({ switchingProfileId: id });
     try {
       const snap = await api.setProfilePoolEnabled(id, enabled);
+      const stoppedNow = wasRunning && snap.engineState !== "running";
+      if (stoppedNow) {
+        resetConnectionTrackingRefs();
+      }
       set({
         controller: snap,
         switchingProfileId: null,
         ...resetDelayRunState(),
         ...(snap.engineState !== "running"
-          ? { traffic: ZERO_TRAFFIC, trafficHistory: [] }
+          ? { ...CLEAR_CONNECTION_VIEW_STATE, traffic: ZERO_TRAFFIC, trafficHistory: [] }
           : {}),
         ...(!snap.hasProfile ? { groups: [], nodesByName: {}, activeGroup: null } : {}),
       });
       if (snap.hasProfile) {
         await get().refreshGroups();
       }
-      const msg = enabled
-        ? `已将「${targetName}」加入聚合节点池`
-        : `已将「${targetName}」从聚合节点池停用`;
-      get().appendHostLog("info", msg);
-      useToastStore.getState().pushToast("info", msg);
+      if (stoppedNow) {
+        const toast = resolveDisconnectToast(
+          snap,
+          `已将「${targetName}」从聚合节点池停用并断开代理`
+        );
+        useToastStore.getState().pushToast(toast.kind, toast.message);
+      } else {
+        const msg = enabled
+          ? `已将「${targetName}」加入聚合节点池`
+          : `已将「${targetName}」从聚合节点池停用`;
+        useToastStore.getState().pushToast("info", msg);
+      }
       return true;
     } catch (err) {
       set({ switchingProfileId: null });
       const latest = await api.getControllerState().catch(() => null);
       if (latest) set({ controller: latest });
       const message = formatError(err, "更新订阅聚合状态失败").message;
-      get().appendHostLog("error", message);
       useToastStore.getState().pushToast("error", message);
       return false;
     }
@@ -854,7 +962,6 @@ export const useAppStore = create<AppState>((set, get) => ({
         config.intervalHours === 0
           ? "已关闭后台静默刷新"
           : `已启用每 ${config.intervalHours} 小时静默刷新（${config.scope === "all" ? "全部订阅" : "仅当前启用"}）`;
-      get().appendHostLog("info", desc);
       useToastStore.getState().pushToast("success", desc);
     } catch (err) {
       useToastStore
@@ -869,11 +976,15 @@ export const useAppStore = create<AppState>((set, get) => ({
     set({ togglingConnection: true });
     try {
       const snap = isRunning ? await api.disconnectProxy() : await api.connectProxy();
+      if (snap.engineState !== "running") {
+        resetConnectionTrackingRefs();
+      }
       set({
         controller: snap,
         togglingConnection: false,
         ...(snap.engineState !== "running"
           ? {
+              ...CLEAR_CONNECTION_VIEW_STATE,
               traffic: ZERO_TRAFFIC,
               trafficHistory: [],
             }
@@ -883,25 +994,20 @@ export const useAppStore = create<AppState>((set, get) => ({
         await get().refreshGroups();
         syncCoreWatchers(snap);
         triggerDiagnosticsIfTransitioned(snap, set, () => get().probeDiagnostics());
-        get().appendHostLog(
-          "info",
-          `代理已启动并接管系统代理 · 127.0.0.1:${snap.mixedPort ?? 7890}`
-        );
         useToastStore
           .getState()
           .pushToast("success", `已连接 · 端口 ${snap.mixedPort ?? 7890}`);
       } else {
         syncCoreWatchers(snap);
         triggerDiagnosticsIfTransitioned(snap, set, () => get().probeDiagnostics());
-        get().appendHostLog("info", "已停止内核并归还 Windows 系统代理");
-        useToastStore.getState().pushToast("info", "已断开代理并恢复系统设置");
+        const toast = resolveDisconnectToast(snap, "已断开代理并恢复系统设置");
+        useToastStore.getState().pushToast(toast.kind, toast.message);
       }
     } catch (err) {
       set({ togglingConnection: false });
       const latest = await api.getControllerState().catch(() => null);
       if (latest) set({ controller: latest });
       const message = formatError(err, isRunning ? "断开失败" : "连接失败").message;
-      get().appendHostLog("error", message);
       useToastStore.getState().pushToast("error", message);
     }
   },
@@ -911,7 +1017,6 @@ export const useAppStore = create<AppState>((set, get) => ({
     try {
       const snap = await api.setProxyMode(mode);
       set({ controller: snap });
-      get().appendHostLog("info", `代理模式已切换为 ${mode.toUpperCase()}`);
     } catch (err) {
       useToastStore
         .getState()
@@ -958,7 +1063,6 @@ export const useAppStore = create<AppState>((set, get) => ({
       set((state) => ({
         groups: state.groups.map((g) => (g.name === group ? { ...g, now: proxy } : g)),
       }));
-      get().appendHostLog("info", `策略组 [${group}] 已切换至节点 ${proxy}`);
 
       const latest = get();
       if (isPrimaryExitGroupForProbe(group, latest.controller, latest.groups)) {
@@ -989,7 +1093,6 @@ export const useAppStore = create<AppState>((set, get) => ({
       activeDelayRunId = null;
       set({ testingDelay: false, testingNodeName: null, delayProgress: null });
       await api.cancelDelayTest().catch(() => {});
-      get().appendHostLog("info", "已取消节点测速");
       return;
     }
     const groups = get().groups;
@@ -1010,10 +1113,6 @@ export const useAppStore = create<AppState>((set, get) => ({
       testingNodeName: null,
       delayProgress: { current: 0, total: members.length },
     });
-    get().appendHostLog(
-      "info",
-      `开始测速代理组 [${currentGroup?.name}]（共 ${members.length} 个节点，3 路微并发 / 2.5s 超时）`
-    );
     try {
       await api.startDelayTest(members, currentGroup?.testUrl, runId);
     } catch (err) {
@@ -1051,27 +1150,7 @@ export const useAppStore = create<AppState>((set, get) => ({
     }
   },
 
-  appendHostLog: (level, text) => {
-    set((state) => {
-      const merged: LogEntry[] = [
-        ...state.logs,
-        {
-          id: nextLogId++,
-          source: "host",
-          level,
-          timeMs: Date.now(),
-          text,
-        },
-      ];
-      if (merged.length > MAX_LOG_ENTRIES) {
-        merged.splice(0, merged.length - MAX_LOG_ENTRIES);
-      }
-      return { logs: merged };
-    });
-  },
-
-  clearLogs: () => set({ logs: [] }),
-  toggleLogsPaused: () => set((state) => ({ logsPaused: !state.logsPaused })),
+  clearConnectionHistory: () => set({ connectionHistory: [] }),
 
   refreshAutostart: async () => {
     if (!isTauriRuntime()) return;
@@ -1092,7 +1171,6 @@ export const useAppStore = create<AppState>((set, get) => ({
       const msg = enabled
         ? "已开启开机静默启动（用户级注册表，无需管理员权限）"
         : "已关闭开机静默启动";
-      get().appendHostLog("info", msg);
       useToastStore.getState().pushToast("success", msg);
     } catch (err) {
       set({ updatingAutostart: false });
@@ -1118,7 +1196,6 @@ export const useAppStore = create<AppState>((set, get) => ({
   updateGeoAssets: async () => {
     if (!isTauriRuntime() || get().updatingGeo) return;
     set({ updatingGeo: true });
-    get().appendHostLog("info", "开始更新离线路由资源（Country.mmdb + GeoSite.dat）…");
     try {
       const res = await api.updateGeoAssets();
       const summary = await api.getRuntimeSummary().catch(() => get().runtimeSummary);
@@ -1127,10 +1204,6 @@ export const useAppStore = create<AppState>((set, get) => ({
         geoStatus: res.status,
         runtimeSummary: summary,
       });
-      get().appendHostLog(
-        res.appliedImmediately || res.pendingRestart ? "info" : "warning",
-        res.message
-      );
       useToastStore
         .getState()
         .pushToast(
@@ -1140,7 +1213,6 @@ export const useAppStore = create<AppState>((set, get) => ({
     } catch (err) {
       set({ updatingGeo: false });
       const msg = formatError(err, "更新离线路由资源失败").message;
-      get().appendHostLog("error", msg);
       useToastStore.getState().pushToast("error", msg);
     }
   },
@@ -1222,8 +1294,9 @@ export const useAppStore = create<AppState>((set, get) => ({
   toggleConnectionsPaused: () =>
     set((s) => {
       if (s.connectionsPaused) {
-        // Resuming from pause: reset byte baseline so first frame after resume doesn't spike.
+        // Resuming from pause: force one-shot baseline rebuild on next snapshot so idle connections stay idle.
         prevConnStats.clear();
+        resetConnectionBaselinePending = true;
       }
       return { connectionsPaused: !s.connectionsPaused };
     }),
@@ -1232,16 +1305,20 @@ export const useAppStore = create<AppState>((set, get) => ({
     if (!isTauriRuntime()) return;
     const ctrl = get().controller;
     if (ctrl?.engineState !== "running") return;
+    const seq = ++connectionWatchRequestSeq;
     set({ connectionsDisconnected: false });
     try {
       await api.startConnectionWatch();
     } catch {
-      set({ connectionsDisconnected: true });
+      if (seq === connectionWatchRequestSeq) {
+        set({ connectionsDisconnected: true });
+      }
     }
   },
 
   stopConnectionWatch: () => {
     if (!isTauriRuntime()) return;
+    connectionWatchRequestSeq += 1;
     void api.stopConnectionWatch().catch(() => {});
   },
 
@@ -1249,9 +1326,27 @@ export const useAppStore = create<AppState>((set, get) => ({
     if (!isTauriRuntime()) return;
     try {
       await api.closeConnections([id], false);
-      set((s) => ({
-        connections: s.connections.filter((c) => String(c.id) !== id),
-      }));
+      const nowMs = Date.now();
+      prevConnStats.delete(id);
+      set((s) => {
+        const target = s.connections.find((c) => String(c.id) === id);
+        const remaining = s.connections.filter((c) => String(c.id) !== id);
+        if (!target) return { connections: remaining };
+        const closedEntry: ActiveConnectionItem = {
+          ...target,
+          downSpeed: 0,
+          upSpeed: 0,
+          closedAt: nowMs,
+        };
+        const nextHistory = [
+          closedEntry,
+          ...s.connectionHistory.filter((h) => String(h.id) !== id),
+        ].slice(0, MAX_CONNECTION_HISTORY);
+        return {
+          connections: remaining,
+          connectionHistory: nextHistory,
+        };
+      });
     } catch (err) {
       useToastStore
         .getState()
@@ -1263,7 +1358,26 @@ export const useAppStore = create<AppState>((set, get) => ({
     if (!isTauriRuntime()) return;
     try {
       await api.closeConnections(undefined, true);
-      set({ connections: [] });
+      const nowMs = Date.now();
+      prevConnStats.clear();
+      set((s) => {
+        const closedBatch: ActiveConnectionItem[] = s.connections.map((c) => ({
+          ...c,
+          downSpeed: 0,
+          upSpeed: 0,
+          closedAt: nowMs,
+        }));
+        const seen = new Set<string>();
+        const merged: ActiveConnectionItem[] = [];
+        for (const item of [...closedBatch, ...s.connectionHistory]) {
+          const key = String(item.id);
+          if (seen.has(key)) continue;
+          seen.add(key);
+          merged.push(item);
+          if (merged.length >= MAX_CONNECTION_HISTORY) break;
+        }
+        return { connections: [], connectionHistory: merged };
+      });
       useToastStore.getState().pushToast("success", "已断开全部活跃连接");
     } catch (err) {
       useToastStore
@@ -1307,7 +1421,6 @@ export const useAppStore = create<AppState>((set, get) => ({
       const snap = await api.setIpv6Enabled(enabled);
       set({ controller: snap, updatingIpv6: false });
       const msg = enabled ? "已开启 IPv6 解析与转发" : "已关闭 IPv6（优先 IPv4 首包）";
-      get().appendHostLog("info", msg);
       useToastStore.getState().pushToast("success", msg);
     } catch (err) {
       set({ updatingIpv6: false });
@@ -1324,7 +1437,6 @@ export const useAppStore = create<AppState>((set, get) => ({
       const snap = await api.setPersonalRules(directRules, proxyRules);
       set({ controller: snap, savingPersonalRules: false });
       const msg = `已保存个人分流白名单（直连 ${snap.directRules.length} · 代理 ${snap.proxyRules.length}）`;
-      get().appendHostLog("info", msg);
       useToastStore.getState().pushToast("success", msg);
       return true;
     } catch (err) {
@@ -1344,7 +1456,6 @@ export const useAppStore = create<AppState>((set, get) => ({
       set({ controller: snap, savingPersonalRules: false });
       const label = action === "direct" ? "直连" : "代理";
       const msg = `已将 ${entry} 加入${label}白名单（新连接生效）`;
-      get().appendHostLog("info", msg);
       useToastStore.getState().pushToast("success", msg);
       return true;
     } catch (err) {

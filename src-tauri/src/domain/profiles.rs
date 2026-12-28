@@ -8,7 +8,7 @@ use tracing::warn;
 
 use crate::domain::subscription::SubscriptionUserInfo;
 use crate::shell::atomic_json::write_json_atomic;
-use crate::shell::error::AppResult;
+use crate::shell::error::{AppError, AppResult};
 
 /// Supported global silent-refresh intervals in hours (`0` disables auto-refresh).
 pub const SUPPORTED_REFRESH_INTERVALS: [u32; 5] = [0, 6, 12, 24, 72];
@@ -176,8 +176,19 @@ pub fn extract_host_from_url(url: &str) -> Option<String> {
     }
 }
 
-pub fn profile_yaml_path(profiles_dir: &Path, id: &str) -> PathBuf {
-    profiles_dir.join(format!("{id}.yaml"))
+fn valid_profile_id(id: &str) -> bool {
+    !id.is_empty()
+        && id.len() <= 64
+        && id
+            .bytes()
+            .all(|b| b.is_ascii_alphanumeric() || b == b'-' || b == b'_')
+}
+
+pub fn profile_yaml_path(profiles_dir: &Path, id: &str) -> AppResult<PathBuf> {
+    if !valid_profile_id(id) {
+        return Err(AppError::InvalidInput("订阅 ID 无效".into()));
+    }
+    Ok(profiles_dir.join(format!("{id}.yaml")))
 }
 
 pub fn new_profile_id() -> String {
@@ -199,6 +210,15 @@ impl ProfileStore {
         let (index, needs_save) = match fs::read_to_string(&index_path) {
             Ok(raw) => match serde_json::from_str::<ProfilesIndex>(&raw) {
                 Ok(mut parsed) => {
+                    let count = parsed.profiles.len();
+                    parsed.profiles.retain(|p| valid_profile_id(&p.id));
+                    if count != parsed.profiles.len() {
+                        warn!("ignored invalid profile IDs in profiles.json");
+                    }
+                    parsed.active_id = parsed.active_id.filter(|id| valid_profile_id(id));
+                    parsed.pool_base_profile_id = parsed
+                        .pool_base_profile_id
+                        .filter(|id| valid_profile_id(id));
                     parsed.auto_refresh = parsed.auto_refresh.sanitized();
                     (parsed, false)
                 }
@@ -235,7 +255,7 @@ impl ProfileStore {
         self.state.read().unwrap_or_else(|e| e.into_inner()).clone()
     }
 
-    pub fn yaml_path(&self, id: &str) -> PathBuf {
+    pub fn yaml_path(&self, id: &str) -> AppResult<PathBuf> {
         profile_yaml_path(&self.profiles_dir, id)
     }
 
@@ -246,6 +266,15 @@ impl ProfileStore {
         let _guard = self.write_lock.lock().unwrap_or_else(|e| e.into_inner());
         let mut next = self.snapshot();
         mutate(&mut next);
+        if next.profiles.iter().any(|p| !valid_profile_id(&p.id))
+            || next
+                .active_id
+                .iter()
+                .chain(&next.pool_base_profile_id)
+                .any(|id| !valid_profile_id(id))
+        {
+            return Err(AppError::InvalidInput("订阅 ID 无效".into()));
+        }
         next.auto_refresh = next.auto_refresh.sanitized();
         write_json_atomic(&self.index_path, &next)?;
         *self.state.write().unwrap_or_else(|e| e.into_inner()) = next.clone();
@@ -262,6 +291,43 @@ impl ProfileStore {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn rejects_unsafe_ids_and_keeps_valid_profiles() {
+        let tmp = tempfile::tempdir().unwrap();
+        let path = tmp.path().join("profiles.json");
+        for id in [
+            "",
+            "../escape",
+            r"..\escape",
+            "C:foo",
+            "a.b",
+            "中文",
+            &"a".repeat(65),
+        ] {
+            assert!(profile_yaml_path(tmp.path(), id).is_err());
+        }
+        for id in [
+            "p",
+            "X_1-2",
+            &"a".repeat(64),
+            &uuid::Uuid::new_v4().to_string(),
+        ] {
+            assert_eq!(
+                profile_yaml_path(tmp.path(), id).unwrap(),
+                tmp.path().join(format!("{id}.yaml"))
+            );
+        }
+        fs::write(&path, serde_json::json!({"activeId":"../bad","poolBaseProfileId":"..","profiles":[{"id":"../bad","name":"bad"},{"id":"p","name":"ok"}]}).to_string()).unwrap();
+        let store = ProfileStore::load(path, tmp.path().into());
+        let index = store.snapshot();
+        assert_eq!(index.profiles.len(), 1);
+        assert!(index.find("p").is_some());
+        assert!(index.active_id.is_none() && index.pool_base_profile_id.is_none());
+        assert!(store
+            .update(|index| index.active_id = Some("../bad".into()))
+            .is_err());
+    }
 
     #[test]
     fn starts_empty_when_profiles_index_is_missing_and_persists_selections() {

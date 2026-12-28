@@ -263,7 +263,7 @@ export function ProxiesChannel() {
 
   return (
     <div className="h-full flex flex-col overflow-hidden bg-[var(--swiss-bg)]">
-      <div className="shrink-0 w-full max-w-[1440px] mx-auto px-8 pt-7 pb-5">
+      <div className="shrink-0 w-full max-w-[1440px] mx-auto px-8 pt-7 pb-4">
         <PageHeader
           eyebrow="02 · PROXIES"
           title="代理节点"
@@ -353,7 +353,7 @@ export function ProxiesChannel() {
             <div className="page-enter h-full flex gap-9 overflow-hidden">
               {/* Left Column: Table of Contents (Proxy Groups) */}
               <aside className="w-[216px] shrink-0 h-full border-r border-[var(--swiss-rule)] pr-6 flex flex-col overflow-hidden">
-                <div className="shrink-0 pb-2.5 border-b border-[var(--swiss-rule)] flex items-center justify-between">
+                <div className="shrink-0 px-2 pb-2.5 border-b border-[var(--swiss-rule)] flex items-center justify-between">
                   <span className="font-mono text-[10px] tracking-[0.22em] uppercase text-[var(--swiss-ink-muted)]">
                     INDEX · GROUPS
                   </span>
@@ -379,7 +379,7 @@ export function ProxiesChannel() {
                             setActiveGroup(g.name);
                           }
                         }}
-                        className="group w-full py-3.5 text-left transition-colors cursor-pointer space-y-1 hover:bg-[var(--swiss-surface)]/45"
+                        className="group w-full px-2 py-3.5 rounded-[3px] text-left transition-colors cursor-pointer space-y-1 hover:bg-[var(--swiss-surface)]/45"
                       >
                         <div className="flex items-center justify-between gap-2">
                           <div className="min-w-0 flex items-center gap-2">

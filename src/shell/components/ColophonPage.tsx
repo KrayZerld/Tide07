@@ -73,7 +73,7 @@ export function ColophonPage({
       className={
         embedded
           ? `w-full ${maxWidthClassName} mx-auto ${className}`
-          : `page-enter w-full ${maxWidthClassName} mx-auto px-6 sm:px-8 py-7 pb-14`
+          : `page-enter w-full ${maxWidthClassName} mx-auto px-8 py-7 pb-14`
       }
     >
       <PageHeader
@@ -127,7 +127,7 @@ export function ColophonPage({
             onClick={() => void copyValue("homepage", APP_META.homepage, "主页地址")}
             aria-label="点击复制主页地址"
             data-tooltip={copiedField === "homepage" ? "已复制到剪贴板" : "点击复制主页地址"}
-            className="group py-6 md:pr-8 flex items-center justify-between gap-4 text-left hover:bg-[var(--swiss-surface)]/45 transition-colors cursor-pointer"
+            className="group px-3 py-6 md:pl-3 md:pr-8 flex items-center justify-between gap-4 text-left hover:bg-[var(--swiss-surface)]/45 transition-colors cursor-pointer"
           >
             <div className="min-w-0 space-y-1">
               <div className="font-mono text-[10px] tracking-[0.2em] uppercase text-[var(--swiss-ink-muted)]">
@@ -152,7 +152,7 @@ export function ColophonPage({
             onClick={() => void copyValue("email", APP_META.email, "邮箱地址")}
             aria-label="点击复制邮箱地址"
             data-tooltip={copiedField === "email" ? "已复制到剪贴板" : "点击复制邮箱地址"}
-            className="group py-6 md:pl-8 flex items-center justify-between gap-4 text-left hover:bg-[var(--swiss-surface)]/45 transition-colors cursor-pointer"
+            className="group px-3 py-6 md:pl-8 md:pr-3 flex items-center justify-between gap-4 text-left hover:bg-[var(--swiss-surface)]/45 transition-colors cursor-pointer"
           >
             <div className="min-w-0 space-y-1">
               <div className="font-mono text-[10px] tracking-[0.2em] uppercase text-[var(--swiss-ink-muted)]">

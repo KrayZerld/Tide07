@@ -15,6 +15,8 @@ pub struct PortablePaths {
     pub mmdb_seed: PathBuf,
     pub geosite_seed: PathBuf,
     pub data_dir: PathBuf,
+    pub logs_dir: PathBuf,
+    pub log_file: PathBuf,
     pub profiles_index_file: PathBuf,
     pub webview2_dir: PathBuf,
     pub recovery_dir: PathBuf,
@@ -52,6 +54,8 @@ impl PortablePaths {
         let mmdb_seed = bin_dir.join("Country.mmdb");
         let geosite_seed = bin_dir.join("GeoSite.dat");
         let data_dir = app_dir.join("data");
+        let logs_dir = data_dir.join("logs");
+        let log_file = logs_dir.join("tide07.log");
         let profiles_index_file = data_dir.join("profiles.json");
         let webview2_dir = data_dir.join("webview2");
         let recovery_dir = data_dir.join("recovery");
@@ -70,6 +74,8 @@ impl PortablePaths {
             mmdb_seed,
             geosite_seed,
             data_dir,
+            logs_dir,
+            log_file,
             profiles_index_file,
             webview2_dir,
             recovery_dir,
@@ -166,6 +172,19 @@ mod tests {
     use super::*;
 
     #[test]
+    fn occupied_logs_path_does_not_block_startup() {
+        let tmp = tempfile::tempdir().unwrap();
+        let paths = PortablePaths::from_root(tmp.path());
+        fs::create_dir_all(&paths.data_dir).unwrap();
+        fs::write(&paths.logs_dir, b"occupied").unwrap();
+        paths.ensure_writable_dirs().unwrap();
+        assert!(
+            crate::shell::file_log::RotatingFileWriter::open(&paths.log_file, 1024, 3).is_err()
+        );
+        assert_eq!(fs::read(&paths.logs_dir).unwrap(), b"occupied");
+    }
+
+    #[test]
     fn builds_portable_tree_with_profiles_and_staging_inside_concord_home() {
         let tmp = tempfile::tempdir().expect("tempdir");
         let root = tmp.path().join("Tide07 中文 路径");
@@ -174,6 +193,8 @@ mod tests {
         paths.ensure_writable_dirs().expect("writable dirs");
 
         assert!(paths.data_dir.is_dir());
+        assert!(!paths.logs_dir.exists());
+        assert_eq!(paths.log_file, paths.logs_dir.join("tide07.log"));
         assert!(paths.webview2_dir.is_dir());
         assert!(paths.recovery_dir.is_dir());
         assert!(paths.concord_home.is_dir());

@@ -45,6 +45,7 @@ pub struct RuntimeSummary {
     pub version: String,
     pub config_path: String,
     pub data_dir: String,
+    pub log_file: String,
     pub concord_home: String,
     pub concord_bin_exists: bool,
     pub mmdb_exists: bool,
@@ -113,6 +114,7 @@ pub fn get_runtime_summary(
         version: pkg.version.to_string(),
         config_path: state.config.path().to_string_lossy().to_string(),
         data_dir: state.paths.data_dir.to_string_lossy().to_string(),
+        log_file: state.paths.log_file.to_string_lossy().to_string(),
         concord_home: state.paths.concord_home.to_string_lossy().to_string(),
         concord_bin_exists: state.paths.concord_bin.is_file(),
         mmdb_exists: state.paths.has_valid_mmdb(),
@@ -308,17 +310,6 @@ pub async fn start_traffic_watch(app: AppHandle, state: State<'_, AppState>) -> 
 #[tauri::command]
 pub fn stop_traffic_watch(state: State<'_, AppState>) -> AppResult<()> {
     state.controller.stop_traffic_watch();
-    Ok(())
-}
-
-#[tauri::command]
-pub async fn start_log_watch(app: AppHandle, state: State<'_, AppState>) -> AppResult<()> {
-    state.controller.start_log_watch(app).await
-}
-
-#[tauri::command]
-pub fn stop_log_watch(state: State<'_, AppState>) -> AppResult<()> {
-    state.controller.stop_log_watch();
     Ok(())
 }
 

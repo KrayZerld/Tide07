@@ -94,7 +94,7 @@ function UserInfoStrip({ info }: { info: SubscriptionUserInfo }) {
 export function ProfilesChannel() {
   const controller = useAppStore((s) => s.controller);
   const importing = useAppStore((s) => s.importing);
-  const refreshingProfileId = useAppStore((s) => s.refreshingProfileId);
+  const refreshingProfileIds = useAppStore((s) => s.refreshingProfileIds);
   const switchingProfileId = useAppStore((s) => s.switchingProfileId);
 
   const importSubscription = useAppStore((s) => s.importSubscription);
@@ -177,7 +177,7 @@ export function ProfilesChannel() {
 
   return (
     <div className="h-full overflow-y-auto bg-[var(--swiss-bg)]">
-      <div className="page-enter w-full max-w-[1440px] mx-auto px-8 py-7 space-y-6">
+      <div className="page-enter w-full max-w-[1440px] mx-auto px-8 py-7">
         <PageHeader
           eyebrow="03 · PROFILES"
           title="订阅配置"
@@ -244,7 +244,7 @@ export function ProfilesChannel() {
         {profiles.length > 0 ? (
           <section className="grid grid-cols-1 lg:grid-cols-2 gap-x-12 gap-y-2">
             {profiles.map((prof, idx) => {
-              const isRefreshing = refreshingProfileId === prof.id;
+              const isRefreshing = Boolean(refreshingProfileIds[prof.id]);
               const isSwitching = switchingProfileId === prof.id;
               const isEditing = editingId === prof.id;
               const highlighted = poolMode ? prof.enabledInPool : prof.isActive;
@@ -500,6 +500,14 @@ export function ProfilesChannel() {
             type="url"
             value={urlDraft}
             onChange={(e) => setUrlDraft(e.target.value)}
+            onKeyDown={(e) => {
+              if (e.nativeEvent.isComposing || e.keyCode === 229) return;
+              if (e.key === "Escape" && urlDraft) {
+                e.preventDefault();
+                e.stopPropagation();
+                setUrlDraft("");
+              }
+            }}
             disabled={importing}
             autoFocus
             data-escape-clear="true"

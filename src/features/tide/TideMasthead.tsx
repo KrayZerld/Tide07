@@ -31,8 +31,8 @@ export const PRIMARY_CHANNELS: readonly (ChannelItem<TideChannel> & {
     index: "04",
     label: "CONNECTIONS",
     id: "logs",
-    titleCn: "连接与日志",
-    tooltip: "连接 · 实时活跃连接追踪与内核日志流",
+    titleCn: "连接",
+    tooltip: "连接 · 实时活跃、空闲与历史连接追踪",
   },
   {
     index: "05",

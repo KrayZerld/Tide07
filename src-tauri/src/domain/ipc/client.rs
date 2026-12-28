@@ -223,7 +223,7 @@ impl ConcordRpcClient {
         method: &str,
         params: &P,
     ) -> Result<R, RpcClientError> {
-        let value = self.call_raw(method, params, |_, v| Ok(v)).await?;
+        let value = self.call_raw(method, params, false, |_, v| Ok(v)).await?;
         Ok(serde_json::from_value(value)?)
     }
 
@@ -235,7 +235,7 @@ impl ConcordRpcClient {
     ) -> Result<StreamSubscription, RpcClientError> {
         // Register in the reader task before waking the caller or reading another frame.
         let client = self.clone();
-        self.call_raw(method, params, move |request_id, value| {
+        self.call_raw(method, params, true, move |request_id, value| {
             let opened: StreamOpenResult = serde_json::from_value(value)?;
             let (tx, rx) = mpsc::unbounded_channel();
             {
@@ -271,6 +271,7 @@ impl ConcordRpcClient {
         &self,
         method: &str,
         params: &P,
+        subscription: bool,
         decode: impl FnOnce(u64, Value) -> Result<T, RpcClientError> + Send + 'static,
     ) -> Result<T, RpcClientError> {
         let id = self.next_id.fetch_add(1, Ordering::Relaxed);
@@ -293,22 +294,28 @@ impl ConcordRpcClient {
             );
 
         struct PendingGuard<'a> {
-            pending: &'a PendingMap,
+            client: &'a ConcordRpcClient,
+            cancel_on_drop: bool,
             id: u64,
             armed: bool,
         }
         impl Drop for PendingGuard<'_> {
             fn drop(&mut self) {
                 if self.armed {
-                    self.pending
+                    self.client
+                        .pending
                         .lock()
                         .unwrap_or_else(|e| e.into_inner())
                         .remove(&self.id);
+                    if self.cancel_on_drop {
+                        self.client.cancel_pending_subscription(self.id);
+                    }
                 }
             }
         }
         let mut guard = PendingGuard {
-            pending: &self.pending,
+            client: self,
+            cancel_on_drop: false,
             id,
             armed: true,
         };
@@ -317,9 +324,32 @@ impl ConcordRpcClient {
             return Err(RpcClientError::Closed);
         }
 
-        let value = rx.await.map_err(|_| RpcClientError::Closed)??;
+        guard.cancel_on_drop = subscription;
+        let reply = rx.await.map_err(|_| RpcClientError::Closed)?;
         guard.armed = false;
-        Ok(value)
+        reply
+    }
+
+    // Drop runs on timeout or task cancellation. Queue before retry without waiting
+    // on the writer, even if the reader already took the pending callback.
+    fn cancel_pending_subscription(&self, id: u64) {
+        let payload = serde_json::json!({
+            "jsonrpc": "2.0", "method": "$/cancel", "params": CancelParams { id }
+        })
+        .to_string()
+        .into_bytes();
+        if let Err(mpsc::error::TrySendError::Full(payload)) = self.writer_tx.try_send(payload) {
+            if let Ok(runtime) = tokio::runtime::Handle::try_current() {
+                let writer = self.writer_tx.clone();
+                runtime.spawn(async move {
+                    let _ = tokio::time::timeout(
+                        std::time::Duration::from_millis(250),
+                        writer.send(payload),
+                    )
+                    .await;
+                });
+            }
+        }
     }
 
     async fn notify<P: Serialize>(&self, method: &str, params: &P) -> Result<(), RpcClientError> {
@@ -355,6 +385,32 @@ mod tests {
         ApplySource, ClientInfo, ConfigApplyParams, EventsWatchParams, HelloParams, PlatformInput,
         ProtocolRange, CONCORD_PROTOCOL_VERSION,
     };
+
+    #[tokio::test]
+    async fn timed_out_subscription_cancels_original_request() {
+        let (host, mut peer) = tokio::io::duplex(4096);
+        let client = ConcordRpcClient::spawn(host);
+        let timeout = tokio::time::timeout(
+            std::time::Duration::from_millis(50),
+            client.subscribe("log.watch", &()),
+        )
+        .await;
+        assert!(timeout.is_err());
+        assert!(client.pending.lock().unwrap().is_empty());
+        tokio::time::timeout(std::time::Duration::from_secs(2), async {
+            let request: Value =
+                serde_json::from_slice(&read_frame(&mut peer, 4096).await.unwrap().unwrap())
+                    .unwrap();
+            let cancel: Value =
+                serde_json::from_slice(&read_frame(&mut peer, 4096).await.unwrap().unwrap())
+                    .unwrap();
+            assert_eq!(request["method"], "log.watch");
+            assert_eq!(cancel["method"], "$/cancel");
+            assert_eq!(cancel["params"]["id"], request["id"]);
+        })
+        .await
+        .unwrap();
+    }
 
     #[tokio::test]
     async fn subscription_receives_back_to_back_first_and_done_events() {

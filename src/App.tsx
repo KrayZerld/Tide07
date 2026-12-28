@@ -109,7 +109,7 @@ export function App() {
       {
         id: "nav-logs",
         group: "频道导航",
-        label: "04 CONNECTIONS · 连接与日志",
+        label: "04 CONNECTIONS · 连接",
         shortcut: "Ctrl+4",
         icon: <ScrollText className="w-3.5 h-3.5" />,
         run: () => navigate("logs"),

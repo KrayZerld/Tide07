@@ -48,8 +48,6 @@ export const api = {
     invokeTyped<unknown>("select_proxy_node", { group, proxy }),
   startTrafficWatch: () => invokeTyped<void>("start_traffic_watch"),
   stopTrafficWatch: () => invokeTyped<void>("stop_traffic_watch"),
-  startLogWatch: () => invokeTyped<void>("start_log_watch"),
-  stopLogWatch: () => invokeTyped<void>("stop_log_watch"),
   startConnectionWatch: () => invokeTyped<void>("start_connection_watch"),
   stopConnectionWatch: () => invokeTyped<void>("stop_connection_watch"),
   closeConnections: (ids?: string[], all?: boolean) =>

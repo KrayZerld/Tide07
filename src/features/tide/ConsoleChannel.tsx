@@ -1,6 +1,12 @@
-import { useMemo, useRef } from "react";
+import { useMemo } from "react";
 import { ArrowUpRight, Loader2, RefreshCw } from "lucide-react";
-import { PageHeader, formatBytes, useToastStore } from "../../shell";
+import {
+  PageHeader,
+  SwissRadioGroup,
+  formatBytes,
+  useToastStore,
+  type SwissRadioOption,
+} from "../../shell";
 import { useAppStore } from "../../store/useAppStore";
 import type {
   IpNetworkType,
@@ -10,10 +16,10 @@ import type {
   TrafficPoint,
 } from "../../types";
 
-const MODES: { id: ProxyMode; code: string; label: string }[] = [
-  { id: "rule", code: "RULE", label: "规则" },
-  { id: "global", code: "GLOBAL", label: "全局" },
-  { id: "direct", code: "DIRECT", label: "直连" },
+const MODE_OPTIONS: readonly SwissRadioOption<ProxyMode>[] = [
+  { value: "rule", label: "RULE · 规则" },
+  { value: "global", label: "GLOBAL · 全局" },
+  { value: "direct", label: "DIRECT · 直连" },
 ];
 
 const SCOPE_SLOTS = 36;
@@ -147,14 +153,15 @@ function EditorialTideLine({
           y1={SCOPE_H - SCOPE_PAD_BOTTOM}
           x2={SCOPE_W}
           y2={SCOPE_H - SCOPE_PAD_BOTTOM}
-          stroke="rgba(240, 239, 234, 0.1)"
+          stroke="var(--swiss-rule)"
           strokeWidth="1"
           vectorEffect="non-scaling-stroke"
         />
         <path
           d={upLine}
           fill="none"
-          stroke={isRunning ? "rgba(168, 166, 158, 0.42)" : "rgba(240, 239, 234, 0.07)"}
+          stroke={isRunning ? "var(--swiss-ink-secondary)" : "var(--swiss-rule)"}
+          strokeOpacity={isRunning ? 0.42 : 0.75}
           strokeWidth="1"
           strokeDasharray="2 4"
           vectorEffect="non-scaling-stroke"
@@ -162,7 +169,8 @@ function EditorialTideLine({
         <path
           d={downLine}
           fill="none"
-          stroke={isRunning ? "#38bdf8" : "rgba(240, 239, 234, 0.18)"}
+          stroke={isRunning ? "var(--swiss-accent)" : "var(--swiss-ink-muted)"}
+          strokeOpacity={isRunning ? 1 : 0.35}
           strokeWidth="1.35"
           vectorEffect="non-scaling-stroke"
         />
@@ -171,7 +179,7 @@ function EditorialTideLine({
             cx={lastDown.x}
             cy={lastDown.y}
             r="2.4"
-            fill="#38bdf8"
+            fill="var(--swiss-accent)"
             vectorEffect="non-scaling-stroke"
           />
         )}
@@ -207,7 +215,6 @@ export function ConsoleChannel() {
   const probeServices = useAppStore((s) => s.probeServices);
   const navigate = useAppStore((s) => s.navigate);
   const pushToast = useToastStore((s) => s.pushToast);
-  const modeButtonRefs = useRef<(HTMLButtonElement | null)[]>([]);
 
   const coreReady = runtimeSummary?.concordBinExists ?? false;
   const mmdbReady = geoStatus ? geoStatus.mmdb.exists : (runtimeSummary?.mmdbExists ?? false);
@@ -339,53 +346,14 @@ export function ConsoleChannel() {
           eyebrow="01 · CONSOLE"
           title="控制台"
           right={
-            <div
-              role="radiogroup"
-              aria-label="代理模式"
-              className="inline-flex items-center gap-5"
-            >
-              {MODES.map((m, idx) => {
-                const active = proxyMode === m.id;
-                return (
-                  <button
-                    key={m.id}
-                    ref={(el) => {
-                      modeButtonRefs.current[idx] = el;
-                    }}
-                    type="button"
-                    role="radio"
-                    aria-checked={active}
-                    tabIndex={active ? 0 : -1}
-                    onClick={() => void setProxyMode(m.id)}
-                    onKeyDown={(e) => {
-                      if (e.key === "ArrowRight" || e.key === "ArrowDown") {
-                        e.preventDefault();
-                        const next = (idx + 1) % MODES.length;
-                        modeButtonRefs.current[next]?.focus();
-                        void setProxyMode(MODES[next].id);
-                      } else if (e.key === "ArrowLeft" || e.key === "ArrowUp") {
-                        e.preventDefault();
-                        const prev = (idx - 1 + MODES.length) % MODES.length;
-                        modeButtonRefs.current[prev]?.focus();
-                        void setProxyMode(MODES[prev].id);
-                      }
-                    }}
-                    className={`relative pb-1.5 text-[11px] font-mono tracking-[0.14em] uppercase transition-colors cursor-pointer ${
-                      active
-                        ? "text-[var(--swiss-ink)] font-medium"
-                        : "text-[var(--swiss-ink-muted)] hover:text-[var(--swiss-ink-secondary)]"
-                    }`}
-                  >
-                    <span>
-                      {m.code} · {m.label}
-                    </span>
-                    {active && (
-                      <span className="absolute left-0 right-0 bottom-0 h-[1.5px] bg-[var(--brand-signal)]" />
-                    )}
-                  </button>
-                );
-              })}
-            </div>
+            <SwissRadioGroup
+              ariaLabel="代理模式"
+              value={proxyMode}
+              options={MODE_OPTIONS}
+              onChange={(mode) => void setProxyMode(mode)}
+              mono
+              tone="accent"
+            />
           }
         />
 
@@ -615,7 +583,7 @@ export function ConsoleChannel() {
           </div>
 
           {/* Right Marginalia Column: Editorial Colophon Specification Table */}
-          <aside className="lg:col-span-5 lg:pl-10 py-8 flex flex-col justify-between gap-6 min-w-0">
+          <aside className="lg:col-span-5 lg:pl-10 py-8 flex flex-col gap-6 min-w-0">
             <div className="space-y-4 min-w-0">
               <div className="font-mono text-[10px] tracking-[0.22em] uppercase text-[var(--swiss-ink-muted)]">
                 SPECIFICATIONS · 运行参数

@@ -28,7 +28,7 @@ export function ReleaseUpdateRow({
   const info = state.status === "success" ? state.info : null;
   const displayVersion = info?.currentVersion ?? currentVersion;
 
-  let statusText: string;
+  let statusText: string | null = null;
   if (state.status === "error") {
     statusText = state.message;
   } else if (state.status === "checking") {
@@ -36,13 +36,11 @@ export function ReleaseUpdateRow({
   } else if (info) {
     statusText = info.hasUpdate
       ? "GitHub Releases 已有新版本可下载"
-      : "当前已是最新版本（仅手动检查）";
-  } else {
-    statusText = `手动检查 ${repoLabel} 最新版本`;
+      : "当前已是最新版本";
   }
 
   return (
-    <div className={`py-5 flex items-start justify-between gap-4 ${className}`}>
+    <div className={`py-5 flex items-center justify-between gap-4 ${className}`}>
       <div className="min-w-0 space-y-1">
         <div className="flex items-baseline gap-2.5 flex-wrap font-mono">
           <span className="text-[14px] font-medium text-[var(--swiss-ink)] tabular-nums">
@@ -54,21 +52,23 @@ export function ReleaseUpdateRow({
             </span>
           )}
         </div>
-        <div
-          role="status"
-          aria-live="polite"
-          className={`font-mono text-[11px] truncate ${
-            state.status === "error"
-              ? "text-[var(--swiss-danger)]"
-              : "text-[var(--swiss-ink-muted)]"
-          }`}
-          title={statusText}
-        >
-          {statusText}
-        </div>
+        {statusText && (
+          <div
+            role="status"
+            aria-live="polite"
+            className={`font-mono text-[11px] truncate ${
+              state.status === "error"
+                ? "text-[var(--swiss-danger)]"
+                : "text-[var(--swiss-ink-muted)]"
+            }`}
+            title={statusText}
+          >
+            {statusText}
+          </div>
+        )}
       </div>
 
-      <div className="shrink-0 flex items-center gap-4 pt-0.5">
+      <div className="shrink-0 flex items-center gap-4">
         {info?.hasUpdate && (
           <button
             type="button"

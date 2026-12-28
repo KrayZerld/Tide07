@@ -17,6 +17,7 @@ use crate::domain::portable::PortablePaths;
 use crate::domain::profiles::ProfileStore;
 use crate::domain::single_instance::UserInstanceGuard;
 use crate::shell::config::ConfigStore;
+use crate::shell::file_log::{RotatingFileWriter, LOG_MAX_BYTES, LOG_MAX_FILES};
 #[cfg(desktop)]
 use crate::shell::tray::{
     ensure_main_window, main_window_min_size, persist_window_geometry, setup_tray, sync_tray_state,
@@ -39,6 +40,16 @@ struct TrayWatcherState(Mutex<Option<TaskbarThemeWatcher>>);
 
 struct InstanceGuardState(#[allow(dead_code)] UserInstanceGuard);
 
+static FILE_LOG: std::sync::OnceLock<RotatingFileWriter> = std::sync::OnceLock::new();
+
+fn finish_file_log() {
+    if let Some(writer) = FILE_LOG.get() {
+        if let Err(err) = writer.shutdown() {
+            eprintln!("failed to flush file log: {err}");
+        }
+    }
+}
+
 fn startup_failed(err: impl std::fmt::Display) -> ! {
     tracing::error!(%err, "应用启动失败");
     #[cfg(target_os = "windows")]
@@ -59,16 +70,28 @@ fn startup_failed(err: impl std::fmt::Display) -> ! {
             MessageBoxW(std::ptr::null_mut(), message.as_ptr(), title.as_ptr(), 0x10);
         }
     }
+    finish_file_log();
     std::process::exit(1)
 }
 
 #[cfg_attr(mobile, tauri::mobile_entry_point)]
 pub fn run() {
-    let _ = tracing_subscriber::fmt()
-        .with_env_filter(
-            EnvFilter::try_from_default_env().unwrap_or_else(|_| EnvFilter::new("info")),
-        )
-        .try_init();
+    let env_filter = EnvFilter::try_from_default_env().unwrap_or_else(|_| EnvFilter::new("info"));
+    let file_writer = PortablePaths::resolve_from_exe().ok().and_then(|paths| {
+        RotatingFileWriter::open(&paths.log_file, LOG_MAX_BYTES, LOG_MAX_FILES).ok()
+    });
+    if let Some(writer) = file_writer {
+        let _ = FILE_LOG.set(writer.clone());
+        let _ = tracing_subscriber::fmt()
+            .with_env_filter(env_filter)
+            .with_ansi(false)
+            .with_writer(writer)
+            .try_init();
+    } else {
+        let _ = tracing_subscriber::fmt()
+            .with_env_filter(env_filter)
+            .try_init();
+    }
 
     #[cfg(desktop)]
     let lifecycle = Arc::new(TrayLifecycle::new());
@@ -229,8 +252,6 @@ pub fn run() {
             commands::select_proxy_node,
             commands::start_traffic_watch,
             commands::stop_traffic_watch,
-            commands::start_log_watch,
-            commands::stop_log_watch,
             commands::start_connection_watch,
             commands::stop_connection_watch,
             commands::close_connections,
@@ -305,6 +326,7 @@ pub fn run() {
                         watcher.stop();
                     }
                 }
+                finish_file_log();
             }
             _ => {}
         }

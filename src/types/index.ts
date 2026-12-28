@@ -7,7 +7,6 @@ export type EngineRunState = "stopped" | "starting" | "running" | "stopping" | "
 export type ProxyOwnershipState = "released" | "applying" | "owned" | "ownershipLost";
 
 export type TideChannel = "console" | "proxies" | "profiles" | "logs" | "settings" | "about";
-export type TideLogLevel = "debug" | "info" | "warning" | "error";
 export type AutoRefreshScope = "activeOnly" | "all";
 
 export interface AutoRefreshConfig {
@@ -50,6 +49,7 @@ export interface RuntimeSummary {
   version: string;
   configPath: string;
   dataDir: string;
+  logFile: string;
   concordHome: string;
   concordBinExists: boolean;
   mmdbExists: boolean;
@@ -101,20 +101,6 @@ export type DelayRunEvent =
   | { type: "testing"; name: string; index: number; total: number; runId?: number }
   | { type: "result"; name: string; url: string; value: number; runId?: number }
   | { type: "done"; runId?: number };
-
-export interface RawCoreLogEntry {
-  level: string;
-  time: number;
-  text: string;
-}
-
-export interface LogEntry {
-  id: number;
-  source: "core" | "host";
-  level: TideLogLevel;
-  timeMs: number;
-  text: string;
-}
 
 export interface GroupInfo {
   name: string;
@@ -250,6 +236,10 @@ export interface ActiveConnectionItem {
   /** Instantaneous bytes/sec computed between consecutive connection snapshots. */
   upSpeed?: number;
   downSpeed?: number;
+  /** Last timestamp (ms) when byte counters increased, used for active cooldown hysteresis. */
+  lastActiveAt?: number;
+  /** Timestamp (ms) when the connection was closed (present only on historical records). */
+  closedAt?: number;
   start?: string | number;
   chains?: string[];
   rule?: string;
@@ -261,6 +251,7 @@ export interface ConnectionsSnapshotPayload {
   truncated?: boolean;
   totalCount?: number;
   disconnected?: boolean;
+  baselineReset?: boolean;
   downloadTotal?: number;
   uploadTotal?: number;
   connections?: ActiveConnectionItem[];

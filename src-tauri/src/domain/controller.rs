@@ -31,7 +31,7 @@ use crate::domain::subscription::{
     fetch_subscription, sanitize_and_admit_clash_yaml, write_bytes_atomic,
 };
 use crate::domain::win_proxy::{
-    apply_system_proxy_with_guard, has_external_system_proxy, restore_system_proxy,
+    apply_system_proxy_before_write, has_external_system_proxy, restore_system_proxy,
     verify_loopback_port_owner, RestoreOutcome,
 };
 use crate::shell::config::ConfigStore;
@@ -216,6 +216,75 @@ fn update_favorites(
     });
 }
 
+#[derive(Clone, Serialize)]
+#[serde(rename_all = "camelCase")]
+struct ConnectionsSnapshotEvent {
+    watch_gen: u64,
+    truncated: bool,
+    total_count: usize,
+    disconnected: bool,
+    baseline_reset: bool,
+    connections: Vec<Value>,
+}
+
+fn proxy_unconfirmed(s: &ControllerSnapshot) -> bool {
+    matches!(
+        s.proxy_state,
+        ProxyOwnershipState::Owned | ProxyOwnershipState::Applying
+    )
+}
+
+fn clear_profile_error(s: &mut ControllerSnapshot) {
+    if !matches!(
+        s.engine_state,
+        EngineRunState::Stopped | EngineRunState::Error
+    ) || s.proxy_state == ProxyOwnershipState::Released
+    {
+        s.last_error = None;
+    }
+}
+
+fn apply_proxy_restore(
+    s: &mut ControllerSnapshot,
+    result: &AppResult<RestoreOutcome>,
+    cause: Option<String>,
+) {
+    let detail = match result {
+        Ok(RestoreOutcome::Restored) => {
+            s.proxy_state = ProxyOwnershipState::Released;
+            cause.as_ref().map(|_| "已自动归还系统代理".to_owned())
+        }
+        Ok(RestoreOutcome::OwnershipLost) => {
+            s.proxy_state = ProxyOwnershipState::OwnershipLost;
+            Some("系统代理已由外部修改，未覆盖当前设置".to_owned())
+        }
+        Ok(RestoreOutcome::NoRecord | RestoreOutcome::ForeignRecordSkipped) => {
+            if proxy_unconfirmed(s) {
+                let reason = if matches!(result, Ok(RestoreOutcome::NoRecord)) {
+                    "缺少本机恢复记录"
+                } else {
+                    "恢复记录属于其他用户或设备"
+                };
+                Some(format!("恢复系统代理失败，{reason}，请检查系统代理设置"))
+            } else {
+                None
+            }
+        }
+        Err(err) => Some(format!("恢复系统代理失败: {err}")),
+    };
+    s.last_error = match (cause, detail) {
+        (Some(cause), Some(detail)) => Some(format!("{cause}，{detail}")),
+        (cause, detail) => cause.or(detail),
+    };
+}
+
+fn apply_disconnect_restore(s: &mut ControllerSnapshot, outcome: RestoreOutcome) {
+    s.engine_state = EngineRunState::Stopped;
+    s.mixed_port = None;
+    s.route_generation = s.route_generation.saturating_add(1);
+    apply_proxy_restore(s, &Ok(outcome), None);
+}
+
 fn close_connection(map: &mut HashMap<String, Value>, total: &mut usize, key: &str) {
     if map.remove(key).is_some() || *total > map.len() {
         *total = total.saturating_sub(1).max(map.len());
@@ -278,7 +347,9 @@ fn sync_profiles_into_snapshot(
         let enabled_with_file: Vec<&ProfileRecord> = index
             .profiles
             .iter()
-            .filter(|p| p.enabled_in_pool && store.yaml_path(&p.id).is_file())
+            .filter(|p| {
+                p.enabled_in_pool && store.yaml_path(&p.id).is_ok_and(|path| path.is_file())
+            })
             .collect();
         snap.has_profile = !enabled_with_file.is_empty();
         let base_rec = index
@@ -303,7 +374,7 @@ fn sync_profiles_into_snapshot(
         snap.has_subscription_url = active.url.as_deref().is_some_and(|u| !u.trim().is_empty());
         snap.subscription_updated_at = active.updated_at;
         snap.warning_count = active.warning_count;
-        snap.has_profile = store.yaml_path(&active.id).is_file();
+        snap.has_profile = store.yaml_path(&active.id).is_ok_and(|path| path.is_file());
     } else {
         snap.subscription_host = None;
         snap.has_subscription_url = false;
@@ -523,7 +594,7 @@ impl TideController {
             enabled_in_pool: true,
         };
 
-        let target_yaml = self.profiles.yaml_path(&id);
+        let target_yaml = self.profiles.yaml_path(&id)?;
         write_bytes_atomic(&target_yaml, normalized_yaml.as_bytes())?;
 
         // Build prospective index to validate the added subscription (either inside pool or standalone).
@@ -650,7 +721,7 @@ impl TideController {
             if applied_effective_yaml.is_some() {
                 guard.snapshot.route_generation = guard.snapshot.route_generation.saturating_add(1);
             }
-            guard.snapshot.last_error = None;
+            clear_profile_error(&mut guard.snapshot);
             sync_profiles_into_snapshot(&mut guard.snapshot, &next_index, &self.profiles);
         }
         Ok(self.snapshot())
@@ -765,7 +836,7 @@ impl TideController {
         let Some(latest_record) = latest_index.find(&id).cloned() else {
             return Err(AppError::Conflict("订阅在刷新期间已被删除".to_string()));
         };
-        let target_yaml = self.profiles.yaml_path(&id);
+        let target_yaml = self.profiles.yaml_path(&id)?;
         let prev_yaml_bytes = std::fs::read(&target_yaml).ok();
         let current_selections = latest_index.selections.clone();
 
@@ -898,7 +969,7 @@ impl TideController {
                     guard.snapshot.route_generation =
                         guard.snapshot.route_generation.saturating_add(1);
                 }
-                guard.snapshot.last_error = None;
+                clear_profile_error(&mut guard.snapshot);
             }
             sync_profiles_into_snapshot(&mut guard.snapshot, &next_index, &self.profiles);
         }
@@ -917,7 +988,7 @@ impl TideController {
         if current_index.find(&id).is_none() {
             return Err(AppError::InvalidInput("目标订阅不存在".to_string()));
         }
-        let target_yaml = self.profiles.yaml_path(&id);
+        let target_yaml = self.profiles.yaml_path(&id)?;
         if !target_yaml.is_file() {
             return Err(AppError::InvalidInput(
                 "目标订阅配置文件缺失，请先刷新该订阅".to_string(),
@@ -972,7 +1043,7 @@ impl TideController {
             if was_running && !current_index.pool_mode {
                 s.route_generation = s.route_generation.saturating_add(1);
             }
-            s.last_error = None;
+            clear_profile_error(s);
             sync_profiles_into_snapshot(s, &next_index, &self.profiles);
         });
         Ok(self.snapshot())
@@ -1052,7 +1123,7 @@ impl TideController {
             if was_running {
                 guard.snapshot.route_generation = guard.snapshot.route_generation.saturating_add(1);
             }
-            guard.snapshot.last_error = None;
+            clear_profile_error(&mut guard.snapshot);
             sync_profiles_into_snapshot(&mut guard.snapshot, &next_index, &self.profiles);
         }
         Ok(self.snapshot())
@@ -1094,10 +1165,13 @@ impl TideController {
         let mut applied_yaml: Option<String> = None;
 
         if prospective.pool_mode && was_running {
-            let has_any_enabled = prospective
-                .profiles
-                .iter()
-                .any(|p| p.enabled_in_pool && self.profiles.yaml_path(&p.id).is_file());
+            let has_any_enabled = prospective.profiles.iter().any(|p| {
+                p.enabled_in_pool
+                    && self
+                        .profiles
+                        .yaml_path(&p.id)
+                        .is_ok_and(|path| path.is_file())
+            });
             if !has_any_enabled {
                 self.disconnect_locked().await?;
                 new_owner_map = Some(HashMap::new());
@@ -1150,7 +1224,7 @@ impl TideController {
             if applied_yaml.is_some() {
                 guard.snapshot.route_generation = guard.snapshot.route_generation.saturating_add(1);
             }
-            guard.snapshot.last_error = None;
+            clear_profile_error(&mut guard.snapshot);
             sync_profiles_into_snapshot(&mut guard.snapshot, &next_index, &self.profiles);
         }
         Ok(self.snapshot())
@@ -1290,13 +1364,13 @@ impl TideController {
         }
         let mut exclusive = HashSet::new();
         if !snap_index.favorite_nodes.is_empty() {
-            exclusive = profile_nodes(&self.profiles.yaml_path(&id)).unwrap_or_default();
+            exclusive = profile_nodes(&self.profiles.yaml_path(&id)?).unwrap_or_default();
             exclusive.retain(|name| snap_index.favorite_nodes.contains(name));
             for other in snap_index.profiles.iter().filter(|p| p.id != id) {
                 if exclusive.is_empty() {
                     break;
                 }
-                let Some(shared) = profile_nodes(&self.profiles.yaml_path(&other.id)) else {
+                let Some(shared) = profile_nodes(&self.profiles.yaml_path(&other.id)?) else {
                     exclusive.clear();
                     break;
                 };
@@ -1344,10 +1418,13 @@ impl TideController {
         if was_running {
             if snap_index.pool_mode {
                 if target.enabled_in_pool {
-                    let has_remaining = prospective
-                        .profiles
-                        .iter()
-                        .any(|p| p.enabled_in_pool && self.profiles.yaml_path(&p.id).is_file());
+                    let has_remaining = prospective.profiles.iter().any(|p| {
+                        p.enabled_in_pool
+                            && self
+                                .profiles
+                                .yaml_path(&p.id)
+                                .is_ok_and(|path| path.is_file())
+                    });
                     if !has_remaining {
                         self.disconnect_locked().await?;
                         new_owner_map = Some(HashMap::new());
@@ -1402,7 +1479,7 @@ impl TideController {
             )
             .await?;
 
-        let yaml_path = self.profiles.yaml_path(&id);
+        let yaml_path = self.profiles.yaml_path(&id)?;
         let _ = std::fs::remove_file(yaml_path);
         if applied_yaml.is_none() && self.snapshot().engine_state != EngineRunState::Running {
             let _ = std::fs::remove_file(&self.paths.active_effective_file);
@@ -1503,14 +1580,7 @@ impl TideController {
                 Ok(RefreshOutcome::Updated(snap)) => {
                     let _ = app.emit("tide://state", snap.as_ref());
                     crate::shell::tray::sync_tray_state(app, &snap);
-                    let _ = app.emit(
-                        "tide://logs",
-                        serde_json::json!([{
-                            "level": "info",
-                            "time": now_unix_millis(),
-                            "text": format!("[静默刷新] 订阅「{name}」已自动更新"),
-                        }]),
-                    );
+                    tracing::info!(profile = %name, "background silent subscription refresh succeeded");
                 }
                 Ok(RefreshOutcome::Skipped) => {
                     tracing::debug!(
@@ -1522,13 +1592,10 @@ impl TideController {
                     let snap = self.snapshot();
                     let _ = app.emit("tide://state", &snap);
                     crate::shell::tray::sync_tray_state(app, &snap);
-                    let _ = app.emit(
-                        "tide://logs",
-                        serde_json::json!([{
-                            "level": "warning",
-                            "time": now_unix_millis(),
-                            "text": format!("[静默刷新] 订阅「{name}」更新失败（30 分钟后重试）: {err}"),
-                        }]),
+                    tracing::warn!(
+                        profile = %name,
+                        %err,
+                        "background silent subscription refresh failed (retry in 30m)"
                     );
                 }
             }
@@ -1592,11 +1659,17 @@ impl TideController {
 
         if snap.sidecar_state == SidecarState::Ready && self.is_sidecar_dead_locked().await {
             self.handle_exit_locked(snap.session_epoch).await;
-            if self.snapshot().proxy_state == ProxyOwnershipState::Owned {
-                return Err(AppError::Conflict(
-                    self.snapshot().last_error.unwrap_or_default(),
-                ));
-            }
+        }
+        let snap = self.snapshot();
+        if matches!(
+            snap.engine_state,
+            EngineRunState::Stopped | EngineRunState::Error
+        ) && proxy_unconfirmed(&snap)
+        {
+            return Err(AppError::Conflict(format!(
+                "上次系统代理恢复未确认，已阻止重连以保护原代理设置。请检查系统代理并重试断开。{}",
+                snap.last_error.as_deref().unwrap_or_default()
+            )));
         }
         let current_index = self.profiles.snapshot();
         if current_index.profiles.is_empty() {
@@ -1626,18 +1699,50 @@ impl TideController {
                     s.route_generation = s.route_generation.saturating_add(1);
                     s.last_error = None;
                 });
-                Ok(self.snapshot())
+                // Reserve the token under op_lock so a delayed task cannot replace a newer session.
+                let cancel = CancellationToken::new();
+                let snap = {
+                    let mut state = self.state.lock().unwrap_or_else(|e| e.into_inner());
+                    if !self.is_shutting_down() {
+                        if let Some(prev) = state.log_cancel.replace(cancel.clone()) {
+                            prev.cancel();
+                        }
+                    } else {
+                        cancel.cancel();
+                    }
+                    state.snapshot.clone()
+                };
+                let epoch = snap.session_epoch;
+                let weak = self.weak.clone();
+                drop(_guard);
+                tokio::spawn(async move {
+                    let client = {
+                        let Some(controller) = weak.upgrade() else {
+                            return;
+                        };
+                        let sidecar = controller.sidecar.lock().await;
+                        if cancel.is_cancelled() || controller.snapshot().session_epoch != epoch {
+                            return;
+                        }
+                        let Some(sidecar) = sidecar.as_ref() else {
+                            return;
+                        };
+                        sidecar.client.clone()
+                    };
+                    Self::run_file_log_watch(client, cancel, epoch).await;
+                });
+                Ok(snap)
             }
             Err(err) => {
                 let _ = self
                     .call_rpc::<_, Value>("engine.stop", &serde_json::json!({}))
                     .await;
-                self.release_proxy_locked_best_effort();
+                let restore = self.release_proxy_locked_best_effort();
                 self.update_snapshot(|s| {
                     s.desired_running = false;
                     s.engine_state = EngineRunState::Error;
                     s.mixed_port = None;
-                    s.last_error = Some(err.to_string());
+                    apply_proxy_restore(s, &restore, Some(err.to_string()));
                 });
                 Err(err)
             }
@@ -1691,35 +1796,15 @@ impl TideController {
             }
         }
 
-        match restore_res {
-            Ok(RestoreOutcome::OwnershipLost) => {
-                self.update_snapshot(|s| {
-                    s.engine_state = EngineRunState::Stopped;
-                    s.proxy_state = ProxyOwnershipState::OwnershipLost;
-                    s.mixed_port = None;
-                    s.route_generation = s.route_generation.saturating_add(1);
-                });
-                Ok(self.snapshot())
+        self.update_snapshot(|s| match &restore_res {
+            Ok(outcome) => apply_disconnect_restore(s, *outcome),
+            Err(_) => {
+                s.engine_state = EngineRunState::Error;
+                s.mixed_port = None;
+                apply_proxy_restore(s, &restore_res, None);
             }
-            Ok(_) => {
-                self.update_snapshot(|s| {
-                    s.engine_state = EngineRunState::Stopped;
-                    s.proxy_state = ProxyOwnershipState::Released;
-                    s.mixed_port = None;
-                    s.route_generation = s.route_generation.saturating_add(1);
-                });
-                Ok(self.snapshot())
-            }
-            Err(err) => {
-                // Keep Error state and do NOT claim Released when restore failed.
-                self.update_snapshot(|s| {
-                    s.engine_state = EngineRunState::Error;
-                    s.mixed_port = None;
-                    s.last_error = Some(format!("恢复系统代理失败: {err}"));
-                });
-                Err(err)
-            }
-        }
+        });
+        restore_res.map(|_| self.snapshot())
     }
 
     pub async fn update_geo_assets(&self, active_port: Option<u16>) -> AppResult<GeoUpdateResult> {
@@ -2046,7 +2131,14 @@ impl TideController {
     pub async fn start_traffic_watch(&self, app: tauri::AppHandle) -> AppResult<()> {
         use tauri::Emitter as _;
 
-        self.stop_traffic_watch();
+        let cancel = CancellationToken::new();
+        {
+            let mut guard = self.state.lock().unwrap_or_else(|e| e.into_inner());
+            self.ensure_not_shutting_down()?;
+            if let Some(prev) = guard.traffic_cancel.replace(cancel.clone()) {
+                prev.cancel();
+            }
+        }
         let client = self
             .sidecar
             .lock()
@@ -2056,10 +2148,8 @@ impl TideController {
             .map(|s| s.client.clone())
             .ok_or_else(|| AppError::Conflict("Concord 内核未运行".to_string()))?;
 
-        let cancel = CancellationToken::new();
-        {
-            let mut guard = self.state.lock().unwrap_or_else(|e| e.into_inner());
-            guard.traffic_cancel = Some(cancel.clone());
+        if cancel.is_cancelled() {
+            return Ok(());
         }
 
         let mut sub = tokio::time::timeout(
@@ -2078,6 +2168,10 @@ impl TideController {
         .map_err(|_| AppError::Internal("订阅 traffic.watch 超时".to_string()))?
         .map_err(|err| AppError::Internal(format!("订阅 traffic.watch 失败: {err}")))?;
 
+        if cancel.is_cancelled() {
+            let _ = tokio::time::timeout(STREAM_CTRL_TIMEOUT, sub.cancel()).await;
+            return Ok(());
+        }
         if let Some(snap) = sub.snapshot.clone() {
             let _ = app.emit("tide://traffic", snap);
         }
@@ -2153,6 +2247,7 @@ impl TideController {
         let cancel = CancellationToken::new();
         let watch_gen = {
             let mut guard = self.state.lock().unwrap_or_else(|e| e.into_inner());
+            self.ensure_not_shutting_down()?;
             if let Some(prev) = guard.connection_cancel.replace(cancel.clone()) {
                 prev.cancel();
             }
@@ -2205,6 +2300,24 @@ impl TideController {
                 (truncated, total)
             };
 
+        let emit_snapshot = move |active: &HashMap<String, Value>,
+                                  truncated,
+                                  total: usize,
+                                  disconnected,
+                                  baseline_reset| {
+            let _ = app.emit(
+                "tide://connections",
+                ConnectionsSnapshotEvent {
+                    watch_gen,
+                    truncated,
+                    total_count: total.max(active.len()),
+                    disconnected,
+                    baseline_reset,
+                    connections: active.values().cloned().collect(),
+                },
+            );
+        };
+        let mut baseline_pending = initial_sub.snapshot.is_none();
         let mut active_conns: HashMap<String, Value> = HashMap::new();
         let mut truncated = false;
         let mut total_count = 0usize;
@@ -2215,16 +2328,7 @@ impl TideController {
                 total_count = tot;
             }
             if !cancel.is_cancelled() {
-                let _ = app.emit(
-                    "tide://connections",
-                    serde_json::json!({
-                        "watchGen": watch_gen,
-                        "truncated": truncated,
-                        "totalCount": total_count.max(active_conns.len()),
-                        "disconnected": false,
-                        "connections": active_conns.values().cloned().collect::<Vec<_>>()
-                    }),
-                );
+                emit_snapshot(&active_conns, truncated, total_count, false, true);
             }
         }
 
@@ -2241,21 +2345,15 @@ impl TideController {
                         batch = sub.next_batch() => {
                             let Some(batch) = batch else {
                                 if !cancel.is_cancelled() {
-                                    let _ = app.emit(
-                                        "tide://connections",
-                                        serde_json::json!({
-                                            "watchGen": watch_gen,
-                                            "truncated": truncated,
-                                            "totalCount": total_count.max(active_conns.len()),
-                                            "disconnected": true,
-                                            "connections": active_conns.values().cloned().collect::<Vec<_>>()
-                                        }),
-                                    );
+                                    emit_snapshot(&active_conns, truncated, total_count, true, false);
                                 }
                                 return;
                             };
+                            let mut reset = baseline_pending || batch.resync;
+                            baseline_pending = false;
                             for item in &batch.data {
                                 if let Some(full) = item.get("connections").and_then(|v| v.as_array()) {
+                                    reset = true;
                                     let (_, tot) = insert_conn_list(&mut active_conns, full);
                                     total_count = tot;
                                     continue;
@@ -2301,16 +2399,7 @@ impl TideController {
                             }
                             truncated=total_count>active_conns.len();
                             if !cancel.is_cancelled() {
-                                let _ = app.emit(
-                                    "tide://connections",
-                                    serde_json::json!({
-                                        "watchGen": watch_gen,
-                                        "truncated": truncated,
-                                        "totalCount": total_count.max(active_conns.len()),
-                                        "disconnected": false,
-                                        "connections": active_conns.values().cloned().collect::<Vec<_>>()
-                                    }),
-                                );
+                                emit_snapshot(&active_conns, truncated, total_count, false, reset);
                             }
                             if batch.resync {
                                 let _ = tokio::time::timeout(STREAM_CTRL_TIMEOUT, sub.cancel()).await;
@@ -2361,20 +2450,12 @@ impl TideController {
 
                 let Some(next_sub) = reconnected else {
                     if !cancel.is_cancelled() {
-                        let _ = app.emit(
-                            "tide://connections",
-                            serde_json::json!({
-                                "watchGen": watch_gen,
-                                "truncated": truncated,
-                                "totalCount": total_count.max(active_conns.len()),
-                                "disconnected": true,
-                                "connections": active_conns.values().cloned().collect::<Vec<_>>()
-                            }),
-                        );
+                        emit_snapshot(&active_conns, truncated, total_count, true, false);
                     }
                     break;
                 };
 
+                baseline_pending = next_sub.snapshot.is_none();
                 if let Some(snap) = next_sub.snapshot.as_ref() {
                     if let Some(list) = snap.get("connections").and_then(|v| v.as_array()) {
                         let (tr, tot) = insert_conn_list(&mut active_conns, list);
@@ -2382,16 +2463,7 @@ impl TideController {
                         total_count = tot;
                     }
                     if !cancel.is_cancelled() {
-                        let _ = app.emit(
-                            "tide://connections",
-                            serde_json::json!({
-                                "watchGen": watch_gen,
-                                "truncated": truncated,
-                                "totalCount": total_count.max(active_conns.len()),
-                                "disconnected": false,
-                                "connections": active_conns.values().cloned().collect::<Vec<_>>()
-                            }),
-                        );
+                        emit_snapshot(&active_conns, truncated, total_count, false, true);
                     }
                 }
                 sub = next_sub;
@@ -2438,68 +2510,95 @@ impl TideController {
         Ok(())
     }
 
-    /// Starts streaming Concord `log.watch` entries (`tide://logs`) to the
-    /// frontend while the main window is visible.
-    pub async fn start_log_watch(&self, app: tauri::AppHandle) -> AppResult<()> {
-        use tauri::Emitter as _;
-
-        self.stop_log_watch();
-        let client = self
-            .sidecar
-            .lock()
-            .await
-            .as_ref()
-            .filter(|s| !s.client.is_closed())
-            .map(|s| s.client.clone())
-            .ok_or_else(|| AppError::Conflict("Concord 内核未运行".to_string()))?;
-
-        let cancel = CancellationToken::new();
-        {
-            let mut guard = self.state.lock().unwrap_or_else(|e| e.into_inner());
-            guard.log_cancel = Some(cancel.clone());
-        }
-
-        let mut sub = tokio::time::timeout(
-            RPC_TIMEOUT,
-            client.subscribe(
-                "log.watch",
-                &LogWatchParams {
-                    level: Some("info".to_string()),
-                    ignore_log_level: true,
-                    credit: Some(4),
-                },
-            ),
-        )
-        .await
-        .map_err(|_| AppError::Internal("订阅 log.watch 超时".to_string()))?
-        .map_err(|err| AppError::Internal(format!("订阅 log.watch 失败: {err}")))?;
-
-        tokio::spawn(async move {
-            loop {
-                tokio::select! {
-                    biased;
-                    () = cancel.cancelled() => {
-                        let _ = tokio::time::timeout(STREAM_CTRL_TIMEOUT, sub.cancel()).await;
-                        break;
-                    }
-                    batch = sub.next_batch() => {
-                        let Some(batch) = batch else { break; };
-                        if !batch.data.is_empty() {
-                            let _ = app.emit("tide://logs", &batch.data);
-                        }
-                        if batch.resync {
-                            break;
-                        }
-                        let _ = tokio::time::timeout(STREAM_CTRL_TIMEOUT, sub.grant_credit(1)).await;
-                    }
-                }
+    fn trace_log_entries(entries: &[Value]) {
+        for entry in entries {
+            let level = entry
+                .get("level")
+                .and_then(|v| v.as_str())
+                .unwrap_or("info")
+                .trim()
+                .to_ascii_lowercase();
+            let text = entry
+                .get("text")
+                .and_then(|v| v.as_str())
+                .unwrap_or_default();
+            if text.is_empty() {
+                continue;
             }
-        });
-        Ok(())
+            match level.as_str() {
+                "error" | "err" => tracing::error!(target: "concord", "{text}"),
+                "warning" | "warn" => tracing::warn!(target: "concord", "{text}"),
+                "debug" | "trace" => tracing::debug!(target: "concord", "{text}"),
+                _ => tracing::info!(target: "concord", "{text}"),
+            }
+        }
     }
 
-    /// Stops any active `log.watch` stream (called on window hide/destroy or disconnect).
-    pub fn stop_log_watch(&self) {
+    /// Bound to the engine session, independent of WebView visibility.
+    async fn run_file_log_watch(
+        client: crate::domain::ipc::client::ConcordRpcClient,
+        cancel: CancellationToken,
+        epoch: u64,
+    ) {
+        const RETRIES: u32 = 3;
+        let params = LogWatchParams {
+            level: Some("info".into()),
+            ignore_log_level: true,
+            credit: Some(4),
+        };
+        let mut retries = 0;
+        loop {
+            if cancel.is_cancelled() || client.is_closed() {
+                return;
+            }
+            let opened = tokio::select! {
+                biased;
+                () = cancel.cancelled() => return,
+                result = tokio::time::timeout(RPC_TIMEOUT, client.subscribe("log.watch", &params)) => result,
+            };
+            let reason = match opened {
+                Ok(Ok(mut sub)) => {
+                    let reason = loop {
+                        tokio::select! {
+                            biased;
+                            () = cancel.cancelled() => break "cancelled",
+                            batch = sub.next_batch() => {
+                                let Some(batch) = batch else { break "stream ended"; };
+                                Self::trace_log_entries(&batch.data);
+                                if batch.resync { break "resync"; }
+                                match tokio::time::timeout(STREAM_CTRL_TIMEOUT, sub.grant_credit(1)).await {
+                                    Ok(Ok(())) => retries = 0,
+                                    Ok(Err(_)) => break "credit failed",
+                                    Err(_) => break "credit timeout",
+                                }
+                            }
+                        }
+                    };
+                    let _ = tokio::time::timeout(STREAM_CTRL_TIMEOUT, sub.cancel()).await;
+                    reason
+                }
+                Ok(Err(_)) => "subscribe failed",
+                Err(_) => "subscribe timeout",
+            };
+            if cancel.is_cancelled() || client.is_closed() {
+                return;
+            }
+            if retries == RETRIES {
+                tracing::warn!(epoch, reason, "Concord log.watch retries exhausted");
+                return;
+            }
+            let delay = Duration::from_millis(600 << retries);
+            retries += 1;
+            tokio::select! {
+                biased;
+                () = cancel.cancelled() => return,
+                () = tokio::time::sleep(delay) => {}
+            }
+        }
+    }
+
+    /// Only disconnect, session failure and application shutdown stop the file sink.
+    fn stop_log_watch(&self) {
         let mut guard = self.state.lock().unwrap_or_else(|e| e.into_inner());
         if let Some(prev) = guard.log_cancel.take() {
             prev.cancel();
@@ -2637,15 +2736,11 @@ impl TideController {
         self.shutting_down.store(true, Ordering::SeqCst);
         self.stop_traffic_watch();
         self.stop_log_watch();
+        self.stop_connection_watch();
         self.cancel_delay_test();
         self.cancel_in_flight();
 
-        {
-            let _proxy_guard = self.proxy_lock.lock().unwrap_or_else(|e| e.into_inner());
-            if let Err(err) = restore_system_proxy(&self.paths.proxy_backup_file) {
-                tracing::error!(%err, "failed to restore system proxy during shutdown");
-            }
-        }
+        let restore = self.release_proxy_locked_best_effort();
 
         if let Ok(mut guard) = self.sidecar.try_lock() {
             if let Some(sidecar) = guard.take() {
@@ -2657,7 +2752,7 @@ impl TideController {
             s.desired_running = false;
             s.sidecar_state = SidecarState::Down;
             s.engine_state = EngineRunState::Stopped;
-            s.proxy_state = ProxyOwnershipState::Released;
+            apply_proxy_restore(s, &restore, None);
             s.mixed_port = None;
         });
     }
@@ -2738,12 +2833,12 @@ impl TideController {
                 if self.is_shutting_down() || cancel.is_cancelled() {
                     return Err(AppError::Conflict("连接在提交代理前已取消".to_string()));
                 }
-                self.update_snapshot(|s| s.proxy_state = ProxyOwnershipState::Applying);
-                apply_system_proxy_with_guard(
+                apply_system_proxy_before_write(
                     &self.paths.proxy_backup_file,
                     port,
                     &session_id,
                     reject_external_manual_proxy,
+                    || self.update_snapshot(|s| s.proxy_state = ProxyOwnershipState::Applying),
                 )?;
                 {
                     let mut guard = self.state.lock().unwrap_or_else(|e| e.into_inner());
@@ -3009,7 +3104,7 @@ impl TideController {
             if applied_yaml.is_some() {
                 guard.snapshot.route_generation = guard.snapshot.route_generation.saturating_add(1);
             }
-            guard.snapshot.last_error = None;
+            clear_profile_error(&mut guard.snapshot);
         }
         Ok(self.snapshot())
     }
@@ -3046,14 +3141,14 @@ impl TideController {
                     if rec.id == ov_id {
                         ov_yaml.to_string()
                     } else {
-                        let yaml_path = self.profiles.yaml_path(&rec.id);
+                        let yaml_path = self.profiles.yaml_path(&rec.id)?;
                         if !yaml_path.is_file() {
                             continue;
                         }
                         std::fs::read_to_string(&yaml_path).map_err(AppError::Io)?
                     }
                 } else {
-                    let yaml_path = self.profiles.yaml_path(&rec.id);
+                    let yaml_path = self.profiles.yaml_path(&rec.id)?;
                     if !yaml_path.is_file() {
                         continue;
                     }
@@ -3082,7 +3177,7 @@ impl TideController {
                 if active.id == ov_id {
                     ov_yaml.to_string()
                 } else {
-                    let yaml_path = self.profiles.yaml_path(&active.id);
+                    let yaml_path = self.profiles.yaml_path(&active.id)?;
                     if !yaml_path.is_file() {
                         return Err(AppError::InvalidInput(
                             "当前启用订阅的配置文件缺失，请先刷新订阅".to_string(),
@@ -3091,7 +3186,7 @@ impl TideController {
                     std::fs::read_to_string(&yaml_path).map_err(AppError::Io)?
                 }
             } else {
-                let yaml_path = self.profiles.yaml_path(&active.id);
+                let yaml_path = self.profiles.yaml_path(&active.id)?;
                 if !yaml_path.is_file() {
                     return Err(AppError::InvalidInput(
                         "当前启用订阅的配置文件缺失，请先刷新订阅".to_string(),
@@ -3636,32 +3731,19 @@ impl TideController {
         self.stop_log_watch();
         self.stop_connection_watch();
         self.cancel_delay_test();
-        let mut message = cause.to_owned();
-        if matches!(
-            self.snapshot().proxy_state,
-            ProxyOwnershipState::Owned | ProxyOwnershipState::Applying
-        ) {
-            let _proxy = self.proxy_lock.lock().unwrap_or_else(|e| e.into_inner());
-            match restore_system_proxy(&self.paths.proxy_backup_file) {
-                Ok(RestoreOutcome::Restored) => {
-                    self.update_snapshot(|s| s.proxy_state = ProxyOwnershipState::Released);
-                    message.push_str("，已自动归还系统代理");
-                }
-                Ok(RestoreOutcome::OwnershipLost) => {
-                    self.update_snapshot(|s| s.proxy_state = ProxyOwnershipState::OwnershipLost);
-                    message.push_str("，系统代理已由外部修改");
-                }
-                Ok(_) => message.push_str("，恢复系统代理失败，缺少本机有效恢复记录"),
-                Err(err) => message.push_str(&format!("，恢复系统代理失败，已保留恢复记录: {err}")),
-            }
-        }
+        let restore =
+            proxy_unconfirmed(&self.snapshot()).then(|| self.release_proxy_locked_best_effort());
         self.drop_sidecar_locked().await;
         self.update_snapshot(|s| {
             s.desired_running = false;
             s.engine_state = EngineRunState::Error;
             s.mixed_port = None;
             s.route_generation = s.route_generation.saturating_add(1);
-            s.last_error = Some(message);
+            if let Some(result) = restore {
+                apply_proxy_restore(s, &result, Some(cause.to_owned()));
+            } else {
+                s.last_error = Some(cause.to_owned());
+            }
         });
         if let Some(app) = self.events.get() {
             crate::commands::emit_and_sync_state(app, &self.snapshot());
@@ -3685,19 +3767,13 @@ impl TideController {
         guard.snapshot.sidecar_state = SidecarState::Down;
     }
 
-    fn release_proxy_locked_best_effort(&self) {
+    fn release_proxy_locked_best_effort(&self) -> AppResult<RestoreOutcome> {
         let _proxy_guard = self.proxy_lock.lock().unwrap_or_else(|e| e.into_inner());
-        match restore_system_proxy(&self.paths.proxy_backup_file) {
-            Ok(RestoreOutcome::OwnershipLost) => {
-                self.update_snapshot(|s| s.proxy_state = ProxyOwnershipState::OwnershipLost);
-            }
-            Ok(_) => {
-                self.update_snapshot(|s| s.proxy_state = ProxyOwnershipState::Released);
-            }
-            Err(err) => {
-                tracing::error!(%err, "best-effort system proxy restore failed");
-            }
+        let result = restore_system_proxy(&self.paths.proxy_backup_file);
+        if let Err(err) = &result {
+            tracing::error!(%err, "best-effort system proxy restore failed");
         }
+        result
     }
 
     async fn apply_whole_and_verify_no_fallback(
@@ -3881,6 +3957,199 @@ mod tests {
     }
 
     #[tokio::test]
+    async fn disabling_last_pool_profile_preserves_missing_backup_and_blocks_reconnect() {
+        let (_tmp, c) = fixture();
+        let id = "p-1".to_owned();
+        std::fs::write(c.profiles.yaml_path(&id).unwrap(), "proxies: []\n").unwrap();
+        c.profiles
+            .update(|idx| {
+                idx.pool_mode = true;
+                idx.active_id = Some(id.clone());
+                idx.profiles.push(ProfileRecord {
+                    id: id.clone(),
+                    name: "Alpha".into(),
+                    url: None,
+                    host: None,
+                    updated_at: None,
+                    warning_count: 0,
+                    user_info: None,
+                    last_refresh_error: None,
+                    enabled_in_pool: true,
+                });
+            })
+            .unwrap();
+        c.update_snapshot(|s| {
+            s.engine_state = EngineRunState::Running;
+            s.proxy_state = ProxyOwnershipState::Owned;
+        });
+        let snap = c.set_profile_pool_enabled(id.clone(), false).await.unwrap();
+        assert_eq!(snap.engine_state, EngineRunState::Stopped);
+        assert_eq!(snap.proxy_state, ProxyOwnershipState::Owned);
+        assert!(snap.last_error.as_deref().unwrap().contains("缺少本机"));
+        assert!(!c.profiles.snapshot().find(&id).unwrap().enabled_in_pool);
+        c.set_profile_pool_enabled(id, true).await.unwrap();
+        assert!(
+            matches!(c.connect().await, Err(AppError::Conflict(msg)) if msg.contains("阻止重连"))
+        );
+        assert_eq!(c.snapshot().last_error, snap.last_error);
+        assert!(!c.paths.proxy_backup_file.exists());
+        c.shutdown_cleanup_blocking();
+        assert_eq!(c.snapshot().proxy_state, ProxyOwnershipState::Owned);
+        assert_eq!(c.snapshot().last_error, snap.last_error);
+    }
+
+    #[tokio::test]
+    async fn rollback_preserves_applying_and_both_errors() {
+        let (_tmp, c) = fixture();
+        let restore = c.release_proxy_locked_best_effort();
+        c.update_snapshot(|s| {
+            s.engine_state = EngineRunState::Error;
+            s.proxy_state = ProxyOwnershipState::Applying;
+            apply_proxy_restore(s, &restore, Some("连接失败".into()));
+        });
+        let error = c.snapshot().last_error.unwrap();
+        assert!(error.contains("连接失败") && error.contains("缺少本机"));
+        assert!(
+            matches!(c.connect().await, Err(AppError::Conflict(msg)) if msg.contains("阻止重连"))
+        );
+    }
+
+    #[tokio::test]
+    async fn disconnect_preserves_unconfirmed_ownership() {
+        let (_tmp, c) = fixture();
+        assert_eq!(
+            c.disconnect().await.unwrap().proxy_state,
+            ProxyOwnershipState::Released
+        );
+        c.update_snapshot(|s| s.proxy_state = ProxyOwnershipState::Owned);
+        let mut snap = c.disconnect().await.unwrap();
+        assert_eq!(snap.engine_state, EngineRunState::Stopped);
+        assert_eq!(snap.proxy_state, ProxyOwnershipState::Owned);
+        assert!(snap.last_error.as_deref().unwrap().contains("缺少本机"));
+        apply_disconnect_restore(&mut snap, RestoreOutcome::ForeignRecordSkipped);
+        assert_eq!(snap.proxy_state, ProxyOwnershipState::Owned);
+        assert!(snap
+            .last_error
+            .as_deref()
+            .unwrap()
+            .contains("其他用户或设备"));
+        apply_disconnect_restore(&mut snap, RestoreOutcome::OwnershipLost);
+        assert_eq!(snap.proxy_state, ProxyOwnershipState::OwnershipLost);
+        apply_disconnect_restore(&mut snap, RestoreOutcome::Restored);
+        assert_eq!(snap.proxy_state, ProxyOwnershipState::Released);
+        assert!(snap.last_error.is_none());
+    }
+
+    #[test]
+    fn connections_payload_includes_baseline_flag() {
+        for reset in [true, false] {
+            let event = ConnectionsSnapshotEvent {
+                watch_gen: 7,
+                total_count: 0,
+                truncated: false,
+                disconnected: false,
+                baseline_reset: reset,
+                connections: vec![],
+            };
+            assert_eq!(
+                serde_json::to_value(event).unwrap(),
+                serde_json::json!({
+                    "watchGen":7,"totalCount":0,"truncated":false,"disconnected":false,
+                    "baselineReset":reset,"connections":[]
+                })
+            );
+        }
+    }
+
+    #[test]
+    fn shutdown_cancels_all_streams() {
+        let (_tmp, c) = fixture();
+        let tokens = [
+            CancellationToken::new(),
+            CancellationToken::new(),
+            CancellationToken::new(),
+        ];
+        {
+            let mut state = c.state.lock().unwrap();
+            state.connection_cancel = Some(tokens[0].clone());
+            state.traffic_cancel = Some(tokens[1].clone());
+            state.log_cancel = Some(tokens[2].clone());
+        }
+        c.shutdown_cleanup_blocking();
+        assert!(tokens.iter().all(CancellationToken::is_cancelled));
+    }
+
+    #[tokio::test]
+    async fn stopping_log_watch_cancels_pending_open_without_waiting_for_rpc_timeout() {
+        use crate::domain::ipc::frame::read_frame;
+        let (host, mut peer) = tokio::io::duplex(4096);
+        let client = crate::domain::ipc::client::ConcordRpcClient::spawn(host);
+        let cancel = CancellationToken::new();
+        let task = tokio::spawn(TideController::run_file_log_watch(
+            client,
+            cancel.clone(),
+            1,
+        ));
+        tokio::time::timeout(Duration::from_secs(2), async {
+            let request: Value =
+                serde_json::from_slice(&read_frame(&mut peer, 4096).await.unwrap().unwrap())
+                    .unwrap();
+            cancel.cancel();
+            task.await.unwrap();
+            let notification: Value =
+                serde_json::from_slice(&read_frame(&mut peer, 4096).await.unwrap().unwrap())
+                    .unwrap();
+            assert_eq!(notification["method"], "$/cancel");
+            assert_eq!(notification["params"]["id"], request["id"]);
+        })
+        .await
+        .unwrap();
+    }
+
+    #[tokio::test]
+    async fn log_resync_reopens_stream_and_cancellation_stops_it() {
+        use crate::domain::ipc::frame::{read_frame, write_frame};
+        let (host, mut peer) = tokio::io::duplex(4096);
+        let client = crate::domain::ipc::client::ConcordRpcClient::spawn(host);
+        let cancel = CancellationToken::new();
+        let task = tokio::spawn(TideController::run_file_log_watch(
+            client,
+            cancel.clone(),
+            1,
+        ));
+        tokio::time::timeout(Duration::from_secs(4), async {
+            for id in 1..=2 {
+                let frame = read_frame(&mut peer, 4096).await.unwrap().unwrap();
+                let request: Value = serde_json::from_slice(&frame).unwrap();
+                assert_eq!(request["method"], "log.watch");
+                let reply = serde_json::json!({"id":request["id"],"result":{"sub":id}});
+                write_frame(&mut peer, reply.to_string().as_bytes(), 4096)
+                    .await
+                    .unwrap();
+                if id == 1 {
+                    write_frame(
+                        &mut peer,
+                        br#"{"method":"$/event","params":{"sub":1,"seq":1,"resync":true}}"#,
+                        4096,
+                    )
+                    .await
+                    .unwrap();
+                } else {
+                    cancel.cancel();
+                }
+                let frame = read_frame(&mut peer, 4096).await.unwrap().unwrap();
+                assert_eq!(
+                    serde_json::from_slice::<Value>(&frame).unwrap()["method"],
+                    "$/cancel"
+                );
+            }
+            task.await.unwrap();
+        })
+        .await
+        .unwrap();
+    }
+
+    #[tokio::test]
     async fn exit_obeys_epoch_and_lock_and_preserves_failed_recovery() {
         let (_tmp, c) = fixture();
         std::fs::write(&c.paths.proxy_backup_file, b"invalid").unwrap();
@@ -3937,7 +4206,11 @@ mod tests {
                 ];
             })
             .unwrap();
-        std::fs::write(c.profiles.yaml_path("p"), "proxies: [{name: Tokyo}]").unwrap();
+        std::fs::write(
+            c.profiles.yaml_path("p").unwrap(),
+            "proxies: [{name: Tokyo}]",
+        )
+        .unwrap();
         let (_, third) = c.begin_delay_test(None);
         c.switch_profile("p".into()).await.unwrap();
         assert!(third.is_cancelled());
@@ -3997,7 +4270,7 @@ mod tests {
             paths.profiles_index_file.clone(),
             paths.profiles_dir.clone(),
         ));
-        let yaml_path = profiles.yaml_path("p-1");
+        let yaml_path = profiles.yaml_path("p-1").unwrap();
         std::fs::write(&yaml_path, "proxies: []\n").unwrap();
         profiles
             .update(|idx| {

@@ -220,6 +220,22 @@ pub fn apply_system_proxy_with_guard(
     session_id: &str,
     reject_external_manual_proxy: bool,
 ) -> AppResult<ProxyRecoveryRecord> {
+    apply_system_proxy_before_write(
+        backup_path,
+        port,
+        session_id,
+        reject_external_manual_proxy,
+        || {},
+    )
+}
+
+pub(crate) fn apply_system_proxy_before_write(
+    backup_path: &Path,
+    port: u16,
+    session_id: &str,
+    reject_external_manual_proxy: bool,
+    before_write: impl FnOnce(),
+) -> AppResult<ProxyRecoveryRecord> {
     let owner_sid = current_user_sid()?;
     let machine_id = current_machine_id()?;
 
@@ -292,6 +308,7 @@ pub fn apply_system_proxy_with_guard(
         }
     }
 
+    before_write();
     write_system_proxy(&applied)?;
 
     record.phase = RecoveryPhase::Applied;
