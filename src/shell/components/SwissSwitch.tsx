@@ -3,9 +3,9 @@ type SwissSwitchBaseProps = {
   onToggle: () => void;
   disabled?: boolean;
   /**
-   * Checked track tone:
-   * - "accent" (default): uses `--brand-signal` track
-   * - "ink": uses `--swiss-ink` monochrome track
+   * Checked dot tone:
+   * - "accent" (default): uses `--brand-signal` dot
+   * - "ink": uses `--swiss-ink` monochrome dot
    */
   tone?: "accent" | "ink";
 };
@@ -17,7 +17,7 @@ export type SwissSwitchProps = SwissSwitchBaseProps &
   );
 
 /**
- * Accessible Swiss toggle switch (`role="switch"`) shared across Settings pages.
+ * Accessible Swiss editorial toggle switch (`ON ● / OFF ○`, `role="switch"`).
  * Requires either `ariaLabel` or `ariaLabelledBy` so assistive technologies always have a label.
  */
 export function SwissSwitch({
@@ -28,10 +28,8 @@ export function SwissSwitch({
   ariaLabelledBy,
   tone = "accent",
 }: SwissSwitchProps) {
-  const checkedTrack =
+  const checkedDot =
     tone === "accent" ? "bg-[var(--brand-signal)]" : "bg-[var(--swiss-ink)]";
-  const thumbColor =
-    tone === "accent" ? "bg-[var(--swiss-accent-ink)]" : "bg-[var(--swiss-bg)]";
 
   return (
     <button
@@ -42,13 +40,22 @@ export function SwissSwitch({
       aria-labelledby={ariaLabelledBy}
       disabled={disabled}
       onClick={onToggle}
-      className={`w-10 h-5 rounded-full p-0.5 transition-[background-color,filter] shrink-0 cursor-pointer hover:brightness-110 disabled:opacity-40 disabled:cursor-not-allowed focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-[var(--swiss-focus-ring)] ${
-        checked ? checkedTrack : "bg-[var(--swiss-rule-strong)]/50"
-      }`}
+      className="shrink-0 inline-flex items-center gap-2 font-mono text-[10.5px] tracking-[0.16em] uppercase transition-colors cursor-pointer disabled:opacity-35 disabled:cursor-not-allowed focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-[var(--swiss-focus-ring)] rounded-[2px]"
     >
-      <div
-        className={`w-4 h-4 rounded-full ${thumbColor} transition-transform duration-150 ${
-          checked ? "translate-x-5" : "translate-x-0"
+      <span
+        className={
+          checked
+            ? "text-[var(--swiss-ink)] font-medium"
+            : "text-[var(--swiss-ink-muted)] hover:text-[var(--swiss-ink-secondary)]"
+        }
+      >
+        {checked ? "ON" : "OFF"}
+      </span>
+      <span
+        className={`w-2 h-2 rounded-full transition-colors ${
+          checked
+            ? checkedDot
+            : "border border-[var(--swiss-ink-muted)] bg-transparent"
         }`}
       />
     </button>

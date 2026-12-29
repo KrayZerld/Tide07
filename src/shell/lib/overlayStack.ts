@@ -8,6 +8,7 @@ interface OverlayEntry {
 }
 
 const overlayEntries: OverlayEntry[] = [];
+const overlayEmptyListeners = new Set<() => void>();
 let overlayLayerSeq = 0;
 let returnFocusTarget: HTMLElement | null = null;
 let lastOutsideFocusTargetRef: WeakRef<HTMLElement> | null = null;
@@ -114,6 +115,11 @@ export function popOverlay(id: symbol, closedContainer: HTMLElement | null = nul
   overlayLayerSeq = 0;
   const restoreToken = ++pendingFocusRestoreToken;
   queueMicrotask(() => {
+    if (overlayEntries.length === 0) {
+      for (const listener of overlayEmptyListeners) {
+        listener();
+      }
+    }
     if (restoreToken !== pendingFocusRestoreToken || overlayEntries.length > 0) {
       return;
     }
@@ -141,9 +147,17 @@ export function getOverlayCount(): number {
   return overlayEntries.length;
 }
 
+export function subscribeOverlayEmpty(listener: () => void): () => void {
+  overlayEmptyListeners.add(listener);
+  return () => {
+    overlayEmptyListeners.delete(listener);
+  };
+}
+
 /** Test-only reset helper to isolate overlay stack state between test cases. */
 export function resetOverlayStackForTest(): void {
   overlayEntries.length = 0;
+  overlayEmptyListeners.clear();
   overlayLayerSeq = 0;
   returnFocusTarget = null;
   lastOutsideFocusTargetRef = null;

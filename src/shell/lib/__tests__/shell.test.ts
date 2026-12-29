@@ -30,6 +30,7 @@ import {
   popOverlay,
   pushOverlay,
   resetOverlayStackForTest,
+  subscribeOverlayEmpty,
 } from "../overlayStack";
 import { TauriCommandError, formatError } from "../tauriRuntime";
 import {
@@ -391,6 +392,35 @@ describe("shell/overlayStack", () => {
       popOverlay(modalAId, modalA as unknown as HTMLElement);
       await Promise.resolve();
       expect(outsideInput.focusCount).toBe(1);
+    });
+  });
+
+  it("notifies subscribeOverlayEmpty listeners only when the last overlay closes", async () => {
+    await withFakeDom(async () => {
+      let emptyCount = 0;
+      const unsubscribe = subscribeOverlayEmpty(() => {
+        emptyCount += 1;
+      });
+
+      const firstId = Symbol("first");
+      const secondId = Symbol("second");
+      pushOverlay(firstId);
+      pushOverlay(secondId);
+
+      popOverlay(secondId);
+      await Promise.resolve();
+      expect(emptyCount).toBe(0);
+
+      popOverlay(firstId);
+      await Promise.resolve();
+      expect(emptyCount).toBe(1);
+
+      unsubscribe();
+      const thirdId = Symbol("third");
+      pushOverlay(thirdId);
+      popOverlay(thirdId);
+      await Promise.resolve();
+      expect(emptyCount).toBe(1);
     });
   });
 });

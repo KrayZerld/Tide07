@@ -73,6 +73,7 @@ export {
   isTopOverlay,
   popOverlay,
   pushOverlay,
+  subscribeOverlayEmpty,
 } from "./lib/overlayStack";
 export {
   TauriCommandError,
