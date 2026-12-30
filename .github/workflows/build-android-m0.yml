@@ -1,0 +1,177 @@
+name: Build Android M0 Probe
+
+on:
+  workflow_dispatch:
+    inputs:
+      concord_run_id:
+        description: "Optional Build Concord Android workflow run ID (defaults to latest successful run)"
+        type: string
+        required: false
+        default: ""
+
+concurrency:
+  group: build-android-m0-${{ github.ref }}
+  cancel-in-progress: false
+
+permissions:
+  contents: read
+  actions: read
+
+env:
+  CARGO_TERM_COLOR: always
+  ANDROID_NDK_VERSION: "28.2.13676358"
+  ANDROID_API_LEVEL: "24"
+
+jobs:
+  build-m0-apk:
+    name: Build M0 Probe APK (arm64-v8a)
+    runs-on: ubuntu-latest
+    timeout-minutes: 45
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v4
+        with:
+          persist-credentials: false
+
+      - name: Download prebuilt libconcord.so (arm64-v8a) from M2 workflow
+        env:
+          GH_TOKEN: ${{ github.token }}
+          INPUT_RUN_ID: ${{ inputs.concord_run_id }}
+        run: |
+          set -euo pipefail
+          run_id="$INPUT_RUN_ID"
+          if [ -z "$run_id" ]; then
+            run_id=$(gh run list \
+              --repo "${{ github.repository }}" \
+              --workflow "build-concord-android.yml" \
+              --status success \
+              --limit 1 \
+              --json databaseId \
+              --jq '.[0].databaseId')
+          fi
+          if [ -z "$run_id" ] || [ "$run_id" = "null" ]; then
+            echo "::error::No successful Build Concord Android run found. Run M2 workflow first."
+            exit 1
+          fi
+          echo "Using Build Concord Android run_id=$run_id"
+          mkdir -p "$RUNNER_TEMP/concord-arm64"
+          gh run download "$run_id" \
+            --repo "${{ github.repository }}" \
+            --pattern "concord-android-arm64-v8a-*" \
+            --dir "$RUNNER_TEMP/concord-arm64"
+
+          so_path=$(find "$RUNNER_TEMP/concord-arm64" -name "libconcord.so" | head -n 1)
+          if [ -z "$so_path" ] || [ ! -f "$so_path" ]; then
+            echo "::error::libconcord.so not found in downloaded artifact"
+            exit 1
+          fi
+          concord_dir=$(dirname "$so_path")
+          (cd "$concord_dir" && sha256sum -c SHA256SUMS.txt)
+          echo "CONCORD_ANDROID_LIB_DIR=$concord_dir" >> "$GITHUB_ENV"
+
+      - name: Setup Rust toolchain (aarch64-linux-android)
+        uses: dtolnay/rust-toolchain@stable
+        with:
+          targets: aarch64-linux-android
+
+      - name: Setup Rust cache
+        uses: Swatinem/rust-cache@v2
+        with:
+          key: android-m0-jni-arm64
+
+      - name: Install pinned Android NDK
+        run: |
+          set -euo pipefail
+          "$ANDROID_SDK_ROOT/cmdline-tools/latest/bin/sdkmanager" --install "ndk;$ANDROID_NDK_VERSION" > /dev/null
+          ndk="$ANDROID_SDK_ROOT/ndk/$ANDROID_NDK_VERSION"
+          host=$(ls -d "$ndk"/toolchains/llvm/prebuilt/*/)
+          clang="${host}bin/aarch64-linux-android${ANDROID_API_LEVEL}-clang"
+          {
+            echo "ANDROID_NDK_HOME=$ndk"
+            echo "NDK_LLVM_BIN=${host}bin"
+            echo "CC_aarch64_linux_android=$clang"
+            echo "CXX_aarch64_linux_android=$clang++"
+            echo "AR_aarch64_linux_android=${host}bin/llvm-ar"
+            echo "CARGO_TARGET_AARCH64_LINUX_ANDROID_LINKER=$clang"
+          } >> "$GITHUB_ENV"
+
+      - name: Build libtide07_android.so (arm64-v8a)
+        run: |
+          cargo build --release --locked -p tide07-android-jni --target aarch64-linux-android
+
+      - name: Verify libtide07_android.so DT_NEEDED and 16 KB alignment
+        run: |
+          set -euo pipefail
+          so="target/aarch64-linux-android/release/libtide07_android.so"
+          llvm_readelf="$NDK_LLVM_BIN/llvm-readelf"
+
+          echo "=== DT_NEEDED ==="
+          needed=$("$llvm_readelf" -d "$so" | grep '(NEEDED)' || true)
+          echo "$needed"
+          if ! grep -q 'libconcord.so' <<< "$needed"; then
+            echo "::error::libtide07_android.so does not declare DT_NEEDED libconcord.so"
+            exit 1
+          fi
+
+          echo "=== 16 KB PT_LOAD alignment ==="
+          load_report=$("$llvm_readelf" -lW "$so" | awk '$1 == "LOAD" { print $NF }')
+          echo "$load_report"
+          while IFS= read -r align_hex; do
+            align_dec=$((align_hex))
+            if [ "$align_dec" -lt 16384 ]; then
+              echo "::error::PT_LOAD alignment $align_hex ($align_dec bytes) < 16384"
+              exit 1
+            fi
+          done <<< "$load_report"
+
+      - name: Stage native libraries into android jniLibs
+        run: |
+          mkdir -p android/app/src/main/jniLibs/arm64-v8a
+          cp "$CONCORD_ANDROID_LIB_DIR/libconcord.so" android/app/src/main/jniLibs/arm64-v8a/libconcord.so
+          cp target/aarch64-linux-android/release/libtide07_android.so android/app/src/main/jniLibs/arm64-v8a/libtide07_android.so
+          ls -lh android/app/src/main/jniLibs/arm64-v8a/
+
+      - name: Setup JDK 17
+        uses: actions/setup-java@v4
+        with:
+          distribution: temurin
+          java-version: "17"
+
+      - name: Setup Gradle 8.10.2
+        uses: gradle/actions/setup-gradle@v4
+        with:
+          gradle-version: "8.10.2"
+
+      - name: Assemble Android M0 Debug APK
+        working-directory: android
+        run: |
+          gradle :app:assembleDebug --no-daemon --stacktrace
+
+      - name: Verify APK 16 KB zipalign and package artifact
+        run: |
+          set -euo pipefail
+          apk="android/app/build/outputs/apk/debug/app-debug.apk"
+          if [ ! -f "$apk" ]; then
+            echo "::error::Expected APK not found at $apk"
+            exit 1
+          fi
+
+          zipalign_bin=$(ls -d "$ANDROID_SDK_ROOT"/build-tools/*/zipalign | sort -V | tail -n 1)
+          "$zipalign_bin" -c -P 16 -v 4 "$apk" > /dev/null
+          echo "[OK] APK passed 16 KB zipalign verification"
+
+          mkdir -p out-m0-apk
+          cp "$apk" out-m0-apk/tide07-m0-probe-arm64-debug.apk
+          (
+            cd out-m0-apk
+            sha256sum tide07-m0-probe-arm64-debug.apk > SHA256SUMS.txt
+          )
+          cat out-m0-apk/SHA256SUMS.txt
+
+      - name: Upload M0 Probe APK artifact
+        uses: actions/upload-artifact@v4
+        with:
+          name: tide07-m0-probe-arm64-debug-apk
+          path: out-m0-apk/**
+          retention-days: 14
+          if-no-files-found: error

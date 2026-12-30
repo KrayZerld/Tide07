@@ -4119,6 +4119,14 @@ dependencies = [
 ]
 
 [[package]]
+name = "tide07-android-jni"
+version = "0.1.0"
+dependencies = [
+ "jni",
+ "serde_json",
+]
+
+[[package]]
 name = "time"
 version = "0.3.55"
 source = "registry+https://github.com/rust-lang/crates.io-index"

@@ -3,6 +3,11 @@ dist
 /target
 src-tauri/target
 src-tauri/gen/schemas
+android/.gradle
+android/build
+android/app/build
+android/local.properties
+android/app/src/main/jniLibs
 release
 tmp_icons
 .DS_Store
