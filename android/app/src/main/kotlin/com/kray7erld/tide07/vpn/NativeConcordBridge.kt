@@ -25,4 +25,7 @@ object NativeConcordBridge {
 
     @JvmStatic
     external fun nativeGetStats(): String
+
+    @JvmStatic
+    external fun nativeDispatch(commandJson: String): String
 }

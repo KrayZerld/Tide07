@@ -3,14 +3,21 @@ name = "tide07-android-jni"
 version = "0.1.0"
 edition = "2021"
 license = "GPL-3.0-or-later"
-description = "Thin Rust JNI bridge between Android TideVpnService and libconcord.so"
+description = "Thin Rust JNI bridge connecting Android TideVpnService, tide07-core, and libconcord.so"
 
 [lib]
 name = "tide07_android"
 crate-type = ["cdylib", "rlib"]
 
 [dependencies]
+serde = { version = "1", features = ["derive"] }
 serde_json = "1"
+tide07-core = { path = "../tide07-core" }
+tokio = { version = "1", features = ["rt-multi-thread", "sync", "time"] }
+tokio-util = { version = "0.7", features = ["rt"] }
 
 [target.'cfg(target_os = "android")'.dependencies]
 jni = "0.21"
+
+[dev-dependencies]
+tempfile = "3"

@@ -4124,7 +4124,12 @@ name = "tide07-android-jni"
 version = "0.1.0"
 dependencies = [
  "jni",
+ "serde",
  "serde_json",
+ "tempfile",
+ "tide07-core",
+ "tokio",
+ "tokio-util",
 ]
 
 [[package]]

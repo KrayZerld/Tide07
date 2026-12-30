@@ -2,6 +2,7 @@
 //!
 //! Connects Kotlin `TideVpnService` to prebuilt `libconcord.so` via its 6-symbol C ABI.
 
+pub mod android_core;
 pub mod concord_ffi;
 pub mod rpc;
 
@@ -600,6 +601,28 @@ mod android_jni {
         _class: JClass,
     ) -> jstring {
         return_jstring(&mut env, probe_stats_json())
+    }
+
+    #[no_mangle]
+    pub extern "system" fn Java_com_kray7erld_tide07_vpn_NativeConcordBridge_nativeDispatch(
+        mut env: JNIEnv,
+        _class: JClass,
+        command_json: JString,
+    ) -> jstring {
+        let out = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+            let raw: String = env
+                .get_string(&command_json)
+                .map_err(|e| format!("invalid commandJson: {e}"))?
+                .into();
+            Ok::<_, String>(crate::android_core::dispatch_command(&raw))
+        }))
+        .unwrap_or_else(|_| Err("panic inside nativeDispatch".to_string()));
+
+        let text = match out {
+            Ok(resp) => resp,
+            Err(err) => err_json(err),
+        };
+        return_jstring(&mut env, text)
     }
 }
 

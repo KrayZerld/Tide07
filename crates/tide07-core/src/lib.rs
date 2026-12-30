@@ -10,4 +10,5 @@ pub mod platform;
 pub mod portable;
 pub mod profiles;
 pub mod ruleset;
+pub mod settings;
 pub mod subscription;

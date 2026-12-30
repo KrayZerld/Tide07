@@ -258,6 +258,14 @@ pub fn sync_builtin_ruleset(path: &Path) -> AppResult<bool> {
 }
 
 /// Host-managed connection enhancements, IPv6 toggle, and personal routing overrides.
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub enum TargetPlatform {
+    #[default]
+    WindowsSystemProxy,
+    AndroidTun,
+}
+
 #[derive(Debug, Clone, Default, PartialEq, Eq)]
 pub struct NetworkTuning {
     pub ipv6_enabled: bool,
@@ -1350,6 +1358,125 @@ fn compile_ordered_personal_rules(
 /// Applies silent connection enhancements, IPv6 preference, and personal routing
 /// rules to a single-profile (non-pool) admitted Clash YAML without clobbering
 /// the subscription's own DNS/groups/rules.
+/// Platform-aware wrapper over `compose_pool_yaml_with_ruleset`.
+///
+/// On `TargetPlatform::AndroidTun`, filters out Windows `PROCESS-NAME` rules (including
+/// compound `AND`/`OR`/`NOT` rules referencing `.exe` process names) and compiles DNS for
+/// Android userspace TUN (`fake-ip` + domestic DoH + `proxy-server-nameserver`).
+pub fn compose_pool_yaml_for_platform(
+    sources: &[PoolSource],
+    preferred_base_profile_id: Option<&str>,
+    preset: RulesetPreset,
+    base_rules: Option<&[String]>,
+    tuning: &NetworkTuning,
+    platform: TargetPlatform,
+) -> AppResult<ComposedPool> {
+    let mut composed = compose_pool_yaml_with_ruleset(
+        sources,
+        preferred_base_profile_id,
+        preset,
+        base_rules,
+        tuning,
+    )?;
+    if platform == TargetPlatform::AndroidTun {
+        composed.yaml = adapt_yaml_for_android_tun(&composed.yaml, tuning.ipv6_enabled)?;
+    }
+    Ok(composed)
+}
+
+/// Platform-aware wrapper over `apply_single_profile_tuning`.
+pub fn apply_single_profile_tuning_for_platform(
+    raw_yaml: &str,
+    tuning: &NetworkTuning,
+    platform: TargetPlatform,
+) -> AppResult<String> {
+    let tuned = apply_single_profile_tuning(raw_yaml, tuning)?;
+    if platform == TargetPlatform::AndroidTun {
+        adapt_yaml_for_android_tun(&tuned, tuning.ipv6_enabled)
+    } else {
+        Ok(tuned)
+    }
+}
+
+fn rule_contains_windows_process_condition(rule: &str) -> bool {
+    let upper = rule.to_ascii_uppercase();
+    upper.contains("PROCESS-NAME,") && upper.contains(".EXE")
+}
+
+/// Adapts a compiled Clash/Concord YAML document for Android TUN execution:
+/// 1. Drops rules referencing Windows `.exe` process names (including compound `AND` rules).
+/// 2. Configures DNS with `fake-ip` (`198.18.0.1/16`) + domestic DoH + `proxy-server-nameserver`.
+pub fn adapt_yaml_for_android_tun(raw_yaml: &str, ipv6_enabled: bool) -> AppResult<String> {
+    let mut docs = YamlLoader::load_from_str(raw_yaml)
+        .map_err(|err| AppError::InvalidInput(format!("解析 Android 规则配置失败: {err}")))?;
+    let Some(mut doc) = docs.drain(..).next() else {
+        return Err(AppError::InvalidInput("配置 YAML 内容为空".to_string()));
+    };
+    let Yaml::Hash(map) = &mut doc else {
+        return Err(AppError::InvalidInput(
+            "配置顶层必须是 YAML 映射对象".to_string(),
+        ));
+    };
+
+    // 1. Filter out Windows-specific PROCESS-NAME (*.exe) rules.
+    if let Some(Yaml::Array(rules)) = map.get_mut(&Yaml::String("rules".to_string())) {
+        rules.retain(|item| match item.as_str() {
+            Some(r) => !rule_contains_windows_process_condition(r),
+            None => true,
+        });
+    }
+
+    // 2. Configure Android TUN-compatible DNS (`fake-ip` + domestic DoH).
+    let mut dns = match map.get(&Yaml::String("dns".to_string())) {
+        Some(Yaml::Hash(existing)) => existing.clone(),
+        _ => Hash::new(),
+    };
+    dns.insert(Yaml::String("enable".to_string()), Yaml::Boolean(true));
+    dns.insert(
+        Yaml::String("ipv6".to_string()),
+        Yaml::Boolean(ipv6_enabled),
+    );
+    dns.insert(
+        Yaml::String("listen".to_string()),
+        Yaml::String("127.0.0.1:0".to_string()),
+    );
+    dns.insert(
+        Yaml::String("enhanced-mode".to_string()),
+        Yaml::String("fake-ip".to_string()),
+    );
+    dns.insert(
+        Yaml::String("fake-ip-range".to_string()),
+        Yaml::String("198.18.0.1/16".to_string()),
+    );
+    if !dns.contains_key(&Yaml::String("default-nameserver".to_string())) {
+        dns.insert(
+            Yaml::String("default-nameserver".to_string()),
+            Yaml::Array(vec![
+                Yaml::String("223.5.5.5".to_string()),
+                Yaml::String("119.29.29.29".to_string()),
+            ]),
+        );
+    }
+    if !dns.contains_key(&Yaml::String("nameserver".to_string())) {
+        dns.insert(
+            Yaml::String("nameserver".to_string()),
+            Yaml::Array(vec![
+                Yaml::String("https://dns.alidns.com/dns-query".to_string()),
+                Yaml::String("https://doh.pub/dns-query".to_string()),
+            ]),
+        );
+    }
+    ensure_dns_enhancements(&mut dns, ipv6_enabled);
+    map.insert(Yaml::String("dns".to_string()), Yaml::Hash(dns));
+
+    let mut out = String::new();
+    let mut emitter = YamlEmitter::new(&mut out);
+    emitter
+        .dump(&doc)
+        .map_err(|err| AppError::Internal(format!("序列化 Android 配置失败: {err}")))?;
+    Ok(out)
+}
+
 pub fn apply_single_profile_tuning(raw_yaml: &str, tuning: &NetworkTuning) -> AppResult<String> {
     let mut docs = YamlLoader::load_from_str(raw_yaml)
         .map_err(|err| AppError::InvalidInput(format!("解析单订阅配置失败: {err}")))?;
@@ -2317,5 +2444,37 @@ rules:
         fs::write(&path, b"not: [valid").unwrap();
         assert!(sync_builtin_ruleset(&path).unwrap());
         assert_eq!(load_effective_ruleset(&path).revision, embedded.revision);
+    }
+
+    #[test]
+    fn android_tun_platform_drops_windows_process_rules_and_enables_fake_ip_dns() {
+        let sample_sub = r#"
+proxies:
+  - name: "🇭🇰 HK 01"
+    type: ss
+    server: 1.2.3.4
+    port: 443
+    cipher: aes-128-gcm
+    password: secret
+"#;
+        let composed = compose_pool_yaml_for_platform(
+            &[PoolSource {
+                id: "p1".to_string(),
+                name: "Demo".to_string(),
+                admitted_yaml: sample_sub.to_string(),
+            }],
+            Some("p1"),
+            RulesetPreset::BuiltinV1,
+            None,
+            &NetworkTuning::default(),
+            TargetPlatform::AndroidTun,
+        )
+        .unwrap();
+
+        assert!(!composed.yaml.contains("steam.exe"));
+        assert!(!composed.yaml.contains("steamwebhelper.exe"));
+        assert!(composed.yaml.contains("enhanced-mode: fake-ip"));
+        assert!(composed.yaml.contains("198.18.0.1/16"));
+        assert!(composed.yaml.contains("MATCH,PROXY"));
     }
 }
