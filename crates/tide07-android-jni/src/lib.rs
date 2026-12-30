@@ -77,6 +77,18 @@ unsafe extern "C" fn deliver_callback(context: *mut c_void, data: *const u8, len
     let result = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
         // SAFETY: `context` is an `Arc::into_raw` pointer of `SessionBox`, alive until `release_callback`.
         let inbox = unsafe { &*context.cast::<SessionBox>() };
+        if len > tide07_core::ipc::frame::DEFAULT_HOST_MAX_REPLY_BYTES {
+            inbox
+                .pending
+                .lock()
+                .unwrap_or_else(|e| e.into_inner())
+                .clear();
+            let _ = session_slot()
+                .lock()
+                .unwrap_or_else(|e| e.into_inner())
+                .take();
+            return false;
+        }
         let slice = if len == 0 || data.is_null() {
             &[]
         } else {
@@ -168,7 +180,10 @@ pub fn call_rpc(method: &str, params: Value) -> Result<Value, String> {
             if let Some(err) = reply.get("error") {
                 Err(format!("RPC {method} error: {err}"))
             } else {
-                Ok(reply.get("result").cloned().unwrap_or(Value::Null))
+                reply
+                    .get("result")
+                    .cloned()
+                    .ok_or_else(|| format!("RPC {method}: missing result"))
             }
         }
         Err(err) => {
@@ -211,9 +226,39 @@ pub fn probe_stats_json() -> String {
     .to_string()
 }
 
+#[cfg(any(target_os = "android", test))]
+fn stop_report(
+    mut rpc: impl FnMut(&str) -> Result<Value, String>,
+    clear_host: impl FnOnce() -> i32,
+) -> Value {
+    let mut errors = Vec::new();
+    let mut stop = |method: &str| {
+        std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| rpc(method)))
+            .unwrap_or_else(|_| Err("panic".into()))
+            .unwrap_or_else(|err| {
+                errors.push(format!("{method}: {err}"));
+                Value::Null
+            })
+    };
+    let tun = stop("tun.stop");
+    let engine = stop("engine.stop");
+    let host = clear_host();
+    if host != 0 {
+        errors.push(format!("concord_set_platform_host(null): {host}"));
+    }
+    let mut report = json!({"ok": errors.is_empty(), "data": {
+        "tunStop": tun, "engineStop": engine, "hostClear": host
+    }});
+    if !errors.is_empty() {
+        report["error"] = Value::String(errors.join("; "));
+    }
+    report
+}
+
 #[cfg(target_os = "android")]
 mod android_jni {
     use std::ffi::{c_char, c_void, CStr};
+    use std::os::fd::{FromRawFd, IntoRawFd, OwnedFd};
     use std::sync::OnceLock;
 
     use jni::objects::{GlobalRef, JClass, JObject, JString, JValue};
@@ -246,6 +291,19 @@ mod android_jni {
         });
     }
 
+    // Daemon threads stay attached between callbacks. Pop even on a JNI error,
+    // and clear any pending exception before the next callback on this thread.
+    fn host_frame<T>(
+        env: &mut JNIEnv,
+        fallback: T,
+        f: impl FnOnce(&mut JNIEnv) -> jni::errors::Result<T>,
+    ) -> T {
+        env.with_local_frame(16, f).unwrap_or_else(|_| {
+            let _ = env.exception_clear();
+            fallback
+        })
+    }
+
     unsafe extern "C" fn host_protect(context: *mut c_void, fd: i32) -> bool {
         PROTECT_CALLS.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
         if context.is_null() {
@@ -261,18 +319,15 @@ mod android_jni {
             };
             // SAFETY: `context` is an owned `Box<VpnHostContext>` alive until `host_release`.
             let host = unsafe { &*context.cast::<VpnHostContext>() };
-            match env.call_method(
-                host.service_ref.as_obj(),
-                "protectFromNative",
-                "(I)Z",
-                &[JValue::Int(fd)],
-            ) {
-                Ok(val) => val.z().unwrap_or(false),
-                Err(_) => {
-                    let _ = env.exception_clear();
-                    false
-                }
-            }
+            host_frame(&mut env, false, |env| {
+                env.call_method(
+                    host.service_ref.as_obj(),
+                    "protectFromNative",
+                    "(I)Z",
+                    &[JValue::Int(fd)],
+                )?
+                .z()
+            })
         }))
         .unwrap_or(false);
 
@@ -308,30 +363,23 @@ mod android_jni {
             let Ok(dst_str) = unsafe { CStr::from_ptr(target) }.to_str() else {
                 return -1;
             };
-            let Ok(j_src) = env.new_string(src_str) else {
-                return -1;
-            };
-            let Ok(j_dst) = env.new_string(dst_str) else {
-                return -1;
-            };
-            // SAFETY: `context` is valid until `host_release`.
-            let host = unsafe { &*context.cast::<VpnHostContext>() };
-            match env.call_method(
-                host.service_ref.as_obj(),
-                "resolveUidFromNative",
-                "(ILjava/lang/String;Ljava/lang/String;)I",
-                &[
-                    JValue::Int(protocol),
-                    JValue::Object(&j_src),
-                    JValue::Object(&j_dst),
-                ],
-            ) {
-                Ok(val) => val.i().unwrap_or(-1),
-                Err(_) => {
-                    let _ = env.exception_clear();
-                    -1
-                }
-            }
+            host_frame(&mut env, -1, |env| {
+                let j_src = env.new_string(src_str)?;
+                let j_dst = env.new_string(dst_str)?;
+                // SAFETY: context is valid until host_release.
+                let host = unsafe { &*context.cast::<VpnHostContext>() };
+                env.call_method(
+                    host.service_ref.as_obj(),
+                    "resolveUidFromNative",
+                    "(ILjava/lang/String;Ljava/lang/String;)I",
+                    &[
+                        JValue::Int(protocol),
+                        JValue::Object(&j_src),
+                        JValue::Object(&j_dst),
+                    ],
+                )?
+                .i()
+            })
         }))
         .unwrap_or(-1)
     }
@@ -354,33 +402,29 @@ mod android_jni {
             };
             // SAFETY: `context` is valid until `host_release`.
             let host = unsafe { &*context.cast::<VpnHostContext>() };
-            let Ok(val) = env.call_method(
-                host.service_ref.as_obj(),
-                "resolvePackageFromNative",
-                "(I)Ljava/lang/String;",
-                &[JValue::Int(uid)],
-            ) else {
-                let _ = env.exception_clear();
-                return 0;
-            };
-            let Ok(obj) = val.l() else {
-                return 0;
-            };
-            if obj.is_null() {
-                return 0;
-            }
-            let jstr = JString::from(obj);
-            let Ok(rust_str) = env.get_string(&jstr) else {
-                return 0;
-            };
-            let bytes = rust_str.to_bytes();
-            if !buffer.is_null() && bytes.len() <= capacity {
-                // SAFETY: caller provides `capacity` writable bytes in `buffer`.
-                unsafe {
-                    std::ptr::copy_nonoverlapping(bytes.as_ptr(), buffer, bytes.len());
+            host_frame(&mut env, 0, |env| {
+                let obj = env
+                    .call_method(
+                        host.service_ref.as_obj(),
+                        "resolvePackageFromNative",
+                        "(I)Ljava/lang/String;",
+                        &[JValue::Int(uid)],
+                    )?
+                    .l()?;
+                if obj.is_null() {
+                    return Ok(0);
                 }
-            }
-            bytes.len()
+                let jstr = JString::from(obj);
+                let rust_str = env.get_string(&jstr)?;
+                let bytes = rust_str.to_bytes();
+                if !buffer.is_null() && bytes.len() <= capacity {
+                    // SAFETY: caller provides `capacity` writable bytes in `buffer`.
+                    unsafe {
+                        std::ptr::copy_nonoverlapping(bytes.as_ptr(), buffer, bytes.len());
+                    }
+                }
+                Ok(bytes.len())
+            })
         }))
         .unwrap_or(0)
     }
@@ -535,6 +579,11 @@ mod android_jni {
         dns_ip: JString,
     ) -> jstring {
         let out = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+            if tun_fd < 0 {
+                return Err(format!("invalid TUN fd: {tun_fd}"));
+            }
+            // SAFETY: Kotlin transfers a unique descriptor via detachFd().
+            let owned_fd = unsafe { OwnedFd::from_raw_fd(tun_fd) };
             let cidr: String = env
                 .get_string(&ipv4_cidr)
                 .map_err(|e| format!("invalid ipv4Cidr: {e}"))?
@@ -546,7 +595,7 @@ mod android_jni {
 
             let _ = call_rpc("engine.start", json!({}))?;
             // SAFETY: `tun_fd` was detached from Android `ParcelFileDescriptor`; ownership transfers to Concord.
-            let handle = unsafe { concord_adopt_fd(tun_fd) };
+            let handle = unsafe { concord_adopt_fd(owned_fd.into_raw_fd()) };
             if handle == 0 {
                 return Err("concord_adopt_fd returned 0".to_string());
             }
@@ -576,23 +625,15 @@ mod android_jni {
         _class: JClass,
     ) -> jstring {
         let out = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
-            let tun_stop = call_rpc("tun.stop", json!({})).ok();
-            let engine_stop = call_rpc("engine.stop", json!({})).ok();
-            // SAFETY: clears platform host callbacks.
-            let host_clear = unsafe { concord_set_platform_host(std::ptr::null()) };
-            Ok::<_, String>(json!({
-                "tunStop": tun_stop,
-                "engineStop": engine_stop,
-                "hostClear": host_clear
-            }))
+            super::stop_report(
+                |method| call_rpc(method, json!({})),
+                // SAFETY: null removes the current host after in-flight callbacks finish.
+                || unsafe { concord_set_platform_host(std::ptr::null()) },
+            )
+            .to_string()
         }))
-        .unwrap_or_else(|_| Err("panic inside nativeStopTun".to_string()));
-
-        let text = match out {
-            Ok(v) => ok_json(v),
-            Err(e) => err_json(e),
-        };
-        return_jstring(&mut env, text)
+        .unwrap_or_else(|_| err_json("panic inside nativeStopTun"));
+        return_jstring(&mut env, out)
     }
 
     #[no_mangle]
@@ -629,6 +670,20 @@ mod android_jni {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn stop_attempts_all_steps_and_reports_each_failure() {
+        let report = stop_report(|_| Err("timeout".into()), || -1);
+        assert_eq!(report["ok"], false);
+        let error = report["error"].as_str().unwrap();
+        for step in ["tun.stop", "engine.stop", "concord_set_platform_host"] {
+            assert!(error.contains(step));
+        }
+        let partial = stop_report(|method| Ok(json!(method)), || -1);
+        assert_eq!(partial["ok"], false);
+        assert_eq!(partial["data"]["engineStop"], "engine.stop");
+        assert_eq!(stop_report(|_| Ok(Value::Null), || 0)["ok"], true);
+    }
 
     #[test]
     fn stats_json_is_valid_and_reports_defaults() {

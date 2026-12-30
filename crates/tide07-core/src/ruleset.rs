@@ -738,6 +738,29 @@ pub fn compose_pool_yaml_with_ruleset(
     base_rules: Option<&[String]>,
     tuning: &NetworkTuning,
 ) -> AppResult<ComposedPool> {
+    compose_pool_yaml_for_platform(
+        sources,
+        preferred_base_profile_id,
+        preset,
+        base_rules,
+        tuning,
+        TargetPlatform::WindowsSystemProxy,
+    )
+}
+
+/// Build a pool using the target platform’s DNS policy.
+///
+/// On `TargetPlatform::AndroidTun`, filters out Windows `PROCESS-NAME` rules (including
+/// compound `AND`/`OR`/`NOT` rules referencing `.exe` process names) and compiles DNS for
+/// Android userspace TUN (`fake-ip` + domestic DoH + `proxy-server-nameserver`).
+pub fn compose_pool_yaml_for_platform(
+    sources: &[PoolSource],
+    preferred_base_profile_id: Option<&str>,
+    preset: RulesetPreset,
+    base_rules: Option<&[String]>,
+    tuning: &NetworkTuning,
+    platform: TargetPlatform,
+) -> AppResult<ComposedPool> {
     if sources.is_empty() {
         return Err(AppError::InvalidInput(
             "聚合模式下没有已启用的订阅，请先启用或新增订阅".to_string(),
@@ -896,7 +919,9 @@ pub fn compose_pool_yaml_with_ruleset(
 
     if let Some((_, base_map)) = base_entry {
         let dns_yaml = match get_key(base_map, "dns") {
-            Some(Yaml::Hash(dns_map)) => sanitize_unified_dns(dns_map, tuning.ipv6_enabled),
+            Some(Yaml::Hash(dns_map)) => {
+                sanitize_unified_dns(dns_map, tuning.ipv6_enabled, platform)
+            }
             _ => build_default_fallback_dns(tuning.ipv6_enabled),
         };
         out.insert(Yaml::String("dns".to_string()), dns_yaml);
@@ -1000,6 +1025,9 @@ pub fn compose_pool_yaml_with_ruleset(
         ),
     );
 
+    if platform == TargetPlatform::AndroidTun {
+        configure_android_tun(&mut out, tuning.ipv6_enabled);
+    }
     let mut yaml = String::new();
     let mut emitter = YamlEmitter::new(&mut yaml);
     emitter
@@ -1102,18 +1130,21 @@ fn ensure_dns_enhancements(dns: &mut Hash, ipv6_enabled: bool) {
     }
 }
 
-fn sanitize_unified_dns(src_dns: &Hash, ipv6_enabled: bool) -> Yaml {
+fn sanitize_unified_dns(src_dns: &Hash, ipv6_enabled: bool, platform: TargetPlatform) -> Yaml {
     let mut dns = src_dns.clone();
     for stripped in [
         "listen",
         "nameserver-policy",
         "respect-rules",
         "proxy-server-nameserver",
-        "fake-ip-filter",
         "fake-ip-range",
     ] {
         dns.remove(&Yaml::String(stripped.to_string()));
     }
+    if platform == TargetPlatform::AndroidTun {
+        return Yaml::Hash(dns);
+    }
+    dns.remove(&Yaml::String("fake-ip-filter".to_string()));
     // Tide07 operates in pure Windows system-proxy mode (no TUN). Forcing `redir-host`
     // avoids 198.18.x.x fake-ip pollution when a base subscription uses `fake-ip` with
     // stripped/incomplete `fake-ip-filter` entries.
@@ -1358,32 +1389,6 @@ fn compile_ordered_personal_rules(
 /// Applies silent connection enhancements, IPv6 preference, and personal routing
 /// rules to a single-profile (non-pool) admitted Clash YAML without clobbering
 /// the subscription's own DNS/groups/rules.
-/// Platform-aware wrapper over `compose_pool_yaml_with_ruleset`.
-///
-/// On `TargetPlatform::AndroidTun`, filters out Windows `PROCESS-NAME` rules (including
-/// compound `AND`/`OR`/`NOT` rules referencing `.exe` process names) and compiles DNS for
-/// Android userspace TUN (`fake-ip` + domestic DoH + `proxy-server-nameserver`).
-pub fn compose_pool_yaml_for_platform(
-    sources: &[PoolSource],
-    preferred_base_profile_id: Option<&str>,
-    preset: RulesetPreset,
-    base_rules: Option<&[String]>,
-    tuning: &NetworkTuning,
-    platform: TargetPlatform,
-) -> AppResult<ComposedPool> {
-    let mut composed = compose_pool_yaml_with_ruleset(
-        sources,
-        preferred_base_profile_id,
-        preset,
-        base_rules,
-        tuning,
-    )?;
-    if platform == TargetPlatform::AndroidTun {
-        composed.yaml = adapt_yaml_for_android_tun(&composed.yaml, tuning.ipv6_enabled)?;
-    }
-    Ok(composed)
-}
-
 /// Platform-aware wrapper over `apply_single_profile_tuning`.
 pub fn apply_single_profile_tuning_for_platform(
     raw_yaml: &str,
@@ -1418,6 +1423,17 @@ pub fn adapt_yaml_for_android_tun(raw_yaml: &str, ipv6_enabled: bool) -> AppResu
         ));
     };
 
+    configure_android_tun(map, ipv6_enabled);
+
+    let mut out = String::new();
+    let mut emitter = YamlEmitter::new(&mut out);
+    emitter
+        .dump(&doc)
+        .map_err(|err| AppError::Internal(format!("序列化 Android 配置失败: {err}")))?;
+    Ok(out)
+}
+
+fn configure_android_tun(map: &mut Hash, ipv6_enabled: bool) {
     // 1. Filter out Windows-specific PROCESS-NAME (*.exe) rules.
     if let Some(Yaml::Array(rules)) = map.get_mut(&Yaml::String("rules".to_string())) {
         rules.retain(|item| match item.as_str() {
@@ -1448,33 +1464,26 @@ pub fn adapt_yaml_for_android_tun(raw_yaml: &str, ipv6_enabled: bool) -> AppResu
         Yaml::String("fake-ip-range".to_string()),
         Yaml::String("198.18.0.1/16".to_string()),
     );
-    if !dns.contains_key(&Yaml::String("default-nameserver".to_string())) {
-        dns.insert(
-            Yaml::String("default-nameserver".to_string()),
-            Yaml::Array(vec![
-                Yaml::String("223.5.5.5".to_string()),
-                Yaml::String("119.29.29.29".to_string()),
-            ]),
-        );
+    let mut filters = Vec::new();
+    let mut seen = HashSet::new();
+    for entry in get_key(&dns, "fake-ip-filter")
+        .and_then(Yaml::as_vec)
+        .into_iter()
+        .flatten()
+        .filter_map(Yaml::as_str)
+        .map(str::trim)
+        .chain(["localhost", "*.lan", "*.local", "localhost.ptlogin2.qq.com"])
+    {
+        if !entry.is_empty() && seen.insert(entry.to_ascii_lowercase()) {
+            filters.push(Yaml::String(entry.to_owned()));
+        }
     }
-    if !dns.contains_key(&Yaml::String("nameserver".to_string())) {
-        dns.insert(
-            Yaml::String("nameserver".to_string()),
-            Yaml::Array(vec![
-                Yaml::String("https://dns.alidns.com/dns-query".to_string()),
-                Yaml::String("https://doh.pub/dns-query".to_string()),
-            ]),
-        );
-    }
+    dns.insert(Yaml::String("fake-ip-filter".into()), Yaml::Array(filters));
+    // Reuse the domestic bootstrap and DoH defaults even for malformed subscriptions.
+    dns.remove(&Yaml::String("default-nameserver".into()));
+    dns.remove(&Yaml::String("nameserver".into()));
     ensure_dns_enhancements(&mut dns, ipv6_enabled);
     map.insert(Yaml::String("dns".to_string()), Yaml::Hash(dns));
-
-    let mut out = String::new();
-    let mut emitter = YamlEmitter::new(&mut out);
-    emitter
-        .dump(&doc)
-        .map_err(|err| AppError::Internal(format!("序列化 Android 配置失败: {err}")))?;
-    Ok(out)
 }
 
 pub fn apply_single_profile_tuning(raw_yaml: &str, tuning: &NetworkTuning) -> AppResult<String> {
@@ -2444,6 +2453,60 @@ rules:
         fs::write(&path, b"not: [valid").unwrap();
         assert!(sync_builtin_ruleset(&path).unwrap());
         assert_eq!(load_effective_ruleset(&path).revision, embedded.revision);
+    }
+
+    #[test]
+    fn platform_dns_keeps_subscription_exclusions_only_on_android() {
+        let sources = [PoolSource {
+            id: "p1".into(), name: "Demo".into(),
+            admitted_yaml: r#"
+dns:
+  fake-ip-filter: ["*.example.org", "*.lan", null, 42, " "]
+  nameserver: [8.8.8.8]
+  default-nameserver: []
+proxies:
+  - { name: "🇭🇰 HK 01", type: ss, server: 1.2.3.4, port: 443, cipher: aes-128-gcm, password: secret }
+"#.into(),
+        }];
+        let compose = |platform| {
+            let pool = compose_pool_yaml_for_platform(
+                &sources,
+                Some("p1"),
+                RulesetPreset::BuiltinV1,
+                None,
+                &NetworkTuning::default(),
+                platform,
+            )
+            .unwrap();
+            YamlLoader::load_from_str(&pool.yaml).unwrap()[0]["dns"].clone()
+        };
+        let android = compose(TargetPlatform::AndroidTun);
+        assert_eq!(android["enhanced-mode"].as_str(), Some("fake-ip"));
+        assert_eq!(android["fake-ip-range"].as_str(), Some("198.18.0.1/16"));
+        assert_eq!(
+            android["fake-ip-filter"]
+                .as_vec()
+                .unwrap()
+                .iter()
+                .filter_map(Yaml::as_str)
+                .collect::<Vec<_>>(),
+            [
+                "*.example.org",
+                "*.lan",
+                "localhost",
+                "*.local",
+                "localhost.ptlogin2.qq.com"
+            ]
+        );
+        assert_eq!(android["default-nameserver"][0].as_str(), Some("223.5.5.5"));
+        assert_eq!(
+            android["nameserver"][0].as_str(),
+            Some("https://dns.alidns.com/dns-query")
+        );
+        let windows = compose(TargetPlatform::WindowsSystemProxy);
+        assert_eq!(windows["enhanced-mode"].as_str(), Some("redir-host"));
+        assert!(windows["fake-ip-filter"].is_badvalue());
+        assert_eq!(windows["nameserver"][0].as_str(), Some("8.8.8.8"));
     }
 
     #[test]

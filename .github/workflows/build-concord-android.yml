@@ -195,6 +195,8 @@ jobs:
           echo "min_load_align=$min_align_dec" >> "$GITHUB_OUTPUT"
 
       - name: Package artifact with checksums and build manifest
+        env:
+          REQUESTED_REF: ${{ inputs.concord_ref }}
         run: |
           set -euo pipefail
           out="../out-${{ matrix.abi }}"
@@ -218,7 +220,7 @@ jobs:
 
           jq -n \
             --arg repository "concord-net/concord" \
-            --arg requested_ref "${{ inputs.concord_ref }}" \
+            --arg requested_ref "$REQUESTED_REF" \
             --arg commit "${{ steps.meta.outputs.commit }}" \
             --arg target "${{ matrix.target }}" \
             --arg abi "${{ matrix.abi }}" \

@@ -128,10 +128,7 @@ impl ConcordRpcClient {
 
     /// Spawns a JSON-RPC 2.0 client over an in-process message channel (no length-prefixed framing),
     /// matching Android `libconcord.so`'s `concord_open_callback` + `concord_send` C ABI.
-    pub fn from_message_channel<F>(
-        send_fn: F,
-        mut incoming_rx: mpsc::UnboundedReceiver<Vec<u8>>,
-    ) -> Self
+    pub fn from_message_channel<F>(send_fn: F, mut incoming_rx: mpsc::Receiver<Vec<u8>>) -> Self
     where
         F: Fn(&[u8]) -> bool + Send + Sync + 'static,
     {
@@ -144,7 +141,12 @@ impl ConcordRpcClient {
         let streams_for_writer = streams.clone();
         let closed_for_writer = closed.clone();
         tokio::spawn(async move {
-            while let Some(frame) = writer_rx.recv().await {
+            loop {
+                let frame = tokio::select! {
+                    biased;
+                    _ = closed_for_writer.cancelled() => break,
+                    frame = writer_rx.recv() => match frame { Some(frame) => frame, None => break },
+                };
                 if frame.len() > MAX_HOST_REQUEST_BYTES || !send_fn(&frame) {
                     break;
                 }
@@ -157,7 +159,15 @@ impl ConcordRpcClient {
         let streams_for_reader = streams.clone();
         let closed_for_reader = closed.clone();
         tokio::spawn(async move {
-            while let Some(bytes) = incoming_rx.recv().await {
+            loop {
+                let bytes = tokio::select! {
+                    biased;
+                    _ = closed_for_reader.cancelled() => break,
+                    bytes = incoming_rx.recv() => match bytes {
+                        Some(bytes) if bytes.len() <= DEFAULT_HOST_MAX_REPLY_BYTES => bytes,
+                        _ => break,
+                    },
+                };
                 dispatch_incoming_message(&bytes, &pending_for_reader, &streams_for_reader);
             }
             closed_for_reader.cancel();
@@ -359,15 +369,19 @@ impl ConcordRpcClient {
     }
 
     async fn notify<P: Serialize>(&self, method: &str, params: &P) -> Result<(), RpcClientError> {
+        if self.is_closed() {
+            return Err(RpcClientError::Closed);
+        }
         let payload = serde_json::to_vec(&serde_json::json!({
             "jsonrpc": "2.0",
             "method": method,
             "params": params,
         }))?;
-        self.writer_tx
-            .send(payload)
-            .await
-            .map_err(|_| RpcClientError::Closed)
+        tokio::select! {
+            biased;
+            _ = self.closed.cancelled() => Err(RpcClientError::Closed),
+            sent = self.writer_tx.send(payload) => sent.map_err(|_| RpcClientError::Closed),
+        }
     }
 }
 
@@ -436,9 +450,74 @@ mod tests {
         ProtocolRange, CONCORD_PROTOCOL_VERSION,
     };
 
+    use tokio::time::{timeout, Duration};
+
+    #[tokio::test]
+    async fn message_eof_closes_writer() {
+        let (tx, rx) = mpsc::channel(1);
+        let client = ConcordRpcClient::from_message_channel(|_| true, rx);
+        drop(tx);
+        timeout(Duration::from_secs(2), client.writer_tx.closed())
+            .await
+            .unwrap();
+        assert!(matches!(
+            client.cancel(1).await,
+            Err(RpcClientError::Closed)
+        ));
+    }
+
+    #[tokio::test]
+    async fn notify_wakes_on_close_while_queue_is_full() {
+        let (_tx, rx) = mpsc::channel(1);
+        let mut client = ConcordRpcClient::from_message_channel(|_| true, rx);
+        // Keep the real writer alive and use a stalled queue to isolate notify.
+        let (stalled, _receiver) = mpsc::channel(1);
+        stalled.try_send(Vec::new()).unwrap();
+        let _writer = std::mem::replace(&mut client.writer_tx, stalled);
+        let notification = client.cancel(1);
+        tokio::pin!(notification);
+        assert!(futures_util::poll!(&mut notification).is_pending());
+        client.closed.cancel();
+        assert!(matches!(
+            futures_util::poll!(&mut notification),
+            std::task::Poll::Ready(Err(RpcClientError::Closed))
+        ));
+    }
+
+    #[tokio::test]
+    async fn message_send_failure_closes_reader() {
+        let (tx, rx) = mpsc::channel(1);
+        let client = ConcordRpcClient::from_message_channel(|_| false, rx);
+        client.cancel(1).await.unwrap();
+        timeout(Duration::from_secs(2), tx.closed()).await.unwrap();
+        assert!(client.is_closed());
+    }
+
+    #[tokio::test]
+    async fn oversized_message_closes_session_and_fails_pending_call() {
+        let (tx, rx) = mpsc::channel(1);
+        let client = ConcordRpcClient::from_message_channel(
+            move |_| {
+                tx.try_send(vec![0; DEFAULT_HOST_MAX_REPLY_BYTES + 1])
+                    .is_ok()
+            },
+            rx,
+        );
+        timeout(Duration::from_secs(2), async {
+            assert!(matches!(
+                client.call::<_, Value>("core.hello", &()).await,
+                Err(RpcClientError::Closed)
+            ));
+            client.writer_tx.closed().await;
+            assert!(client.is_closed());
+        })
+        .await
+        .unwrap();
+    }
+
     #[tokio::test]
     async fn message_channel_handles_unary_and_stream_without_framing() {
-        let (in_tx, in_rx) = mpsc::unbounded_channel::<Vec<u8>>();
+        let (in_tx, in_rx) = mpsc::channel::<Vec<u8>>(4);
         let responder_tx = in_tx.clone();
         let client = ConcordRpcClient::from_message_channel(
             move |bytes| {
@@ -446,7 +525,7 @@ mod tests {
                 if let Some(id) = req.get("id").and_then(Value::as_u64) {
                     let method = req["method"].as_str().unwrap_or("");
                     if method == "core.hello" {
-                        let _ = responder_tx.send(
+                        let _ = responder_tx.try_send(
                             serde_json::to_vec(&serde_json::json!({
                                 "jsonrpc": "2.0",
                                 "id": id,
@@ -455,7 +534,7 @@ mod tests {
                             .unwrap(),
                         );
                     } else if method == "traffic.watch" {
-                        let _ = responder_tx.send(
+                        let _ = responder_tx.try_send(
                             serde_json::to_vec(&serde_json::json!({
                                 "jsonrpc": "2.0",
                                 "id": id,
@@ -463,7 +542,7 @@ mod tests {
                             }))
                             .unwrap(),
                         );
-                        let _ = responder_tx.send(
+                        let _ = responder_tx.try_send(
                             serde_json::to_vec(&serde_json::json!({
                                 "method": "$/event",
                                 "params": { "sub": 9, "seq": 1, "data": [{ "up": 100 }] }

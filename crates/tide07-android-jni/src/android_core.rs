@@ -373,7 +373,7 @@ fn dispatch_inner(raw_json: &str) -> AppResult<Value> {
             Ok(json!(results))
         }
         AndroidCommand::GetProxyGroups => {
-            let res = call_rpc("proxy.list", json!({})).map_err(AppError::Internal)?;
+            let res = call_rpc("proxy.groups", json!({})).map_err(AppError::Internal)?;
             Ok(res)
         }
         AndroidCommand::SelectProxyNode { group, node } => {

@@ -11,7 +11,7 @@ import android.system.OsConstants
 import java.io.File
 import java.net.InetSocketAddress
 import java.util.concurrent.Executors
-import java.util.concurrent.atomic.AtomicBoolean
+import org.json.JSONObject
 
 class TideVpnService : VpnService() {
 
@@ -34,10 +34,18 @@ class TideVpnService : VpnService() {
         private const val TUN_IPV4_PREFIX = 30
         private const val TUN_IPV4_CIDR = "172.19.0.1/30"
         private const val TUN_DNS_IP = "172.19.0.2"
+
+        // Queue new starts behind cleanup from a destroyed service instance.
+        private val worker = Executors.newSingleThreadExecutor()
+        // Worker-only. Retain on failure so a later stop can retry.
+        private var pendingCleanup = Cleanup.NONE
     }
 
-    private val worker = Executors.newSingleThreadExecutor()
-    private val revoked = AtomicBoolean(false)
+    private enum class Cleanup { NONE, HOST, ENGINE }
+
+    @Volatile private var currentRun: Any? = null
+    private var destroyed = false
+    private var latestStartId = -1
     private lateinit var connectivityManager: ConnectivityManager
 
     override fun onCreate() {
@@ -46,46 +54,84 @@ class TideVpnService : VpnService() {
         ensureNotificationChannel()
     }
 
+    @Synchronized
     override fun onStartCommand(intent: Intent?, flags: Int, startId: Int): Int {
+        if (destroyed) return START_NOT_STICKY
+        latestStartId = startId
         val action = intent?.action ?: return START_NOT_STICKY
         when (action) {
-            ACTION_INIT_CORE -> worker.execute { handleInitCore() }
-            ACTION_START_STANDBY -> worker.execute { handleStartStandby() }
-            ACTION_START_VPN -> {
-                revoked.set(false)
-                startForeground(NOTIFICATION_ID, buildNotification("TUN Running (M0 Probe)"))
-                worker.execute { handleStartVpn() }
+            ACTION_INIT_CORE -> if (currentRun == null) worker.execute { handleInitCore() }
+            ACTION_START_STANDBY -> if (currentRun == null) worker.execute { handleStartStandby() }
+            ACTION_START_VPN, ACTION_STRESS_100 -> {
+                if (currentRun != null) return START_NOT_STICKY
+                val stress = action == ACTION_STRESS_100
+                val label = if (stress) "Running 100x TUN stress test..." else "TUN Running (M0 Probe)"
+                startForeground(NOTIFICATION_ID, buildNotification(label))
+                val runId = Any()
+                currentRun = runId
+                worker.execute {
+                    var keepRunning = false
+                    try {
+                        if (currentRun !== runId) return@execute
+                        if (stress) handleStress100(runId)
+                        else keepRunning = handleStartVpn(runId) && currentRun === runId
+                    } catch (t: Throwable) {
+                        emitLog("[VPN] Start failed: " + t.message)
+                    } finally {
+                        if (!keepRunning) cleanup(runId, "start or stress cleanup")
+                    }
+                }
             }
-            ACTION_STOP_VPN -> worker.execute { handleStopVpn("manual stop") }
-            ACTION_STRESS_100 -> {
-                revoked.set(false)
-                startForeground(NOTIFICATION_ID, buildNotification("Running 100x TUN stress test..."))
-                worker.execute { handleStress100() }
-            }
+            ACTION_STOP_VPN -> requestStop("manual stop")
             ACTION_GET_STATS -> worker.execute {
-                emitLog("[STATS] ${NativeConcordBridge.nativeGetStats()}")
+                emitLog("[STATS] " + NativeConcordBridge.nativeGetStats())
             }
         }
         return START_NOT_STICKY
     }
 
-    override fun onRevoke() {
-        revoked.set(true)
-        emitLog("[REVOKE] VpnService.onRevoke() triggered by system")
-        worker.execute { handleStopVpn("system revoked") }
-        super.onRevoke()
+    private fun cleanup(runId: Any?, reason: String) {
+        try {
+            handleStopVpn(reason)
+        } finally {
+            synchronized(this) {
+                if (currentRun === runId && !destroyed) {
+                    currentRun = null
+                    stopForeground(STOP_FOREGROUND_REMOVE)
+                }
+            }
+        }
     }
 
+    @Synchronized
+    private fun requestStop(reason: String) {
+        if (destroyed) return
+        // Invalidate immediately, even when the worker is inside the stress loop.
+        currentRun = null
+        worker.execute { cleanup(null, reason) }
+    }
+
+    @Synchronized
+    override fun onRevoke() {
+        if (destroyed) return
+        val revokedStartId = latestStartId
+        requestStop("system revoked")
+        if (revokedStartId >= 0) {
+            stopSelfResult(revokedStartId)
+        }
+    }
+
+    @Synchronized
     override fun onDestroy() {
-        NativeConcordBridge.nativeStopTun()
-        worker.shutdownNow()
+        requestStop("service destroyed")
+        destroyed = true
         super.onDestroy()
     }
 
     // Called from Concord Tokio worker threads via JNI; MUST remain lock-free and never call back into worker/UI.
     @Suppress("unused")
     fun protectFromNative(fd: Int): Boolean {
-        if (revoked.get()) return false
+        if (currentRun == null) return false
         return try {
             protect(fd)
         } catch (_: Throwable) {
@@ -151,46 +197,38 @@ class TideVpnService : VpnService() {
         return homeDir to yamlFile
     }
 
-    private fun handleInitCore() {
+    private fun isOk(reply: String): Boolean =
+        runCatching { (JSONObject(reply).get("ok") as? Boolean) == true }.getOrDefault(false)
+
+    private fun handleInitCore(): Boolean {
         val (homeDir, yamlFile) = prepareProbeHome()
         emitLog("[INIT] Starting Concord core (sdkInt=${Build.VERSION.SDK_INT})...")
         val startRes = NativeConcordBridge.nativeStartCore(homeDir.absolutePath, Build.VERSION.SDK_INT)
         emitLog("[INIT] core.hello + core.init => $startRes")
+        if (!isOk(startRes)) return false
         val applyRes = NativeConcordBridge.nativeApplyYaml(yamlFile.absolutePath)
         emitLog("[INIT] config.apply => $applyRes")
-        emitLog("[STATS] ${NativeConcordBridge.nativeGetStats()}")
+        return isOk(applyRes)
     }
 
     private fun handleStartStandby() {
-        val (homeDir, yamlFile) = prepareProbeHome()
-        NativeConcordBridge.nativeStartCore(homeDir.absolutePath, Build.VERSION.SDK_INT)
-        NativeConcordBridge.nativeApplyYaml(yamlFile.absolutePath)
+        if (pendingCleanup != Cleanup.NONE || !handleInitCore()) return
+        pendingCleanup = Cleanup.ENGINE
         val res = NativeConcordBridge.nativeStartStandby()
         emitLog("[STANDBY] $res")
-        emitLog("[STATS] ${NativeConcordBridge.nativeGetStats()}")
+        if (!isOk(res)) handleStopVpn("standby failed")
     }
 
-    private fun handleStartVpn(): Boolean {
-        val (homeDir, yamlFile) = prepareProbeHome()
-        val startRes = NativeConcordBridge.nativeStartCore(homeDir.absolutePath, Build.VERSION.SDK_INT)
-        if (!startRes.contains("\"ok\":true")) {
-            emitLog("[VPN] core start failed: $startRes")
-            return false
-        }
-        val applyRes = NativeConcordBridge.nativeApplyYaml(yamlFile.absolutePath)
-        if (!applyRes.contains("\"ok\":true")) {
-            emitLog("[VPN] config apply failed: $applyRes")
-            return false
-        }
+    private fun handleStartVpn(runId: Any): Boolean {
+        if (!handleStopVpn("before start")) return false
+        if (currentRun !== runId || !handleInitCore() || currentRun !== runId) return false
         val hostRc = NativeConcordBridge.nativeSetVpnHost(this)
         if (hostRc != 0) {
             emitLog("[VPN] concord_set_platform_host failed: rc=$hostRc")
             return false
         }
-        if (revoked.get()) {
-            emitLog("[VPN] Aborted before establish() due to revoke")
-            return false
-        }
+        pendingCleanup = Cleanup.HOST
+        if (currentRun !== runId) return false
 
         val pfd = try {
             Builder()
@@ -208,46 +246,85 @@ class TideVpnService : VpnService() {
 
         if (pfd == null) {
             emitLog("[VPN] establish() returned null (VPN permission missing or revoked)")
-            NativeConcordBridge.nativeSetVpnHost(null)
             return false
         }
 
-        val tunFd = pfd.detachFd()
-        val res = NativeConcordBridge.nativeStartTun(tunFd, TUN_MTU, TUN_IPV4_CIDR, TUN_DNS_IP)
-        emitLog("[VPN] tun.start (fd=$tunFd) => $res")
-        emitLog("[STATS] ${NativeConcordBridge.nativeGetStats()}")
-        return res.contains("\"ok\":true")
+        return pfd.use {
+            if (currentRun !== runId) return false
+            pendingCleanup = Cleanup.ENGINE
+            val res = NativeConcordBridge.nativeStartTun(it.detachFd(), TUN_MTU, TUN_IPV4_CIDR, TUN_DNS_IP)
+            emitLog("[VPN] tun.start => $res")
+            isOk(res)
+        }
     }
 
-    private fun handleStopVpn(reason: String) {
-        val res = NativeConcordBridge.nativeStopTun()
-        emitLog("[VPN] stopped ($reason) => $res")
-        emitLog("[STATS] ${NativeConcordBridge.nativeGetStats()}")
-        stopForeground(STOP_FOREGROUND_REMOVE)
+    private fun handleStopVpn(reason: String): Boolean {
+        if (pendingCleanup == Cleanup.NONE) return true
+        if (pendingCleanup == Cleanup.HOST) {
+            val rc = runCatching { NativeConcordBridge.nativeSetVpnHost(null) }.getOrNull()
+            if (rc == 0) pendingCleanup = Cleanup.NONE
+            else emitLog("[VPN] host cleanup failed ($reason) rc=$rc")
+            return rc == 0
+        }
+        val res = runCatching { NativeConcordBridge.nativeStopTun() }
+            .getOrElse { "nativeStopTun threw: " + it.message }
+        val ok = isOk(res)
+        if (ok) pendingCleanup = Cleanup.NONE
+        if (!ok) {
+            // Also cover JNI exceptions before nativeStopTun reached host cleanup.
+            val rc = runCatching { NativeConcordBridge.nativeSetVpnHost(null) }.getOrNull()
+            emitLog("[VPN] stop failed ($reason) => $res, host clear retry=$rc")
+        } else {
+            emitLog("[VPN] stopped ($reason) => $res")
+        }
+        return ok
     }
 
-    private fun handleStress100() {
-        emitLog("[STRESS] Starting 100x start/stop TUN cycle...")
-        emitLog("[STRESS] Initial: ${NativeConcordBridge.nativeGetStats()}")
+    private fun fdCount(): Long = runCatching {
+        JSONObject(NativeConcordBridge.nativeGetStats()).getLong("openFdCount")
+    }.getOrDefault(-1L)
+
+    private fun handleStress100(runId: Any) {
         var passed = 0
+        var baseline = -1L
+        var previous = -1L
+        var rising = 0
+        var sustainedGrowth = false
+        var samplingFailed = false
         for (i in 1..100) {
-            if (revoked.get()) {
-                emitLog("[STRESS] Aborted at cycle $i due to revoke")
-                break
-            }
-            val ok = handleStartVpn()
-            NativeConcordBridge.nativeStopTun()
-            if (!ok) {
-                emitLog("[STRESS] Failed at cycle $i")
+            if (currentRun !== runId) break
+            val startOk = runCatching { handleStartVpn(runId) }
+                .onFailure { emitLog("[STRESS] Cycle $i threw: " + it.message) }
+                .getOrDefault(false)
+            val stopOk = handleStopVpn("cycle $i")
+            if (!(startOk && stopOk)) {
+                emitLog("[STRESS] Failed at cycle $i: start=$startOk stop=$stopOk")
                 break
             }
             passed = i
-            if (i % 10 == 0 || i == 1) {
-                emitLog("[STRESS] Cycle $i/100 => ${NativeConcordBridge.nativeGetStats()}")
+            if (i % 10 == 0) {
+                val count = fdCount()
+                if (count < 0) samplingFailed = true
+                if (i == 10) baseline = count
+                rising = if (previous >= 0 && count > previous) rising + 1 else 0
+                previous = count
+                emitLog("[STRESS] Cycle $i/100 FD=$count")
+                if (baseline >= 0 && rising >= 3 && count - baseline >= 8) {
+                    sustainedGrowth = true
+                    emitLog("[STRESS] WARN sustained FD growth since warmup")
+                }
             }
         }
-        emitLog("[STRESS] Finished: $passed/100 passed. Final: ${NativeConcordBridge.nativeGetStats()}")
-        stopForeground(STOP_FOREGROUND_REMOVE)
+        val end = fdCount()
+        val delta = if (baseline >= 0 && end >= 0) end - baseline else null
+        val status = when {
+            currentRun !== runId -> "ABORTED"
+            passed != 100 -> "FAILED"
+            samplingFailed || delta == null -> "WARN unavailable FD counts"
+            sustainedGrowth || delta >= 8 -> "WARN FD growth"
+            else -> "PASS"
+        }
+        emitLog("[STRESS] $status $passed/100 FD baseline=$baseline end=$end delta=$delta")
     }
 
     private fun ensureNotificationChannel() {

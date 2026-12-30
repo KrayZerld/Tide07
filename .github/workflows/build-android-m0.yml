@@ -20,6 +20,7 @@ permissions:
 env:
   CARGO_TERM_COLOR: always
   ANDROID_NDK_VERSION: "28.2.13676358"
+  EXPECTED_CONCORD_COMMIT: "6c554b4ef528eab5ab246ccfeb2dd3ad6b50b517"
   ANDROID_API_LEVEL: "24"
 
 jobs:
@@ -67,6 +68,9 @@ jobs:
           fi
           concord_dir=$(dirname "$so_path")
           (cd "$concord_dir" && sha256sum -c SHA256SUMS.txt)
+          jq -e --arg expected "$EXPECTED_CONCORD_COMMIT" \
+            '.repository == "concord-net/concord" and .commit == $expected' \
+            "$concord_dir/build-manifest.json"
           echo "CONCORD_ANDROID_LIB_DIR=$concord_dir" >> "$GITHUB_ENV"
 
       - name: Setup Rust toolchain (aarch64-linux-android)

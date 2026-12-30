@@ -1,4 +1,13 @@
 //! C ABI bindings matching `concord-net/concord` (`bins/android/src/abi.rs` & `crates/ffi/src/abi.rs`).
+//!
+//! Ownership at Concord 6c554b4ef528eab5ab246ccfeb2dd3ad6b50b517:
+//! - concord_open_callback returning 0 already called release(context).
+//! - concord_set_platform_host returning -1 already called release(context).
+//!   Never reclaim either context again on failure.
+//! - Replacement/clear uses ArcSwapOption<CHost>. Each load_full() retains an Arc
+//!   until its callback returns, so release runs after the last in-flight call.
+//! - concord_adopt_fd takes OwnedFd on entry, even on failure (0). Never close
+//!   the transferred descriptor in the caller.
 
 use std::ffi::{c_char, c_void};
 
