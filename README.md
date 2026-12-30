@@ -120,7 +120,7 @@ Tide07/
 * [Node.js](https://nodejs.org/) >= 20 & [pnpm](https://pnpm.io/) >= 9
 * [Rust](https://www.rust-lang.org/)（stable toolchain）
 * Windows 需安装 **Visual Studio 2022 Build Tools**（勾选「使用 C++ 的桌面开发」）与 WebView2 Runtime
-* 开发联调需将 `concord.exe`（`concord-net/concord` `v0.1.1+3`）置于 `src-tauri/target/debug/bin/concord.exe`
+* 开发联调需将 `concord.exe`（`concord-net/concord` `v0.1.1+3`）置于 `target/debug/bin/concord.exe`
 
 ### 常用命令
 

@@ -120,11 +120,13 @@ jobs:
             throw "Version mismatch: expected=$expected, package.json=$($pkg.version), tauri.conf.json=$($tauri.version), Cargo.toml=$cargoVersion"
           }
 
-          Write-Host "Validated release: product=$productName bin=$binName version=$expected (tag=$tagName)"
+          $targetDir = [System.IO.Path]::GetFullPath($cargoMeta.target_directory)
+          Write-Host "Validated release: product=$productName bin=$binName version=$expected (tag=$tagName) target_dir=$targetDir"
           "product_name=$productName" >> $env:GITHUB_OUTPUT
           "bin_name=$binName" >> $env:GITHUB_OUTPUT
           "version=$expected" >> $env:GITHUB_OUTPUT
           "tag=$tagName" >> $env:GITHUB_OUTPUT
+          "target_dir=$targetDir" >> $env:GITHUB_OUTPUT
 
       - name: Setup pnpm
         uses: pnpm/action-setup@v4
@@ -137,8 +139,6 @@ jobs:
 
       - name: Rust cache
         uses: Swatinem/rust-cache@v2
-        with:
-          workspaces: src-tauri -> target
 
       - name: Install frontend dependencies
         run: pnpm install --frozen-lockfile
@@ -150,20 +150,16 @@ jobs:
         run: pnpm test
 
       - name: Rust formatting check
-        working-directory: src-tauri
-        run: cargo fmt --check
+        run: cargo fmt --all --check
 
       - name: Rust Clippy (all targets)
-        working-directory: src-tauri
-        run: cargo clippy --locked --all-targets -- -D warnings
+        run: cargo clippy --workspace --locked --all-targets -- -D warnings
 
       - name: Rust unit tests
-        working-directory: src-tauri
-        run: cargo test --locked
+        run: cargo test --workspace --locked
 
       - name: Rust Clippy (release)
-        working-directory: src-tauri
-        run: cargo clippy --release --locked -- -D warnings
+        run: cargo clippy --workspace --release --locked -- -D warnings
 
       - name: Fetch and verify pinned Concord sidecar and offline Geo assets
         id: assets
@@ -206,10 +202,11 @@ jobs:
         env:
           RELEASE_VERSION: ${{ steps.meta.outputs.version }}
           BIN_NAME: ${{ steps.meta.outputs.bin_name }}
+          TARGET_DIR: ${{ steps.meta.outputs.target_dir }}
         run: |
           $version = $env:RELEASE_VERSION
           $binName = $env:BIN_NAME
-          $exe = Join-Path $PWD "src-tauri\target\release\$binName.exe"
+          $exe = Join-Path $env:TARGET_DIR "release\$binName.exe"
           if (-not (Test-Path $exe)) {
             throw "Expected binary not found at $exe"
           }
@@ -238,6 +235,7 @@ jobs:
         env:
           PRODUCT_NAME: ${{ steps.meta.outputs.product_name }}
           BIN_NAME: ${{ steps.meta.outputs.bin_name }}
+          TARGET_DIR: ${{ steps.meta.outputs.target_dir }}
           RELEASE_VERSION: ${{ steps.meta.outputs.version }}
           ASSETS_DIR: ${{ steps.assets.outputs.assets_dir }}
           CONCORD_SHA256: ${{ steps.assets.outputs.concord_sha256 }}
@@ -256,7 +254,7 @@ jobs:
           $stageDir = Join-Path $stageParent $bundleName
           $stageBinDir = Join-Path $stageDir "bin"
           $verifyDir = Join-Path $env:RUNNER_TEMP "$($productName.ToLowerInvariant())-verify-$version"
-          $exeSrc = Join-Path $PWD "src-tauri\target\release\$binName.exe"
+          $exeSrc = Join-Path $env:TARGET_DIR "release\$binName.exe"
           $zipPath = Join-Path $outDir $zipName
           $sumsPath = Join-Path $outDir "SHA256SUMS.txt"
 

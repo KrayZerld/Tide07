@@ -51,7 +51,6 @@ jobs:
     defaults:
       run:
         shell: pwsh
-        working-directory: src-tauri
     steps:
       - name: Checkout repository
         uses: actions/checkout@v4
@@ -65,14 +64,12 @@ jobs:
 
       - name: Rust cache
         uses: Swatinem/rust-cache@v2
-        with:
-          workspaces: src-tauri -> target
 
       - name: Check formatting
-        run: cargo fmt --check
+        run: cargo fmt --all --check
 
       - name: Clippy (all targets)
-        run: cargo clippy --locked --all-targets -- -D warnings
+        run: cargo clippy --workspace --locked --all-targets -- -D warnings
 
       - name: Unit tests
-        run: cargo test --locked
+        run: cargo test --workspace --locked

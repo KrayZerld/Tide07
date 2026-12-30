@@ -4438,31 +4438,27 @@ mod tests {
     #[tokio::test]
     #[ignore = "requires local target/debug/bin/concord.exe"]
     async fn probe_concord_global_group_contract() {
-        let bin_src = std::path::PathBuf::from(env!("CARGO_MANIFEST_DIR"))
-            .join("target")
-            .join("debug")
-            .join("bin")
-            .join("concord.exe");
+        let manifest_dir = std::path::PathBuf::from(env!("CARGO_MANIFEST_DIR"));
+        let debug_dir = manifest_dir
+            .parent()
+            .map(|root| root.join("target").join("debug"))
+            .filter(|dir| dir.join("bin").join("concord.exe").is_file())
+            .unwrap_or_else(|| manifest_dir.join("target").join("debug"));
+        let bin_src = debug_dir.join("bin").join("concord.exe");
         assert!(bin_src.is_file(), "missing {}", bin_src.display());
 
         let tmp = tempfile::tempdir().unwrap();
         let bin_dir = tmp.path().join("bin");
         std::fs::create_dir_all(&bin_dir).unwrap();
         std::fs::copy(&bin_src, bin_dir.join("concord.exe")).unwrap();
-        let mmdb_src = std::path::PathBuf::from(env!("CARGO_MANIFEST_DIR"))
-            .join("target")
-            .join("debug")
+        let mmdb_src = debug_dir
             .join("data")
             .join("concord-home")
             .join("Country.mmdb");
         if mmdb_src.is_file() {
             let _ = std::fs::copy(&mmdb_src, bin_dir.join("Country.mmdb"));
         }
-        let geosite_src = std::path::PathBuf::from(env!("CARGO_MANIFEST_DIR"))
-            .join("target")
-            .join("debug")
-            .join("bin")
-            .join("GeoSite.dat");
+        let geosite_src = debug_dir.join("bin").join("GeoSite.dat");
         if geosite_src.is_file() {
             let _ = std::fs::copy(&geosite_src, bin_dir.join("GeoSite.dat"));
         }
@@ -4512,10 +4508,8 @@ proxies:
         std::fs::write(&yaml_path, &composed.yaml).unwrap();
 
         // Copy real GeoSite.dat / Country.mmdb if present so Concord validates all GEOSITE/GEOIP rules.
-        let debug_bin =
-            std::path::PathBuf::from(env!("CARGO_MANIFEST_DIR")).join("target/debug/bin");
-        let debug_home = std::path::PathBuf::from(env!("CARGO_MANIFEST_DIR"))
-            .join("target/debug/data/concord-home");
+        let debug_bin = debug_dir.join("bin");
+        let debug_home = debug_dir.join("data/concord-home");
         for (file, dst) in [
             ("GeoSite.dat", &paths.concord_geosite),
             ("Country.mmdb", &paths.concord_mmdb),
