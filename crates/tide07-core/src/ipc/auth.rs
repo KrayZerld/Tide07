@@ -187,7 +187,6 @@ where
 }
 
 /// Core-side initiator handshake (used in tests to emulate `concord.exe`).
-#[cfg(test)]
 pub async fn initiate_handshake<IO>(io: &mut IO, token: &SessionToken) -> Result<(), AuthError>
 where
     IO: AsyncRead + AsyncWrite + Unpin,

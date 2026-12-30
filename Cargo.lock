@@ -4109,6 +4109,7 @@ dependencies = [
  "tauri-plugin-single-instance",
  "tempfile",
  "thiserror 2.0.21",
+ "tide07-core",
  "tokio",
  "tokio-util",
  "tracing",
@@ -4124,6 +4125,26 @@ version = "0.1.0"
 dependencies = [
  "jni",
  "serde_json",
+]
+
+[[package]]
+name = "tide07-core"
+version = "0.5.3"
+dependencies = [
+ "hmac",
+ "rand 0.8.8",
+ "serde",
+ "serde_json",
+ "sha2 0.10.9",
+ "tempfile",
+ "thiserror 2.0.21",
+ "tokio",
+ "tracing",
+ "tracing-subscriber",
+ "url",
+ "uuid",
+ "windows-sys 0.59.0",
+ "yaml-rust2",
 ]
 
 [[package]]

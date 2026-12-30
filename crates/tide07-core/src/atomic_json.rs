@@ -1,13 +1,13 @@
 //! Concurrency-safe atomic JSON file writer (`create_new` + retry on collision + `sync_all` + `rename`).
 
-use std::fs::{self, OpenOptions};
+use std::fs::{self, File, OpenOptions};
 use std::io::{ErrorKind, Write};
 use std::path::Path;
 use std::sync::atomic::{AtomicU64, Ordering};
 
 use serde::Serialize;
 
-use crate::shell::error::{AppError, AppResult};
+use crate::error::{AppError, AppResult};
 
 static ATOMIC_SEQ: AtomicU64 = AtomicU64::new(1);
 const MAX_TEMP_ATTEMPTS: usize = 16;
@@ -17,6 +17,64 @@ const MAX_TEMP_ATTEMPTS: usize = 16;
 /// the newly created temporary file if write, fsync, or rename fails.
 pub fn write_json_atomic<T: Serialize>(path: &Path, value: &T) -> AppResult<()> {
     write_json_atomic_with_seq(path, value, &ATOMIC_SEQ).map(|_| ())
+}
+
+/// Atomically writes and fsyncs `bytes` to `target` without ever deleting
+/// `target` before replacement succeeds (uses `MoveFileExW` on Windows).
+pub fn write_bytes_atomic(target: &Path, bytes: &[u8]) -> AppResult<()> {
+    if let Some(parent) = target.parent() {
+        fs::create_dir_all(parent)?;
+    }
+    let tmp = target.with_extension(format!("tmp-{}", uuid::Uuid::new_v4()));
+    {
+        let mut file = File::create(&tmp)?;
+        file.write_all(bytes)?;
+        file.sync_all()?;
+    }
+
+    #[cfg(windows)]
+    {
+        use std::os::windows::ffi::OsStrExt;
+        use windows_sys::Win32::Storage::FileSystem::{
+            MoveFileExW, MOVEFILE_REPLACE_EXISTING, MOVEFILE_WRITE_THROUGH,
+        };
+
+        let src: Vec<u16> = tmp
+            .as_os_str()
+            .encode_wide()
+            .chain(std::iter::once(0))
+            .collect();
+        let dst: Vec<u16> = target
+            .as_os_str()
+            .encode_wide()
+            .chain(std::iter::once(0))
+            .collect();
+
+        // SAFETY: Both `src` and `dst` are valid NUL-terminated UTF-16 paths.
+        // On failure, `target` remains untouched and only `tmp` is removed.
+        let ok = unsafe {
+            MoveFileExW(
+                src.as_ptr(),
+                dst.as_ptr(),
+                MOVEFILE_REPLACE_EXISTING | MOVEFILE_WRITE_THROUGH,
+            )
+        };
+        if ok == 0 {
+            let err = std::io::Error::last_os_error();
+            let _ = fs::remove_file(&tmp);
+            return Err(AppError::Io(err));
+        }
+        Ok(())
+    }
+
+    #[cfg(not(windows))]
+    {
+        if let Err(err) = fs::rename(&tmp, target) {
+            let _ = fs::remove_file(&tmp);
+            return Err(AppError::Io(err));
+        }
+        Ok(())
+    }
 }
 
 fn write_json_atomic_with_seq<T: Serialize>(

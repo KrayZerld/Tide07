@@ -1,4 +1,3 @@
-pub mod auth;
+pub use tide07_core::ipc::{auth, frame, protocol};
+
 pub mod client;
-pub mod frame;
-pub mod protocol;

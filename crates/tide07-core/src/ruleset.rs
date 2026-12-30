@@ -6,8 +6,8 @@ use std::path::Path;
 use serde::{Deserialize, Serialize};
 use yaml_rust2::{yaml::Hash, Yaml, YamlEmitter, YamlLoader};
 
-use crate::domain::subscription::write_bytes_atomic;
-use crate::shell::error::{AppError, AppResult};
+use crate::atomic_json::write_bytes_atomic;
+use crate::error::{AppError, AppResult};
 
 pub const UNIFIED_PROXY_GROUP: &str = "PROXY";
 pub const UNIFIED_AI_GROUP: &str = "AI";
@@ -1006,7 +1006,7 @@ pub fn compose_pool_yaml_with_ruleset(
     })
 }
 
-pub(crate) fn sanitize_prefix(name: &str) -> String {
+pub fn sanitize_prefix(name: &str) -> String {
     let cleaned: String = name
         .trim()
         .replace(['[', ']'], "")

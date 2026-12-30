@@ -6,9 +6,23 @@ use std::sync::{Mutex, RwLock};
 use serde::{Deserialize, Serialize};
 use tracing::warn;
 
-use crate::domain::subscription::SubscriptionUserInfo;
-use crate::shell::atomic_json::write_json_atomic;
-use crate::shell::error::{AppError, AppResult};
+use crate::atomic_json::write_json_atomic;
+use crate::error::{AppError, AppResult};
+
+/// Parsed standard `subscription-userinfo` HTTP response header.
+#[derive(Debug, Clone, Default, Serialize, Deserialize, PartialEq, Eq)]
+#[serde(rename_all = "camelCase")]
+pub struct SubscriptionUserInfo {
+    #[serde(default)]
+    pub upload: u64,
+    #[serde(default)]
+    pub download: u64,
+    #[serde(default)]
+    pub total: u64,
+    /// Unix timestamp in seconds (`None` or `0` means no expiration).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub expire: Option<u64>,
+}
 
 /// Supported global silent-refresh intervals in hours (`0` disables auto-refresh).
 pub const SUPPORTED_REFRESH_INTERVALS: [u32; 5] = [0, 6, 12, 24, 72];
@@ -168,7 +182,7 @@ impl ProfilesIndex {
 }
 
 pub fn extract_host_from_url(url: &str) -> Option<String> {
-    let parsed = reqwest::Url::parse(url.trim()).ok()?;
+    let parsed = url::Url::parse(url.trim()).ok()?;
     let host = parsed.host_str()?;
     match parsed.port() {
         Some(port) => Some(format!("{host}:{port}")),

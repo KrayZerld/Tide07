@@ -1,12 +1,12 @@
-use std::fs::{self, File};
-use std::io::Write as _;
 use std::path::{Path, PathBuf};
 use std::time::{Duration, Instant};
 
 use futures_util::StreamExt;
-use serde::{Deserialize, Serialize};
 use tokio_util::sync::CancellationToken;
 use yaml_rust2::{Yaml, YamlEmitter, YamlLoader};
+
+pub use tide07_core::atomic_json::write_bytes_atomic;
+pub use tide07_core::profiles::SubscriptionUserInfo;
 
 use crate::shell::error::{AppError, AppResult};
 
@@ -29,21 +29,6 @@ const SUBSCRIPTION_USER_AGENTS: &[&str] = &[
 
 pub const CANDIDATE_FILE_NAME: &str = "candidate.yaml";
 pub const LAST_KNOWN_GOOD_FILE_NAME: &str = "last_known_good.yaml";
-
-/// Parsed standard `subscription-userinfo` HTTP response header.
-#[derive(Debug, Clone, Default, Serialize, Deserialize, PartialEq, Eq)]
-#[serde(rename_all = "camelCase")]
-pub struct SubscriptionUserInfo {
-    #[serde(default)]
-    pub upload: u64,
-    #[serde(default)]
-    pub download: u64,
-    #[serde(default)]
-    pub total: u64,
-    /// Unix timestamp in seconds (`None` or `0` means no expiration).
-    #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub expire: Option<u64>,
-}
 
 /// Result of downloading a Clash YAML subscription along with optional
 /// provider metadata extracted from HTTP response headers.
@@ -618,64 +603,6 @@ fn has_non_empty_value(map: &yaml_rust2::yaml::Hash, key: &str) -> bool {
     }
 }
 
-/// Atomically writes and fsyncs `bytes` to `target` without ever deleting
-/// `target` before replacement succeeds (uses `MoveFileExW` on Windows).
-pub fn write_bytes_atomic(target: &Path, bytes: &[u8]) -> AppResult<()> {
-    if let Some(parent) = target.parent() {
-        fs::create_dir_all(parent)?;
-    }
-    let tmp = target.with_extension(format!("tmp-{}", uuid::Uuid::new_v4()));
-    {
-        let mut file = File::create(&tmp)?;
-        file.write_all(bytes)?;
-        file.sync_all()?;
-    }
-
-    #[cfg(windows)]
-    {
-        use std::os::windows::ffi::OsStrExt;
-        use windows_sys::Win32::Storage::FileSystem::{
-            MoveFileExW, MOVEFILE_REPLACE_EXISTING, MOVEFILE_WRITE_THROUGH,
-        };
-
-        let src: Vec<u16> = tmp
-            .as_os_str()
-            .encode_wide()
-            .chain(std::iter::once(0))
-            .collect();
-        let dst: Vec<u16> = target
-            .as_os_str()
-            .encode_wide()
-            .chain(std::iter::once(0))
-            .collect();
-
-        // SAFETY: Both `src` and `dst` are valid NUL-terminated UTF-16 paths.
-        // On failure, `target` remains untouched and only `tmp` is removed.
-        let ok = unsafe {
-            MoveFileExW(
-                src.as_ptr(),
-                dst.as_ptr(),
-                MOVEFILE_REPLACE_EXISTING | MOVEFILE_WRITE_THROUGH,
-            )
-        };
-        if ok == 0 {
-            let err = std::io::Error::last_os_error();
-            let _ = fs::remove_file(&tmp);
-            return Err(AppError::Io(err));
-        }
-        Ok(())
-    }
-
-    #[cfg(not(windows))]
-    {
-        if let Err(err) = fs::rename(&tmp, target) {
-            let _ = fs::remove_file(&tmp);
-            return Err(AppError::Io(err));
-        }
-        Ok(())
-    }
-}
-
 pub fn candidate_path(staging_dir: &Path) -> PathBuf {
     staging_dir.join(CANDIDATE_FILE_NAME)
 }
@@ -703,6 +630,7 @@ mod tests {
         assert!(SUBSCRIPTION_USER_AGENTS[0].ends_with(env!("CARGO_PKG_VERSION")));
     }
     use super::*;
+    use std::fs;
 
     #[test]
     fn validates_http_and_https_urls_only() {
