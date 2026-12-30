@@ -177,7 +177,7 @@ export function ProfilesChannel() {
 
   return (
     <div className="h-full overflow-y-auto bg-[var(--swiss-bg)]">
-      <div className="page-enter w-full max-w-[1440px] mx-auto px-8 py-7">
+      <div className="page-enter w-full max-w-[1440px] mx-auto px-4 sm:px-8 py-7">
         <PageHeader
           eyebrow="03 · PROFILES"
           title="订阅配置"

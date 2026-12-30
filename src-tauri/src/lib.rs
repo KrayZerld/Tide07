@@ -102,15 +102,9 @@ pub fn run() {
     #[cfg(desktop)]
     let lifecycle_for_single_instance = lifecycle.clone();
 
-    let silent_boot = std::env::args().any(|a| a.eq_ignore_ascii_case("--silent"));
-
     #[cfg(desktop)]
     let builder = tauri::Builder::default().plugin(tauri_plugin_single_instance::init(
-        move |app, args, _cwd| {
-            // Second instance launched with `--silent` exits quietly without popping the window.
-            if args.iter().any(|a| a.eq_ignore_ascii_case("--silent")) {
-                return;
-            }
+        move |app, _args, _cwd| {
             let app_for_main = app.clone();
             let lifecycle = lifecycle_for_single_instance.clone();
             let _ = app.run_on_main_thread(move || {
@@ -174,6 +168,13 @@ pub fn run() {
                 Ok(_) => {}
                 Err(err) => tracing::warn!(%err, "failed to seed offline Geo assets"),
             }
+            match crate::domain::ruleset::sync_builtin_ruleset(&paths.concord_ruleset) {
+                Ok(true) => {
+                    tracing::info!("synced embedded ruleset.yaml into concord-home/")
+                }
+                Ok(false) => {}
+                Err(err) => tracing::warn!(%err, "failed to sync embedded ruleset.yaml"),
+            }
 
             let initial_snap = controller.snapshot();
             let controller_for_boot = controller.clone();
@@ -205,7 +206,8 @@ pub fn run() {
                 app.manage(TrayWatcherState(Mutex::new(Some(watcher))));
                 sync_tray_state(app.handle(), &initial_snap);
 
-                if silent_boot {
+                let silent_start = config.get().silent_start;
+                if silent_start {
                     let app_handle = app.handle().clone();
                     tauri::async_runtime::spawn(async move {
                         if let Some(snap) = controller_for_boot
@@ -260,6 +262,7 @@ pub fn run() {
             commands::cancel_delay_test,
             commands::get_autostart_status,
             commands::set_autostart_enabled,
+            commands::set_silent_start_enabled,
             commands::get_geo_status,
             commands::update_geo_assets,
             commands::probe_exit_ip_info,

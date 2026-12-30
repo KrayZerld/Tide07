@@ -31,6 +31,7 @@ function makeController(overrides: Partial<ControllerSnapshot> = {}): Controller
     profiles: [],
     favoriteNodes: [],
     autoRefresh: { intervalHours: 12, scope: "activeOnly" },
+    silentStart: false,
     ipv6Enabled: false,
     directRules: [],
     proxyRules: [],

@@ -22,9 +22,10 @@ use crate::domain::profiles::{
 #[cfg(test)]
 use crate::domain::ruleset::compose_pool_yaml;
 use crate::domain::ruleset::{
-    apply_single_profile_tuning, compose_pool_yaml_with_tuning, parse_personal_rule_entry,
-    sanitize_personal_rules_pair, sanitize_prefix, NetworkTuning, PersonalRuleAction, PoolSource,
-    RulesetPreset, UNIFIED_AI_GROUP, UNIFIED_AUTO_GROUP, UNIFIED_PROXY_GROUP, UNIFIED_STEAM_GROUP,
+    apply_single_profile_tuning, compose_pool_yaml_with_ruleset, load_effective_ruleset,
+    parse_personal_rule_entry, sanitize_personal_rules_pair, sanitize_prefix, sync_builtin_ruleset,
+    NetworkTuning, PersonalRuleAction, PoolSource, RulesetPreset, UNIFIED_AI_GROUP,
+    UNIFIED_AUTO_GROUP, UNIFIED_PROXY_GROUP, UNIFIED_STEAM_GROUP,
 };
 use crate::domain::sidecar::ConcordSidecar;
 use crate::domain::subscription::{
@@ -105,6 +106,8 @@ pub struct ControllerSnapshot {
     pub favorite_nodes: Vec<String>,
     /// Global background silent-refresh configuration.
     pub auto_refresh: AutoRefreshConfig,
+    /// Start headless in tray and auto-connect proxy on every launch.
+    pub silent_start: bool,
     /// Global IPv6 switch for generated Concord configs (defaults to false).
     pub ipv6_enabled: bool,
     /// Personal always-DIRECT rules (`example.com`, `=exact.host`, or IP/CIDR).
@@ -179,6 +182,7 @@ pub struct TideController {
     /// so shutdown cleanup can never race with an in-flight connect commit.
     proxy_lock: Mutex<()>,
     sidecar: AsyncMutex<Option<ConcordSidecar>>,
+    silent_start_lock: Mutex<()>,
     op_lock: AsyncMutex<()>,
 }
 
@@ -412,6 +416,7 @@ impl TideController {
             profiles: Vec::new(),
             favorite_nodes: Vec::new(),
             auto_refresh: AutoRefreshConfig::default(),
+            silent_start: persisted.silent_start,
             ipv6_enabled: persisted.ipv6_enabled,
             direct_rules: persisted.direct_rules.clone(),
             proxy_rules: persisted.proxy_rules.clone(),
@@ -451,6 +456,7 @@ impl TideController {
             }),
             proxy_lock: Mutex::new(()),
             sidecar: AsyncMutex::new(None),
+            silent_start_lock: Mutex::new(()),
             op_lock: AsyncMutex::new(()),
         })
     }
@@ -494,18 +500,35 @@ impl TideController {
         }
     }
 
-    /// Evaluates silent-boot safety gates and resumes the proxy tunnel if and
-    /// only if the user previously left Tide07 connected, a valid profile exists,
-    /// boot recovery succeeded cleanly, and no external proxy/PAC is active.
+    /// Updates the persisted silent-start preference (start headless in tray & auto-connect proxy).
+    pub fn set_silent_start_enabled(&self, enabled: bool) -> AppResult<ControllerSnapshot> {
+        let _write = self
+            .silent_start_lock
+            .lock()
+            .unwrap_or_else(|e| e.into_inner());
+        self.config.update(|cfg| {
+            cfg.silent_start = enabled;
+        })?;
+        let mut guard = self
+            .state
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner());
+        guard.snapshot.silent_start = enabled;
+        Ok(guard.snapshot.clone())
+    }
+
+    /// Evaluates silent-start safety gates and connects the proxy tunnel when
+    /// `silent_start` is enabled, a valid profile exists, boot recovery succeeded
+    /// cleanly, and no external proxy/PAC is active.
     pub async fn maybe_auto_connect_on_silent_boot(
         &self,
         boot_status: BootRecoveryStatus,
     ) -> Option<ControllerSnapshot> {
-        if boot_status == BootRecoveryStatus::UnsafeToAutoConnect {
-            tracing::warn!("skipping silent auto-connect: boot proxy recovery was unsafe");
+        if !self.config.get().silent_start {
             return None;
         }
-        if !self.config.get().resume_on_start {
+        if boot_status == BootRecoveryStatus::UnsafeToAutoConnect {
+            tracing::warn!("skipping silent auto-connect: boot proxy recovery was unsafe");
             return None;
         }
         if !self.snapshot().has_profile {
@@ -1689,9 +1712,6 @@ impl TideController {
             .await;
         match outcome {
             Ok(port) => {
-                if let Err(err) = self.config.update(|cfg| cfg.resume_on_start = true) {
-                    tracing::warn!(%err, "failed to persist resume_on_start=true");
-                }
                 self.update_snapshot(|s| {
                     s.engine_state = EngineRunState::Running;
                     s.proxy_state = ProxyOwnershipState::Owned;
@@ -1757,13 +1777,7 @@ impl TideController {
         self.cancel_delay_test();
         self.cancel_in_flight();
         let _guard = self.op_lock.lock().await;
-        let res = self.disconnect_locked().await;
-        if res.is_ok() {
-            if let Err(err) = self.config.update(|cfg| cfg.resume_on_start = false) {
-                tracing::warn!(%err, "failed to persist resume_on_start=false");
-            }
-        }
-        res
+        self.disconnect_locked().await
     }
 
     async fn disconnect_locked(&self) -> AppResult<ControllerSnapshot> {
@@ -1824,7 +1838,10 @@ impl TideController {
         };
         if applied {
             self.cancel_delay_test();
-            if let Err(err) = tx.confirm(paths, || self.reload_geo_locked()).await {
+            if let Err(err) = tx
+                .confirm(paths, |phase| self.reload_geo_locked(phase))
+                .await
+            {
                 if geo_updater::get_geo_assets_status(paths).pending_restart {
                     self.fail_session_locked(&err.to_string()).await;
                 }
@@ -1836,7 +1853,7 @@ impl TideController {
             pending_restart: !applied,
             used_proxy: active_port.is_some(),
             message: if applied {
-                "Country.mmdb 与 GeoSite.dat 已更新"
+                "Country.mmdb、GeoSite.dat 与 ruleset.yaml 已更新"
             } else {
                 "资源已校验，文件被占用，将在重启后生效"
             }
@@ -1845,7 +1862,7 @@ impl TideController {
         })
     }
 
-    async fn reload_geo_locked(&self) -> AppResult<()> {
+    async fn reload_geo_locked(&self, phase: geo_updater::Reload) -> AppResult<()> {
         let snap = self.snapshot();
         let running = snap.engine_state == EngineRunState::Running;
         let active = &self.paths.active_effective_file;
@@ -1860,19 +1877,61 @@ impl TideController {
             ));
         }
         let idx = self.profiles.snapshot();
-        self.validate_candidate_locked(active).await?;
-        self.apply_whole_and_verify_no_fallback(active, &idx.selections, idx.pool_mode)
-            .await?;
-        if idx.pool_mode {
-            self.verify_unified_groups_non_empty_locked().await?;
+        let candidate = &self.paths.candidate_effective_file;
+        // Rollback must not depend on the current contents of subscriptions.
+        let built = if idx.pool_mode && phase == geo_updater::Reload::Update {
+            let built = self.build_effective_from_index(&idx, None, None)?;
+            write_bytes_atomic(candidate, built.yaml.as_bytes())?;
+            Some(built)
+        } else {
+            None
+        };
+        let path = if built.is_some() { candidate } else { active };
+        let verified = async {
+            self.validate_candidate_locked(path).await?;
+            self.apply_whole_and_verify_no_fallback(path, &idx.selections, idx.pool_mode)
+                .await?;
+            if idx.pool_mode {
+                self.verify_unified_groups_non_empty_locked().await?;
+            }
+            if running {
+                let port = snap
+                    .mixed_port
+                    .ok_or_else(|| AppError::Internal("运行中的内核缺少代理端口".into()))?;
+                self.reapply_controlled_patch_and_verify(port, snap.mode)
+                    .await?;
+            }
+            Ok(())
+        }
+        .await;
+        self.finish_geo_reload(built, running, phase, verified)
+    }
+
+    fn finish_geo_reload(
+        &self,
+        built: Option<EffectiveBuild>,
+        running: bool,
+        phase: geo_updater::Reload,
+        verified: AppResult<()>,
+    ) -> AppResult<()> {
+        if built.is_some() {
+            let _ = std::fs::remove_file(&self.paths.candidate_effective_file);
+        }
+        verified?;
+        if phase == geo_updater::Reload::Rollback {
+            return Ok(());
+        }
+        if let Some(build) = &built {
+            write_bytes_atomic(&self.paths.active_effective_file, build.yaml.as_bytes())?;
+        }
+        let mut guard = self.state.lock().unwrap_or_else(|e| e.into_inner());
+        if let Some(build) = built {
+            guard.node_owner_map = build.node_owner_map;
+            guard.node_original_names = build.node_original_names;
+            guard.snapshot.config_revision = guard.snapshot.config_revision.saturating_add(1);
         }
         if running {
-            let port = snap
-                .mixed_port
-                .ok_or_else(|| AppError::Internal("运行中的内核缺少代理端口".into()))?;
-            self.reapply_controlled_patch_and_verify(port, snap.mode)
-                .await?;
-            self.update_snapshot(|s| s.route_generation = s.route_generation.saturating_add(1));
+            guard.snapshot.route_generation = guard.snapshot.route_generation.saturating_add(1);
         }
         Ok(())
     }
@@ -3161,8 +3220,14 @@ impl TideController {
                 });
             }
             let base_id = preferred_base_id.or(index.pool_base_profile_id.as_deref());
-            let composed =
-                compose_pool_yaml_with_tuning(&sources, base_id, RulesetPreset::BuiltinV1, tuning)?;
+            let effective_ruleset = load_effective_ruleset(&self.paths.concord_ruleset);
+            let composed = compose_pool_yaml_with_ruleset(
+                &sources,
+                base_id,
+                RulesetPreset::BuiltinV1,
+                Some(&effective_ruleset.rules),
+                tuning,
+            )?;
             Ok(EffectiveBuild {
                 yaml: composed.yaml,
                 node_owner_map: composed.node_owner_map,
@@ -3207,6 +3272,7 @@ impl TideController {
     fn ensure_geo_assets_for_mode(&self, use_unified_rules: bool) -> AppResult<()> {
         geo_updater::ensure_consistent(&self.paths)?;
         let _ = self.paths.seed_geo_assets();
+        let _ = sync_builtin_ruleset(&self.paths.concord_ruleset);
         if !use_unified_rules {
             return Ok(());
         }
@@ -3944,6 +4010,73 @@ impl TideController {
 mod tests {
     use super::*;
 
+    #[test]
+    fn geo_patch_failure_and_rollback_preserve_active_snapshot() {
+        use geo_updater::Reload;
+        let (_tmp, c) = fixture();
+        let active = &c.paths.active_effective_file;
+        let candidate = &c.paths.candidate_effective_file;
+        write_bytes_atomic(active, b"baseline").unwrap();
+        write_bytes_atomic(candidate, b"new").unwrap();
+        let before = c.snapshot();
+        let build = || EffectiveBuild {
+            yaml: "new".into(),
+            node_owner_map: HashMap::from([("node".into(), "owner".into())]),
+            node_original_names: HashMap::from([("node".into(), "original".into())]),
+            effective_base_profile_id: None,
+        };
+        assert!(c
+            .finish_geo_reload(
+                Some(build()),
+                true,
+                Reload::Update,
+                Err(AppError::Conflict("patch failed".into()))
+            )
+            .is_err());
+        c.finish_geo_reload(None, true, Reload::Rollback, Ok(()))
+            .unwrap();
+        assert_eq!(std::fs::read(active).unwrap(), b"baseline");
+        assert!(!candidate.exists());
+        {
+            let state = c.state.lock().unwrap();
+            assert!(state.node_owner_map.is_empty());
+            assert!(state.node_original_names.is_empty());
+            assert_eq!(state.snapshot.config_revision, before.config_revision);
+            assert_eq!(state.snapshot.route_generation, before.route_generation);
+        }
+        c.finish_geo_reload(Some(build()), true, Reload::Update, Ok(()))
+            .unwrap();
+        assert_eq!(std::fs::read(active).unwrap(), b"new");
+        let state = c.state.lock().unwrap();
+        assert_eq!(state.node_owner_map["node"], "owner");
+        assert_eq!(state.node_original_names["node"], "original");
+        assert_eq!(state.snapshot.config_revision, before.config_revision + 1);
+        assert_eq!(state.snapshot.route_generation, before.route_generation + 1);
+    }
+
+    #[test]
+    fn concurrent_silent_start_writes_match_disk() {
+        let (_tmp, c) = fixture();
+        let barrier = std::sync::Barrier::new(8);
+        std::thread::scope(|scope| {
+            for i in 0..8 {
+                let enabled = i % 2 == 0;
+                let c = &c;
+                let barrier = &barrier;
+                scope.spawn(move || {
+                    barrier.wait();
+                    assert_eq!(
+                        c.set_silent_start_enabled(enabled).unwrap().silent_start,
+                        enabled
+                    );
+                });
+            }
+        });
+        let disk = ConfigStore::load_from_dir(c.paths.data_dir.clone()).get();
+        assert_eq!(disk.silent_start, c.snapshot().silent_start);
+        assert_eq!(disk.silent_start, c.config.get().silent_start);
+    }
+
     fn fixture() -> (tempfile::TempDir, Arc<TideController>) {
         let tmp = tempfile::tempdir().unwrap();
         let paths = Arc::new(PortablePaths::from_root(tmp.path()));
@@ -4452,6 +4585,35 @@ proxies:
             .await
             .unwrap();
         eprintln!("=== GROUPS AFTER GLOBAL SELECT ===\n{}", groups_after);
+
+        // No subscription files exist in this fixture. A rollback must still
+        // load the last active pool directly, without rebuilding its sources.
+        write_bytes_atomic(&paths.active_effective_file, composed.yaml.as_bytes()).unwrap();
+        controller
+            .profiles
+            .update(|idx| {
+                idx.pool_mode = true;
+                idx.selections = sel;
+            })
+            .unwrap();
+        controller.update_snapshot(|s| s.has_profile = true);
+        let before = controller.snapshot();
+        controller
+            .reload_geo_locked(geo_updater::Reload::Rollback)
+            .await
+            .unwrap();
+        assert_eq!(
+            controller.snapshot().config_revision,
+            before.config_revision
+        );
+        assert_eq!(
+            controller.snapshot().route_generation,
+            before.route_generation
+        );
+        assert_eq!(
+            std::fs::read_to_string(&paths.active_effective_file).unwrap(),
+            composed.yaml
+        );
 
         // Terminate only this test's own child, without touching WinINet.
         controller

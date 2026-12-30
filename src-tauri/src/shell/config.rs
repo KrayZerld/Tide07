@@ -114,10 +114,12 @@ pub struct AppConfig {
     /// Persisted tunnel mode (`"rule"` | `"global"` | `"direct"`).
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub proxy_mode: Option<String>,
-    /// Persisted user intent to resume proxy connection on silent autostart.
-    /// Updated only on explicit connect/disconnect (never cleared by shutdown cleanup).
+    /// Legacy config.json compatibility only. Startup uses silent_start.
     #[serde(default)]
     pub resume_on_start: bool,
+    /// When true, every launch starts headless in tray and auto-connects the proxy (subject to safety gates).
+    #[serde(default)]
+    pub silent_start: bool,
     /// Selected built-in service connectivity preset IDs (1..=8 items).
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub service_check_ids: Option<Vec<String>>,
@@ -140,6 +142,7 @@ impl Default for AppConfig {
             window_geometry: None,
             proxy_mode: None,
             resume_on_start: false,
+            silent_start: false,
             service_check_ids: None,
             ipv6_enabled: false,
             direct_rules: Vec::new(),
@@ -265,6 +268,13 @@ mod tests {
     use super::*;
     use crate::shell::window_geometry::NormalBounds;
     use tempfile::TempDir;
+
+    #[test]
+    fn legacy_resume_does_not_enable_silent_start() {
+        let config: AppConfig = serde_json::from_str(r#"{"resumeOnStart":true}"#).unwrap();
+        assert!(config.resume_on_start);
+        assert!(!config.silent_start);
+    }
 
     #[test]
     fn persists_config_atomically_and_parses_theme_mode() {

@@ -1,6 +1,6 @@
 [package]
 name = "tide07"
-version = "0.5.2"
+version = "0.5.3"
 description = "Tide07 — Minimalist Portable Concord Proxy Client"
 authors = ["KrayZerld & Geminyan & Whispyrm"]
 license = "GPL-3.0-or-later"

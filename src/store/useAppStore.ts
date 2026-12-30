@@ -57,6 +57,7 @@ interface AppState {
 
   autostart: AutostartStatus | null;
   updatingAutostart: boolean;
+  updatingSilentStart: boolean;
   geoStatus: GeoAssetsStatus | null;
   updatingGeo: boolean;
 
@@ -110,6 +111,7 @@ interface AppState {
 
   refreshAutostart: () => Promise<void>;
   setAutostart: (enabled: boolean) => Promise<void>;
+  setSilentStart: (enabled: boolean) => Promise<void>;
   refreshGeoStatus: () => Promise<void>;
   updateGeoAssets: () => Promise<void>;
   refreshServicePresets: () => Promise<void>;
@@ -432,6 +434,7 @@ export const useAppStore = create<AppState>((set, get) => ({
 
   autostart: null,
   updatingAutostart: false,
+  updatingSilentStart: false,
   geoStatus: null,
   updatingGeo: false,
 
@@ -1169,14 +1172,32 @@ export const useAppStore = create<AppState>((set, get) => ({
       const autostart = await api.setAutostartEnabled(enabled);
       set({ autostart, updatingAutostart: false });
       const msg = enabled
-        ? "已开启开机静默启动（用户级注册表，无需管理员权限）"
-        : "已关闭开机静默启动";
+        ? "已开启开机自启动（用户级注册表，无需管理员权限）"
+        : "已关闭开机自启动";
       useToastStore.getState().pushToast("success", msg);
     } catch (err) {
       set({ updatingAutostart: false });
       useToastStore
         .getState()
-        .pushToast("error", formatError(err, "更新开机启动设置失败").message);
+        .pushToast("error", formatError(err, "更新开机自启动设置失败").message);
+    }
+  },
+
+  setSilentStart: async (enabled) => {
+    if (!isTauriRuntime() || get().updatingSilentStart) return;
+    set({ updatingSilentStart: true });
+    try {
+      const snap = await api.setSilentStartEnabled(enabled);
+      set({ controller: snap, updatingSilentStart: false });
+      const msg = enabled
+        ? "已开启静默启动（启动时驻留托盘并自动开启代理）"
+        : "已关闭静默启动";
+      useToastStore.getState().pushToast("success", msg);
+    } catch (err) {
+      set({ updatingSilentStart: false });
+      useToastStore
+        .getState()
+        .pushToast("error", formatError(err, "更新静默启动设置失败").message);
     }
   },
 

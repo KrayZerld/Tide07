@@ -9,6 +9,9 @@ use futures_util::StreamExt;
 use serde::{Deserialize, Serialize};
 
 use crate::domain::portable::PortablePaths;
+use crate::domain::ruleset::{
+    builtin_ruleset, inspect_ruleset_file, parse_and_validate_ruleset_bytes,
+};
 use crate::domain::subscription::write_bytes_atomic;
 use crate::shell::error::{AppError, AppResult};
 
@@ -16,6 +19,8 @@ const MMDB_DOWNLOAD_URL: &str =
     "https://github.com/MetaCubeX/meta-rules-dat/releases/download/latest/country.mmdb";
 const GEOSITE_DOWNLOAD_URL: &str =
     "https://github.com/MetaCubeX/meta-rules-dat/releases/download/latest/geosite.dat";
+const RULESET_DOWNLOAD_URL: &str =
+    "https://raw.githubusercontent.com/KrayZerld/Tide07/main/rules/ruleset.yaml";
 
 const MAX_GEO_FILE_BYTES: usize = 32 * 1024 * 1024;
 const MIN_MMDB_BYTES: usize = 256 * 1024;
@@ -47,6 +52,9 @@ pub struct GeoAssetInfo {
 pub struct GeoAssetsStatus {
     pub mmdb: GeoAssetInfo,
     pub geosite: GeoAssetInfo,
+    pub ruleset: GeoAssetInfo,
+    pub ruleset_revision: Option<u32>,
+    pub ruleset_rule_count: Option<usize>,
     pub pending_restart: bool,
 }
 
@@ -60,7 +68,8 @@ pub struct GeoUpdateResult {
     pub status: GeoAssetsStatus,
 }
 
-const NAMES: [&str; 2] = ["Country.mmdb", "GeoSite.dat"];
+const NAMES: [&str; 3] = ["Country.mmdb", "GeoSite.dat", "ruleset.yaml"];
+const TRANSACTION_VERSION: u32 = 3;
 
 #[derive(Debug, Serialize, Deserialize, PartialEq)]
 #[serde(deny_unknown_fields)]
@@ -87,18 +96,36 @@ impl Stamp {
     }
 }
 
-#[derive(Debug, Serialize, Deserialize)]
-#[serde(deny_unknown_fields)]
-pub(super) struct GeoTransaction {
+#[derive(Deserialize)]
+struct TransactionHeader {
     version: u32,
-    // Until Concord confirms the new pair, a crash must undo both writes.
+}
+
+pub(super) type GeoTransaction = Transaction<3>;
+
+enum Pending {
+    Legacy(Transaction<2>),
+    Current(GeoTransaction),
+}
+
+#[derive(Debug, Serialize, Deserialize)]
+#[serde(
+    deny_unknown_fields,
+    bound(
+        serialize = "[Stamp; N]: Serialize, [Option<Stamp>; N]: Serialize",
+        deserialize = "[Stamp; N]: Deserialize<'de>, [Option<Stamp>; N]: Deserialize<'de>"
+    )
+)]
+pub(super) struct Transaction<const N: usize> {
+    version: u32,
+    // Until Concord confirms the updated resource set, a crash must undo all writes.
     deferred: bool,
-    staged: [Stamp; 2],
-    original: [Option<Stamp>; 2],
+    staged: [Stamp; N],
+    original: [Option<Stamp>; N],
 }
 
 pub(super) struct Download {
-    bytes: [Vec<u8>; 2],
+    bytes: [Vec<u8>; 3],
     _guard: UpdateInFlightGuard,
 }
 
@@ -137,9 +164,13 @@ fn inspect_file(path: &Path) -> GeoAssetInfo {
 }
 
 pub fn get_geo_assets_status(paths: &PortablePaths) -> GeoAssetsStatus {
+    let ruleset_meta = inspect_ruleset_file(&paths.concord_ruleset);
     GeoAssetsStatus {
         mmdb: inspect_file(&paths.concord_mmdb),
         geosite: inspect_file(&paths.concord_geosite),
+        ruleset: inspect_file(&paths.concord_ruleset),
+        ruleset_revision: ruleset_meta.map(|(rev, _)| rev),
+        ruleset_rule_count: ruleset_meta.map(|(_, count)| count),
         pending_restart: pending_manifest_path(paths).is_file(),
     }
 }
@@ -310,22 +341,46 @@ pub(super) async fn download_geo_assets(active_mixed_port: Option<u16>) -> AppRe
 
     let client = build_geo_client(active_mixed_port)?;
 
-    let (mmdb_bytes, geosite_bytes) = tokio::try_join!(
+    let (mmdb_bytes, geosite_bytes, ruleset_bytes) = tokio::try_join!(
         download_geo_asset(&client, MMDB_DOWNLOAD_URL, "Country.mmdb"),
         download_geo_asset(&client, GEOSITE_DOWNLOAD_URL, "GeoSite.dat"),
+        download_geo_asset(&client, RULESET_DOWNLOAD_URL, "ruleset.yaml"),
     )?;
 
     validate_mmdb_bytes(&mmdb_bytes)?;
     validate_geosite_bytes(&geosite_bytes)?;
+    parse_and_validate_ruleset_bytes(&ruleset_bytes)?;
 
     Ok(Download {
-        bytes: [mmdb_bytes, geosite_bytes],
+        bytes: [mmdb_bytes, geosite_bytes, ruleset_bytes],
         _guard,
     })
 }
 
-fn targets(paths: &PortablePaths) -> [&Path; 2] {
-    [&paths.concord_mmdb, &paths.concord_geosite]
+fn targets(paths: &PortablePaths) -> [&Path; 3] {
+    [
+        &paths.concord_mmdb,
+        &paths.concord_geosite,
+        &paths.concord_ruleset,
+    ]
+}
+
+fn check_revision(paths: &PortablePaths, bytes: &[u8]) -> AppResult<()> {
+    let revision = parse_and_validate_ruleset_bytes(bytes)?.revision;
+    let local = read_existing_file_strict(&paths.concord_ruleset)?
+        .and_then(|b| parse_and_validate_ruleset_bytes(&b).ok())
+        .map_or(0, |rs| rs.revision);
+    let minimum = local.max(builtin_ruleset().revision);
+    if revision < minimum {
+        return Err(AppError::InvalidInput(format!("拒绝规则集版本倒退：ruleset.yaml 修订号 {revision} 低于本地与内置规则的最高修订号 {minimum}")));
+    }
+    Ok(())
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(super) enum Reload {
+    Update,
+    Rollback,
 }
 
 impl GeoTransaction {
@@ -333,15 +388,16 @@ impl GeoTransaction {
         if pending_manifest_path(paths).try_exists()? {
             return Err(AppError::Conflict("已有待恢复的 Geo 更新，请先重启".into()));
         }
+        check_revision(paths, &download.bytes[2])?;
         for (name, data) in NAMES.iter().zip(&download.bytes) {
             write_bytes_atomic(&staging_dir(paths).join(name), data)?;
         }
-        let mut original = [None, None];
+        let mut original = [None, None, None];
         for (i, path) in targets(paths).iter().enumerate() {
             if let Some(bytes) = read_existing_file_strict(path)? {
                 if bytes.len() > MAX_GEO_FILE_BYTES {
                     return Err(AppError::InvalidInput(
-                        "旧 Geo 资源过大，无法安全备份".into(),
+                        "旧路由资源过大，无法安全备份".into(),
                     ));
                 }
                 write_bytes_atomic(&backup_dir(paths).join(NAMES[i]), &bytes)?;
@@ -349,24 +405,13 @@ impl GeoTransaction {
             }
         }
         let tx = Self {
-            version: 2,
+            version: TRANSACTION_VERSION,
             deferred: false,
             staged: download.bytes.each_ref().map(|b| Stamp::of(b)),
             original,
         };
         tx.persist(paths)?;
         Ok(tx)
-    }
-
-    fn persist(&self, paths: &PortablePaths) -> AppResult<()> {
-        write_bytes_atomic(&pending_manifest_path(paths), &serde_json::to_vec(self)?)
-    }
-
-    fn install(paths: &PortablePaths, bytes: &[Vec<u8>; 2]) -> AppResult<()> {
-        for (path, data) in targets(paths).iter().zip(bytes) {
-            write_atomic_with_retry(path, data)?;
-        }
-        Ok(())
     }
 
     pub(super) fn replace(
@@ -394,12 +439,12 @@ impl GeoTransaction {
     pub(super) async fn confirm<F: std::future::Future<Output = AppResult<()>>>(
         &self,
         paths: &PortablePaths,
-        mut reload: impl FnMut() -> F,
+        mut reload: impl FnMut(Reload) -> F,
     ) -> AppResult<()> {
-        if let Err(err) = reload().await {
+        if let Err(err) = reload(Reload::Update).await {
             let recovery = async {
                 self.restore(paths)?;
-                reload().await?;
+                reload(Reload::Rollback).await?;
                 self.finish(paths)
             }
             .await;
@@ -414,19 +459,43 @@ impl GeoTransaction {
         }
         self.finish(paths)
     }
+}
+
+impl<const N: usize> Transaction<N> {
+    fn persist(&self, paths: &PortablePaths) -> AppResult<()>
+    where
+        Self: Serialize,
+    {
+        write_bytes_atomic(&pending_manifest_path(paths), &serde_json::to_vec(self)?)
+    }
+
+    fn install(paths: &PortablePaths, bytes: &[Vec<u8>; N]) -> AppResult<()> {
+        for (path, data) in targets(paths).iter().zip(bytes) {
+            write_atomic_with_retry(path, data)?;
+        }
+        Ok(())
+    }
 
     fn restore(&self, paths: &PortablePaths) -> AppResult<()> {
-        // Verify both backups before modifying either target. None means the file
+        // Verify all backups before modifying any target. None means the file
         // did not exist, even if an older transaction left a stale backup behind.
-        let mut old = [None, None];
+        let mut old: [Option<Vec<u8>>; N] = std::array::from_fn(|_| None);
         for (i, stamp) in self.original.iter().enumerate() {
             if let Some(stamp) = stamp {
                 old[i] = Some(stamp.read(&backup_dir(paths).join(NAMES[i]))?);
             }
         }
-        for (i, path) in targets(paths).iter().enumerate() {
+        for (i, path) in targets(paths).iter().take(N).enumerate() {
             let current = read_existing_file_strict(path)?;
             if current == old[i] {
+                continue;
+            }
+            // A deferred retry owns only its own partial writes. Preserve a
+            // ruleset synced or upgraded independently since the download.
+            if self.deferred
+                && *path == paths.concord_ruleset
+                && current.as_deref().map(Stamp::of).as_ref() != Some(&self.staged[i])
+            {
                 continue;
             }
             if let Some(bytes) = &old[i] {
@@ -445,7 +514,7 @@ impl GeoTransaction {
     fn finish(&self, paths: &PortablePaths) -> AppResult<()> {
         fs::remove_file(pending_manifest_path(paths))?;
         for dir in [staging_dir(paths), backup_dir(paths)] {
-            for name in NAMES {
+            for name in &NAMES[..N] {
                 let _ = fs::remove_file(dir.join(name));
             }
             let _ = fs::remove_dir(dir);
@@ -455,13 +524,16 @@ impl GeoTransaction {
 }
 
 pub(super) fn ensure_consistent(paths: &PortablePaths) -> AppResult<()> {
-    if load_transaction(paths)?.is_some_and(|tx| !tx.deferred) {
+    if load_transaction(paths)?.is_some_and(|tx| match tx {
+        Pending::Legacy(tx) => !tx.deferred,
+        Pending::Current(tx) => !tx.deferred,
+    }) {
         return Err(AppError::Conflict("Geo 事务未完成，请重启后恢复".into()));
     }
     Ok(())
 }
 
-fn load_transaction(paths: &PortablePaths) -> AppResult<Option<GeoTransaction>> {
+fn load_transaction(paths: &PortablePaths) -> AppResult<Option<Pending>> {
     let path = pending_manifest_path(paths);
     if !path.try_exists()? {
         return Ok(None);
@@ -469,45 +541,63 @@ fn load_transaction(paths: &PortablePaths) -> AppResult<Option<GeoTransaction>> 
     if fs::metadata(&path)?.len() > 16384 {
         return Err(AppError::InvalidInput("Geo 事务清单过大".into()));
     }
-    let tx: GeoTransaction = serde_json::from_slice(&fs::read(path)?)?;
-    if tx.version != 2 {
-        return Err(AppError::InvalidInput("未知 Geo 事务版本".into()));
-    }
-    Ok(Some(tx))
+    let bytes = fs::read(path)?;
+    let header: TransactionHeader = serde_json::from_slice(&bytes)?;
+    Ok(Some(match header.version {
+        2 => Pending::Legacy(serde_json::from_slice(&bytes)?),
+        TRANSACTION_VERSION => Pending::Current(serde_json::from_slice(&bytes)?),
+        version => {
+            return Err(AppError::InvalidInput(format!(
+                "未知路由资源事务版本 {version}"
+            )))
+        }
+    }))
 }
 
 pub fn apply_pending_geo_update(paths: &PortablePaths) -> AppResult<bool> {
-    let Some(tx) = load_transaction(paths)? else {
-        return Ok(false);
-    };
-    let staged = (|| -> AppResult<_> {
-        let stage = staging_dir(paths);
-        let mmdb = tx.staged[0].read(&stage.join(NAMES[0]))?;
-        let geosite = tx.staged[1].read(&stage.join(NAMES[1]))?;
-        validate_mmdb_bytes(&mmdb)?;
-        validate_geosite_bytes(&geosite)?;
-        Ok([mmdb, geosite])
-    })();
-    // Undo a partial swap first, including an interrupted previous cold retry.
-    tx.restore(paths)?;
-    let bytes = match staged {
-        Ok(bytes) => bytes,
-        Err(err) => {
-            tx.finish(paths)?;
-            return Err(err);
+    match load_transaction(paths)? {
+        None => Ok(false),
+        Some(Pending::Legacy(tx)) => tx.recover(paths),
+        Some(Pending::Current(tx)) => tx.recover(paths),
+    }
+}
+
+impl<const N: usize> Transaction<N> {
+    fn recover(&self, paths: &PortablePaths) -> AppResult<bool> {
+        self.restore(paths)?;
+        if !self.deferred {
+            self.finish(paths)?;
+            return Ok(false);
         }
-    };
-    if tx.deferred {
-        if let Err(err) = GeoTransaction::install(paths, &bytes) {
-            tx.restore(paths)?;
+        let staged = (|| -> AppResult<_> {
+            let mut bytes = std::array::from_fn(|_| Vec::new());
+            for (i, stamp) in self.staged.iter().enumerate() {
+                bytes[i] = stamp.read(&staging_dir(paths).join(NAMES[i]))?;
+            }
+            validate_mmdb_bytes(&bytes[0])?;
+            validate_geosite_bytes(&bytes[1])?;
+            if let Some(ruleset) = bytes.get(2) {
+                check_revision(paths, ruleset)?;
+            }
+            Ok(bytes)
+        })();
+        let bytes = match staged {
+            Ok(bytes) => bytes,
+            Err(err) => {
+                self.finish(paths)?;
+                return Err(err);
+            }
+        };
+        if let Err(err) = Self::install(paths, &bytes) {
+            self.restore(paths)?;
             if is_sharing_or_lock_error(&err) {
                 return Ok(false);
             }
             return Err(err);
         }
+        self.finish(paths)?;
+        Ok(true)
     }
-    tx.finish(paths)?;
-    Ok(tx.deferred)
 }
 
 #[cfg(test)]

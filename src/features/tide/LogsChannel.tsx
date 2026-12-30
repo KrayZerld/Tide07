@@ -588,7 +588,7 @@ export function LogsChannel() {
 
   return (
     <div className="h-full flex flex-col overflow-hidden bg-[var(--swiss-bg)]">
-      <div className="shrink-0 w-full max-w-[1440px] mx-auto px-8 pt-7 pb-4">
+      <div className="shrink-0 w-full max-w-[1440px] mx-auto px-4 sm:px-8 pt-7 pb-4">
         <PageHeader
           eyebrow="04 · CONNECTIONS"
           title="连接"
@@ -760,7 +760,7 @@ export function LogsChannel() {
       </div>
 
       {/* Frameless Editorial Stream Stage */}
-      <div className="flex-1 min-h-0 px-8 pb-6">
+      <div className="flex-1 min-h-0 px-4 sm:px-8 pb-6">
         <div className="h-full w-full max-w-[1440px] mx-auto flex flex-col overflow-hidden">
           {/* Sub-bar: Route Filter Tabs + Stream Status Metadata */}
           <div className="shrink-0 pb-2.5 border-b border-[var(--swiss-rule)] flex items-end justify-between gap-4">

@@ -21,11 +21,53 @@ function formatUpdatedAt(ms: number | null | undefined): string {
   return `${d.getFullYear()}-${pad(d.getMonth() + 1)}-${pad(d.getDate())} ${pad(d.getHours())}:${pad(d.getMinutes())}`;
 }
 
+function InlineSwitch({
+  checked,
+  disabled,
+  ariaLabel,
+  onToggle,
+}: {
+  checked: boolean;
+  disabled?: boolean;
+  ariaLabel: string;
+  onToggle: () => void;
+}) {
+  return (
+    <button
+      type="button"
+      role="switch"
+      aria-checked={checked}
+      aria-label={ariaLabel}
+      disabled={disabled}
+      onClick={onToggle}
+      className="shrink-0 inline-flex items-center gap-2 font-mono text-[10.5px] tracking-[0.16em] uppercase transition-colors cursor-pointer disabled:opacity-35 disabled:cursor-not-allowed"
+    >
+      <span
+        className={
+          checked
+            ? "text-[var(--swiss-ink)] font-medium"
+            : "text-[var(--swiss-ink-muted)] hover:text-[var(--swiss-ink-secondary)]"
+        }
+      >
+        {checked ? "ON" : "OFF"}
+      </span>
+      <span
+        className={`w-2 h-2 rounded-full transition-colors ${
+          checked
+            ? "bg-[var(--brand-signal)]"
+            : "border border-[var(--swiss-ink-muted)] bg-transparent"
+        }`}
+      />
+    </button>
+  );
+}
+
 export function SettingsChannel() {
   const runtimeSummary = useAppStore((s) => s.runtimeSummary);
   const controller = useAppStore((s) => s.controller);
   const autostart = useAppStore((s) => s.autostart);
   const updatingAutostart = useAppStore((s) => s.updatingAutostart);
+  const updatingSilentStart = useAppStore((s) => s.updatingSilentStart);
   const updatingIpv6 = useAppStore((s) => s.updatingIpv6);
   const savingPersonalRules = useAppStore((s) => s.savingPersonalRules);
   const geoStatus = useAppStore((s) => s.geoStatus);
@@ -38,6 +80,7 @@ export function SettingsChannel() {
 
   const refreshAutostart = useAppStore((s) => s.refreshAutostart);
   const setAutostart = useAppStore((s) => s.setAutostart);
+  const setSilentStart = useAppStore((s) => s.setSilentStart);
   const setIpv6Enabled = useAppStore((s) => s.setIpv6Enabled);
   const setPersonalRules = useAppStore((s) => s.setPersonalRules);
   const refreshGeoStatus = useAppStore((s) => s.refreshGeoStatus);
@@ -136,7 +179,12 @@ export function SettingsChannel() {
     }, 1800);
   };
 
+  const platform = runtimeSummary?.platform;
+  const isWindows = platform === "windows";
+  const isDesktop =
+    platform != null && platform !== "android" && platform !== "ios";
   const autostartEnabled = autostart?.enabled ?? false;
+  const silentStartEnabled = controller?.silentStart ?? false;
   const ipv6Enabled = controller?.ipv6Enabled ?? false;
 
   const handleSavePersonalRules = async () => {
@@ -156,7 +204,7 @@ export function SettingsChannel() {
 
   return (
     <div className="h-full overflow-y-auto bg-[var(--swiss-bg)]">
-      <div className="page-enter w-full max-w-[1440px] mx-auto px-8 py-7">
+      <div className="page-enter w-full max-w-[1440px] mx-auto px-4 sm:px-8 py-7">
         <PageHeader eyebrow="05 · CONFIGS" title="系统配置" />
 
         {/* Upper Editorial Spread: Startup & Release | Offline Routing Resources */}
@@ -165,89 +213,72 @@ export function SettingsChannel() {
           <div className="lg:col-span-6 lg:pr-10 py-5 lg:border-r lg:border-[var(--swiss-rule)] space-y-3.5">
             <div className="flex items-center justify-between gap-3 font-mono text-[10px] tracking-[0.22em] uppercase text-[var(--swiss-ink-muted)]">
               <span>01 · STARTUP &amp; RELEASE</span>
-              <span className="tracking-[0.14em]">HKCU · ZERO UAC</span>
+              {isWindows && <span className="tracking-[0.14em]">HKCU · ZERO UAC</span>}
             </div>
 
             <div className="divide-y divide-[var(--swiss-rule)] border-t border-[var(--swiss-rule)]">
-              {/* Zero-UAC Silent Autostart */}
-              <div className="h-[52px] flex items-center justify-between gap-6">
-                <div className="min-w-0 flex items-center gap-2.5 flex-wrap">
-                  <span className="text-[14.5px] font-medium text-[var(--swiss-ink)]">
-                    开机静默启动
-                  </span>
-                  {autostart?.pathMismatch && (
-                    <span className="font-mono text-[10px] text-[var(--swiss-warning)]">
-                      / 旧便携路径待更新
-                    </span>
-                  )}
-                </div>
+              {isDesktop && (
+                <>
+                  {/* Zero-UAC Autostart */}
+                  <div className="min-h-[52px] py-2 flex items-center justify-between gap-6">
+                    <div className="min-w-0 flex items-center gap-2.5 flex-wrap">
+                      <span className="text-[14.5px] font-medium text-[var(--swiss-ink)]">
+                        开机自启动
+                      </span>
+                      {autostart?.pathMismatch && (
+                        <span className="font-mono text-[10px] text-[var(--swiss-warning)]">
+                          / 旧便携路径待更新
+                        </span>
+                      )}
+                    </div>
 
-                <button
-                  type="button"
-                  role="switch"
-                  aria-checked={autostartEnabled}
-                  aria-label="开机静默启动开关"
-                  disabled={updatingAutostart || autostart?.supported === false}
-                  onClick={() => void setAutostart(!autostartEnabled)}
-                  className="shrink-0 inline-flex items-center gap-2 font-mono text-[10.5px] tracking-[0.16em] uppercase transition-colors cursor-pointer disabled:opacity-35 disabled:cursor-not-allowed"
-                >
-                  <span
-                    className={
-                      autostartEnabled
-                        ? "text-[var(--swiss-ink)] font-medium"
-                        : "text-[var(--swiss-ink-muted)] hover:text-[var(--swiss-ink-secondary)]"
-                    }
-                  >
-                    {autostartEnabled ? "ON" : "OFF"}
-                  </span>
-                  <span
-                    className={`w-2 h-2 rounded-full transition-colors ${
-                      autostartEnabled
-                        ? "bg-[var(--brand-signal)]"
-                        : "border border-[var(--swiss-ink-muted)] bg-transparent"
-                    }`}
-                  />
-                </button>
-              </div>
+                    <InlineSwitch
+                      checked={autostartEnabled}
+                      disabled={updatingAutostart || autostart?.supported === false}
+                      ariaLabel="开机自启动开关"
+                      onToggle={() => void setAutostart(!autostartEnabled)}
+                    />
+                  </div>
+
+                  {/* Silent Start (Headless Tray + Auto-Connect Proxy) */}
+                  <div className="min-h-[52px] py-2 flex items-center justify-between gap-6">
+                    <div className="min-w-0 flex items-center gap-2.5 flex-wrap">
+                      <span className="text-[14.5px] font-medium text-[var(--swiss-ink)]">
+                        静默启动
+                      </span>
+                      <span className="font-mono text-[10px] text-[var(--swiss-ink-muted)]">
+                        / 启动时驻留托盘并静默开启代理
+                      </span>
+                    </div>
+
+                    <InlineSwitch
+                      checked={silentStartEnabled}
+                      disabled={updatingSilentStart || controller === null}
+                      ariaLabel="静默启动开关"
+                      onToggle={() => void setSilentStart(!silentStartEnabled)}
+                    />
+                  </div>
+                </>
+              )}
 
               {/* IPv6 Preference */}
-              <div className="h-[52px] flex items-center justify-between gap-6">
+              <div className="min-h-[52px] py-2 flex items-center justify-between gap-6">
                 <div className="min-w-0 flex items-center gap-2.5 flex-wrap">
                   <span className="text-[14.5px] font-medium text-[var(--swiss-ink)]">
                     IPv6 解析与转发
                   </span>
                 </div>
 
-                <button
-                  type="button"
-                  role="switch"
-                  aria-checked={ipv6Enabled}
-                  aria-label="IPv6 解析与转发开关"
-                  disabled={updatingIpv6}
-                  onClick={() => void setIpv6Enabled(!ipv6Enabled)}
-                  className="shrink-0 inline-flex items-center gap-2 font-mono text-[10.5px] tracking-[0.16em] uppercase transition-colors cursor-pointer disabled:opacity-35 disabled:cursor-not-allowed"
-                >
-                  <span
-                    className={
-                      ipv6Enabled
-                        ? "text-[var(--swiss-ink)] font-medium"
-                        : "text-[var(--swiss-ink-muted)] hover:text-[var(--swiss-ink-secondary)]"
-                    }
-                  >
-                    {ipv6Enabled ? "ON" : "OFF"}
-                  </span>
-                  <span
-                    className={`w-2 h-2 rounded-full transition-colors ${
-                      ipv6Enabled
-                        ? "bg-[var(--brand-signal)]"
-                        : "border border-[var(--swiss-ink-muted)] bg-transparent"
-                    }`}
-                  />
-                </button>
+                <InlineSwitch
+                  checked={ipv6Enabled}
+                  disabled={updatingIpv6 || controller === null}
+                  ariaLabel="IPv6 解析与转发开关"
+                  onToggle={() => void setIpv6Enabled(!ipv6Enabled)}
+                />
               </div>
 
               {/* Manual GitHub Releases Update Check (Popup-only result; button swaps to DOWNLOAD) */}
-              <div className="h-[52px] flex items-center justify-between gap-6">
+              <div className="min-h-[52px] py-2 flex items-center justify-between gap-6">
                 <span className="text-[14.5px] font-medium text-[var(--swiss-ink)]">
                   检查更新
                 </span>
@@ -279,14 +310,19 @@ export function SettingsChannel() {
           {/* Right Column: Offline Routing Resources */}
           <div className="lg:col-span-6 lg:pl-10 py-5 space-y-3.5">
             <div className="flex items-center justify-between gap-3">
-              <span className="font-mono text-[10px] tracking-[0.22em] uppercase text-[var(--swiss-ink-muted)]">
-                02 · ROUTING RESOURCES
-              </span>
+              <div className="min-w-0 flex items-baseline gap-2.5 flex-wrap font-mono text-[10px] tracking-[0.22em] uppercase text-[var(--swiss-ink-muted)]">
+                <span>02 · ROUTING RESOURCES</span>
+                {geoStatus?.pendingRestart && (
+                  <span className="tracking-normal normal-case text-[var(--swiss-warning)]">
+                    / 已下载 · 重启生效
+                  </span>
+                )}
+              </div>
               <button
                 type="button"
                 disabled={updatingGeo}
                 onClick={() => void updateGeoAssets()}
-                className="inline-flex items-center gap-1.5 font-mono text-[10.5px] tracking-[0.14em] uppercase text-[var(--swiss-ink-secondary)] hover:text-[var(--swiss-ink)] underline underline-offset-4 decoration-[var(--swiss-rule-strong)] transition-colors cursor-pointer disabled:opacity-40 disabled:cursor-not-allowed"
+                className="shrink-0 inline-flex items-center gap-1.5 font-mono text-[10.5px] tracking-[0.14em] uppercase text-[var(--swiss-ink-secondary)] hover:text-[var(--swiss-ink)] underline underline-offset-4 decoration-[var(--swiss-rule-strong)] transition-colors cursor-pointer disabled:opacity-40 disabled:cursor-not-allowed"
               >
                 <RefreshCw className={`w-3 h-3 ${updatingGeo ? "animate-spin" : ""}`} />
                 <span>{updatingGeo ? "UPDATING" : "UPDATE ALL"}</span>
@@ -294,7 +330,7 @@ export function SettingsChannel() {
             </div>
 
             <div className="divide-y divide-[var(--swiss-rule)] border-t border-[var(--swiss-rule)]">
-              <div className="h-[52px] flex items-center justify-between gap-4">
+              <div className="min-h-[52px] py-2 flex items-center justify-between gap-4">
                 <div className="font-mono text-[13.5px] font-medium text-[var(--swiss-ink)]">
                   Country.mmdb
                 </div>
@@ -315,14 +351,9 @@ export function SettingsChannel() {
                 </div>
               </div>
 
-              <div className="h-[52px] flex items-center justify-between gap-4">
-                <div className="font-mono text-[13.5px] font-medium text-[var(--swiss-ink)] flex items-baseline gap-2.5 flex-wrap">
-                  <span>GeoSite.dat</span>
-                  {geoStatus?.pendingRestart && (
-                    <span className="text-[10.5px] text-[var(--swiss-warning)]">
-                      / 已下载 · 重启生效
-                    </span>
-                  )}
+              <div className="min-h-[52px] py-2 flex items-center justify-between gap-4">
+                <div className="font-mono text-[13.5px] font-medium text-[var(--swiss-ink)]">
+                  GeoSite.dat
                 </div>
                 <div className="flex items-baseline gap-2.5 font-mono tabular-nums text-[12px]">
                   <span className="text-[var(--swiss-ink)]">
@@ -335,6 +366,42 @@ export function SettingsChannel() {
                       <span className="text-[var(--swiss-rule-strong)]">·</span>
                       <span className="text-[11px] text-[var(--swiss-ink-muted)]">
                         {formatUpdatedAt(geoStatus.geosite.updatedAtMs)}
+                      </span>
+                    </>
+                  )}
+                </div>
+              </div>
+
+              <div className="min-h-[52px] py-2 flex items-center justify-between gap-4">
+                <div className="font-mono text-[13.5px] font-medium text-[var(--swiss-ink)] flex items-baseline gap-2.5 flex-wrap">
+                  <span>ruleset.yaml</span>
+                  {geoStatus?.ruleset.exists && geoStatus.rulesetRevision != null && (
+                    <span className="text-[10.5px] text-[var(--swiss-ink-muted)]">
+                      / r{geoStatus.rulesetRevision}
+                      {geoStatus.rulesetRuleCount != null
+                        ? ` · ${geoStatus.rulesetRuleCount} 条`
+                        : ""}
+                    </span>
+                  )}
+                  {geoStatus?.ruleset.exists && geoStatus.rulesetRevision == null && (
+                    <span className="text-[10.5px] text-[var(--swiss-warning)]">
+                      / 规则异常 · 已回退内置
+                    </span>
+                  )}
+                </div>
+                <div className="flex items-baseline gap-2.5 font-mono tabular-nums text-[12px]">
+                  <span className="text-[var(--swiss-ink)]">
+                    {geoStatus === null
+                      ? "读取中"
+                      : geoStatus.ruleset.exists
+                        ? formatBytes(geoStatus.ruleset.sizeBytes)
+                        : "内置默认"}
+                  </span>
+                  {geoStatus?.ruleset.exists && (
+                    <>
+                      <span className="text-[var(--swiss-rule-strong)]">·</span>
+                      <span className="text-[11px] text-[var(--swiss-ink-muted)]">
+                        {formatUpdatedAt(geoStatus.ruleset.updatedAtMs)}
                       </span>
                     </>
                   )}
@@ -457,42 +524,44 @@ export function SettingsChannel() {
           </div>
         </section>
 
-        {/* Bottom Section: Portable Storage Index */}
-        <section className="py-5 space-y-3">
-          <div className="flex items-center justify-between gap-4 font-mono text-[10px] tracking-[0.22em] uppercase text-[var(--swiss-ink-muted)]">
-            <span>05 · PORTABLE STORAGE</span>
-            <span className="tracking-[0.12em]">CLICK ROW TO COPY</span>
-          </div>
+        {/* Bottom Section: Portable Storage Index (Desktop Only) */}
+        {isDesktop && (
+          <section className="py-5 space-y-3">
+            <div className="flex items-center justify-between gap-4 font-mono text-[10px] tracking-[0.22em] uppercase text-[var(--swiss-ink-muted)]">
+              <span>05 · PORTABLE STORAGE</span>
+              <span className="tracking-[0.12em]">CLICK ROW TO COPY</span>
+            </div>
 
-          <div className="divide-y divide-[var(--swiss-rule)] border-t border-b border-[var(--swiss-rule)]">
-            {rows.map((row) => {
-              const copied = copiedId === row.id;
-              return (
-                <button
-                  key={row.id}
-                  type="button"
-                  onClick={() => void handleCopy(row)}
-                  data-tooltip={copied ? "已复制到剪贴板" : "点击复制完整路径"}
-                  className="group w-[calc(100%+1rem)] -mx-2 px-2 py-2.5 rounded-[3px] flex items-baseline justify-between gap-6 text-left hover:bg-[var(--swiss-surface)]/45 transition-colors cursor-pointer"
-                >
-                  <span className="font-mono text-[10px] tracking-[0.16em] uppercase text-[var(--swiss-ink-muted)] w-36 shrink-0">
-                    {row.label}
-                  </span>
-                  <span className="flex-1 min-w-0 font-mono text-[12px] font-normal text-[var(--swiss-ink)] break-all">
-                    {row.value}
-                  </span>
-                  <span className="shrink-0 text-[var(--swiss-ink-muted)] group-hover:text-[var(--swiss-ink)] transition-colors">
-                    {copied ? (
-                      <Check className="w-3.5 h-3.5 text-[var(--swiss-success)]" />
-                    ) : (
-                      <Copy className="w-3.5 h-3.5" />
-                    )}
-                  </span>
-                </button>
-              );
-            })}
-          </div>
-        </section>
+            <div className="divide-y divide-[var(--swiss-rule)] border-t border-b border-[var(--swiss-rule)]">
+              {rows.map((row) => {
+                const copied = copiedId === row.id;
+                return (
+                  <button
+                    key={row.id}
+                    type="button"
+                    onClick={() => void handleCopy(row)}
+                    data-tooltip={copied ? "已复制到剪贴板" : "点击复制完整路径"}
+                    className="group w-[calc(100%+1rem)] -mx-2 px-2 py-2.5 rounded-[3px] flex items-baseline justify-between gap-6 text-left hover:bg-[var(--swiss-surface)]/45 transition-colors cursor-pointer"
+                  >
+                    <span className="font-mono text-[10px] tracking-[0.16em] uppercase text-[var(--swiss-ink-muted)] w-36 shrink-0">
+                      {row.label}
+                    </span>
+                    <span className="flex-1 min-w-0 font-mono text-[12px] font-normal text-[var(--swiss-ink)] break-all">
+                      {row.value}
+                    </span>
+                    <span className="shrink-0 text-[var(--swiss-ink-muted)] group-hover:text-[var(--swiss-ink)] transition-colors">
+                      {copied ? (
+                        <Check className="w-3.5 h-3.5 text-[var(--swiss-success)]" />
+                      ) : (
+                        <Copy className="w-3.5 h-3.5" />
+                      )}
+                    </span>
+                  </button>
+                );
+              })}
+            </div>
+          </section>
+        )}
       </div>
     </div>
   );

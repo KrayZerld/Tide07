@@ -13,8 +13,11 @@ fn assets() -> Download {
     while geosite.len() < MIN_GEOSITE_BYTES {
         geosite.extend(b"\x0a\x0c\x0a\x02US\x12\x06\x08\x02\x12\x02us");
     }
+    let ruleset = crate::domain::ruleset::BUILTIN_RULESET_YAML
+        .as_bytes()
+        .to_vec();
     Download {
-        bytes: [mmdb, geosite],
+        bytes: [mmdb, geosite, ruleset],
         _guard: UpdateInFlightGuard,
     }
 }
@@ -28,9 +31,10 @@ fn rejects_markers_without_structure_and_truncated_data() {
     let mut fake = vec![0x22; MIN_GEOSITE_BYTES + 128];
     fake.extend(b"CN__PRIVATE");
     assert!(validate_geosite_bytes(&fake).is_err());
-    let [mut db, mut site] = assets().bytes;
+    let [mut db, mut site, ruleset] = assets().bytes;
     validate_mmdb_bytes(&db).unwrap();
     validate_geosite_bytes(&site).unwrap();
+    parse_and_validate_ruleset_bytes(&ruleset).unwrap();
     db[0] = 255;
     site.pop();
     assert!(validate_mmdb_bytes(&db).is_err());
@@ -101,22 +105,25 @@ fn corrupt_backup_keeps_recovery_record() {
 }
 
 #[tokio::test]
-async fn rejected_reload_restores_pair_before_second_reload() {
+async fn rejected_reload_restores_all_assets_before_rollback() {
     let (_tmp, paths, data, mut tx) = setup();
     tx.replace(&paths, &data).unwrap();
     let mut attempts = 0;
     let result = tx
-        .confirm(&paths, || {
+        .confirm(&paths, |phase| {
             attempts += 1;
             assert!(pending_manifest_path(&paths).is_file());
             assert!(backup_dir(&paths).join(NAMES[0]).is_file());
-            std::future::ready(if attempts == 1 {
+            std::future::ready(if phase == Reload::Update {
+                assert_eq!(attempts, 1);
+                assert_eq!(fs::read(&paths.concord_ruleset).unwrap(), data.bytes[2]);
                 assert_eq!(fs::read(&paths.concord_mmdb).unwrap(), data.bytes[0]);
                 assert!(paths.concord_geosite.exists());
                 Err(AppError::Internal("rejected".into()))
             } else {
                 assert_eq!(fs::read(&paths.concord_mmdb).unwrap(), b"original");
                 assert!(!paths.concord_geosite.exists());
+                assert!(!paths.concord_ruleset.exists());
                 Ok(())
             })
         })
@@ -132,7 +139,7 @@ async fn double_reload_failure_retains_recovery_files() {
     let (_tmp, paths, data, mut tx) = setup();
     tx.replace(&paths, &data).unwrap();
     assert!(tx
-        .confirm(&paths, || async {
+        .confirm(&paths, |_| async {
             Err(AppError::Internal("rejected".into()))
         })
         .await
@@ -167,4 +174,117 @@ fn locked_second_target_rolls_back_first_and_defers_pair() {
     assert!(apply_pending_geo_update(&paths).unwrap());
     assert_eq!(fs::read(&paths.concord_mmdb).unwrap(), data.bytes[0]);
     assert_eq!(fs::read(&paths.concord_geosite).unwrap(), data.bytes[1]);
+}
+
+fn legacy_setup(deferred: bool) -> (tempfile::TempDir, PortablePaths, Download) {
+    let tmp = tempfile::tempdir().unwrap();
+    let paths = PortablePaths::from_root(tmp.path());
+    paths.ensure_writable_dirs().unwrap();
+    let data = assets();
+    fs::write(&paths.concord_mmdb, b"old").unwrap();
+    fs::write(&paths.concord_ruleset, b"untouched").unwrap();
+    write_bytes_atomic(&backup_dir(&paths).join(NAMES[0]), b"old").unwrap();
+    for (name, bytes) in NAMES.iter().take(2).zip(&data.bytes) {
+        write_bytes_atomic(&staging_dir(&paths).join(name), bytes).unwrap();
+    }
+    let manifest = serde_json::json!({
+        "version": 2, "deferred": deferred,
+        "staged": [Stamp::of(&data.bytes[0]), Stamp::of(&data.bytes[1])],
+        "original": [Stamp::of(b"old"), null]
+    });
+    fs::write(pending_manifest_path(&paths), manifest.to_string()).unwrap();
+    (tmp, paths, data)
+}
+
+#[test]
+fn v2_deferred_installs_only_the_pair() {
+    let (_tmp, paths, data) = legacy_setup(true);
+    ensure_consistent(&paths).unwrap();
+    assert!(apply_pending_geo_update(&paths).unwrap());
+    assert_eq!(fs::read(&paths.concord_mmdb).unwrap(), data.bytes[0]);
+    assert_eq!(fs::read(&paths.concord_geosite).unwrap(), data.bytes[1]);
+    assert_eq!(fs::read(&paths.concord_ruleset).unwrap(), b"untouched");
+    assert!(!pending_manifest_path(&paths).exists());
+}
+
+#[test]
+fn v2_unconfirmed_swap_restores_old_and_removes_new() {
+    let (_tmp, paths, data) = legacy_setup(false);
+    fs::write(&paths.concord_mmdb, &data.bytes[0]).unwrap();
+    fs::write(&paths.concord_geosite, &data.bytes[1]).unwrap();
+    assert!(ensure_consistent(&paths).is_err());
+    assert!(!apply_pending_geo_update(&paths).unwrap());
+    assert_eq!(fs::read(&paths.concord_mmdb).unwrap(), b"old");
+    assert!(!paths.concord_geosite.exists());
+    assert_eq!(fs::read(&paths.concord_ruleset).unwrap(), b"untouched");
+    assert!(!pending_manifest_path(&paths).exists());
+}
+
+#[test]
+fn v2_partial_swap_recovers_before_retry() {
+    for deferred in [false, true] {
+        let (_tmp, paths, data) = legacy_setup(deferred);
+        fs::write(&paths.concord_mmdb, &data.bytes[0]).unwrap();
+        assert_eq!(apply_pending_geo_update(&paths).unwrap(), deferred);
+        if deferred {
+            assert_eq!(fs::read(&paths.concord_mmdb).unwrap(), data.bytes[0]);
+            assert_eq!(fs::read(&paths.concord_geosite).unwrap(), data.bytes[1]);
+        } else {
+            assert_eq!(fs::read(&paths.concord_mmdb).unwrap(), b"old");
+            assert!(!paths.concord_geosite.exists());
+        }
+        assert_eq!(fs::read(&paths.concord_ruleset).unwrap(), b"untouched");
+        assert!(!pending_manifest_path(&paths).exists());
+    }
+}
+
+fn newer_ruleset() -> String {
+    format!(
+        "version: 1\nrevision: {}\nrules:\n  - MATCH,DIRECT\n",
+        builtin_ruleset().revision + 1
+    )
+}
+
+#[test]
+fn online_rejects_older_revision_before_staging_and_accepts_equal() {
+    let tmp = tempfile::tempdir().unwrap();
+    let paths = PortablePaths::from_root(tmp.path());
+    paths.ensure_writable_dirs().unwrap();
+    let mut data = assets();
+    fs::write(&paths.concord_ruleset, newer_ruleset()).unwrap();
+    let err = GeoTransaction::prepare(&paths, &data).unwrap_err();
+    assert!(err.to_string().contains("倒退"));
+    assert!(!pending_manifest_path(&paths).exists());
+    assert!(!staging_dir(&paths).exists());
+    data.bytes[2] = newer_ruleset().into_bytes();
+    GeoTransaction::prepare(&paths, &data).unwrap();
+}
+
+#[test]
+fn deferred_rechecks_current_revision_and_restores_partial_geo_swap() {
+    for had_local in [false, true] {
+        let tmp = tempfile::tempdir().unwrap();
+        let paths = PortablePaths::from_root(tmp.path());
+        paths.ensure_writable_dirs().unwrap();
+        let data = assets();
+        if had_local {
+            fs::write(&paths.concord_ruleset, &data.bytes[2]).unwrap();
+        }
+        let mut tx = GeoTransaction::prepare(&paths, &data).unwrap();
+        tx.deferred = true;
+        tx.persist(&paths).unwrap();
+        fs::write(&paths.concord_mmdb, &data.bytes[0]).unwrap();
+        fs::write(&paths.concord_ruleset, newer_ruleset()).unwrap();
+        assert!(apply_pending_geo_update(&paths)
+            .unwrap_err()
+            .to_string()
+            .contains("倒退"));
+        assert_eq!(
+            fs::read_to_string(&paths.concord_ruleset).unwrap(),
+            newer_ruleset()
+        );
+        assert!(!paths.concord_mmdb.exists());
+        assert!(!paths.concord_geosite.exists());
+        assert!(!pending_manifest_path(&paths).exists());
+    }
 }

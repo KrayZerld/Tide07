@@ -24,6 +24,7 @@ pub struct PortablePaths {
     pub concord_home: PathBuf,
     pub concord_mmdb: PathBuf,
     pub concord_geosite: PathBuf,
+    pub concord_ruleset: PathBuf,
     pub profiles_dir: PathBuf,
     pub staging_dir: PathBuf,
     pub active_effective_file: PathBuf,
@@ -63,6 +64,7 @@ impl PortablePaths {
         let concord_home = data_dir.join("concord-home");
         let concord_mmdb = concord_home.join("Country.mmdb");
         let concord_geosite = concord_home.join("GeoSite.dat");
+        let concord_ruleset = concord_home.join("ruleset.yaml");
         let profiles_dir = concord_home.join("profiles");
         let staging_dir = concord_home.join("staging");
         let active_effective_file = staging_dir.join("active.yaml");
@@ -83,6 +85,7 @@ impl PortablePaths {
             concord_home,
             concord_mmdb,
             concord_geosite,
+            concord_ruleset,
             profiles_dir,
             staging_dir,
             active_effective_file,

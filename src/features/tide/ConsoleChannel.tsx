@@ -217,18 +217,23 @@ export function ConsoleChannel() {
   const pushToast = useToastStore((s) => s.pushToast);
 
   const coreReady = runtimeSummary?.concordBinExists ?? false;
+  const coreMissing = runtimeSummary?.concordBinExists === false;
   const mmdbReady = geoStatus ? geoStatus.mmdb.exists : (runtimeSummary?.mmdbExists ?? false);
   const geositeReady = geoStatus
     ? geoStatus.geosite.exists
     : (runtimeSummary?.geositeExists ?? false);
-  const geoAllReady = mmdbReady && geositeReady;
+  const rulesetExists = geoStatus?.ruleset.exists ?? false;
+  const rulesetValid = rulesetExists && geoStatus?.rulesetRevision != null;
+  const geoAllReady = mmdbReady && geositeReady && rulesetValid;
   const geoPendingRestart = geoStatus?.pendingRestart ?? false;
   const latestGeoUpdatedAt = useMemo(() => {
     const t1 = geoStatus?.mmdb.updatedAtMs ?? 0;
     const t2 = geoStatus?.geosite.updatedAtMs ?? 0;
-    const max = Math.max(t1, t2);
+    const t3 = geoStatus?.ruleset.updatedAtMs ?? 0;
+    const max = Math.max(t1, t2, t3);
     return max > 0 ? max : null;
   }, [geoStatus]);
+  const isWindows = runtimeSummary?.platform === "windows";
 
   const engineState = controller?.engineState ?? "stopped";
   const isRunning = engineState === "running";
@@ -341,7 +346,7 @@ export function ConsoleChannel() {
 
   return (
     <div className="h-full overflow-y-auto bg-[var(--swiss-bg)]">
-      <div className="page-enter w-full max-w-[1440px] mx-auto px-8 py-7">
+      <div className="page-enter w-full max-w-[1440px] mx-auto px-4 sm:px-8 py-7">
         <PageHeader
           eyebrow="01 · CONSOLE"
           title="控制台"
@@ -499,9 +504,12 @@ export function ConsoleChannel() {
                   )}
                 </div>
 
-                {(controller?.lastError || !coreReady) && (
+                {(controller?.lastError || coreMissing) && (
                   <p className="text-[11.5px] text-[var(--swiss-danger)] leading-snug">
-                    {controller?.lastError ?? "未在 bin/ 目录检测到 concord.exe 内核"}
+                    {controller?.lastError ??
+                      (isWindows
+                        ? "未在 bin/ 目录检测到 concord.exe 内核"
+                        : "未检测到 Concord 内核")}
                   </p>
                 )}
               </div>
@@ -678,22 +686,30 @@ export function ConsoleChannel() {
                 {/* Geo Resources */}
                 <div className="py-3 flex items-baseline justify-between gap-4 min-w-0">
                   <dt className="font-mono text-[10px] tracking-[0.16em] uppercase text-[var(--swiss-ink-muted)] shrink-0">
-                    GEO ASSETS
+                    ROUTING ASSETS
                   </dt>
                   <dd className="min-w-0 text-right space-y-0.5">
                     <div className="inline-flex items-center justify-end gap-2 font-mono text-[12px]">
                       <span
                         className={
-                          geoAllReady
-                            ? "text-[var(--swiss-ink-secondary)]"
-                            : "text-[var(--swiss-warning)]"
+                          geoStatus === null
+                            ? "text-[var(--swiss-ink-muted)]"
+                            : geoAllReady
+                              ? "text-[var(--swiss-ink-secondary)]"
+                              : "text-[var(--swiss-warning)]"
                         }
                       >
-                        {geoAllReady
-                          ? "MMDB + GeoSite"
-                          : mmdbReady
-                            ? "缺 GeoSite"
-                            : "未就绪"}
+                        {geoStatus === null
+                          ? "读取中"
+                          : geoAllReady
+                            ? `MMDB · GeoSite · r${geoStatus.rulesetRevision}`
+                            : !mmdbReady
+                              ? "缺 MMDB"
+                              : !geositeReady
+                                ? "缺 GeoSite"
+                                : rulesetExists
+                                  ? "规则异常 · 已回退"
+                                  : "Ruleset 内置默认"}
                       </span>
                       {geoPendingRestart && (
                         <span className="text-[10px] text-[var(--swiss-warning)]">
@@ -704,8 +720,8 @@ export function ConsoleChannel() {
                         type="button"
                         disabled={updatingGeo}
                         onClick={() => void updateGeoAssets()}
-                        aria-label="更新离线路由资源"
-                        data-tooltip="在线更新 Country.mmdb 与 GeoSite.dat"
+                        aria-label="更新路由资源"
+                        data-tooltip="在线更新 Country.mmdb、GeoSite.dat 与 ruleset.yaml"
                         className="inline-flex items-center gap-1 text-[10.5px] text-[var(--swiss-ink-muted)] hover:text-[var(--swiss-ink)] underline underline-offset-4 decoration-[var(--swiss-rule-strong)] cursor-pointer disabled:opacity-40"
                       >
                         {updatingGeo && <RefreshCw className="w-2.5 h-2.5 animate-spin" />}

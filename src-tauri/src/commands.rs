@@ -510,6 +510,21 @@ pub async fn check_app_update(
 }
 
 #[tauri::command]
+pub async fn set_silent_start_enabled(
+    enabled: bool,
+    app: AppHandle,
+    state: State<'_, AppState>,
+) -> AppResult<ControllerSnapshot> {
+    let controller = state.controller.clone();
+    let snap =
+        tauri::async_runtime::spawn_blocking(move || controller.set_silent_start_enabled(enabled))
+            .await
+            .map_err(|err| AppError::Internal(format!("保存静默启动设置任务失败: {err}")))??;
+    emit_and_sync_state(&app, &snap);
+    Ok(snap)
+}
+
+#[tauri::command]
 pub async fn set_ipv6_enabled(
     enabled: bool,
     app: AppHandle,

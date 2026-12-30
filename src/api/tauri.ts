@@ -64,6 +64,8 @@ export const api = {
   getAutostartStatus: () => invokeTyped<AutostartStatus>("get_autostart_status"),
   setAutostartEnabled: (enabled: boolean) =>
     invokeTyped<AutostartStatus>("set_autostart_enabled", { enabled }),
+  setSilentStartEnabled: (enabled: boolean) =>
+    invokeTyped<ControllerSnapshot>("set_silent_start_enabled", { enabled }),
   getGeoStatus: () => invokeTyped<GeoAssetsStatus>("get_geo_status"),
   updateGeoAssets: () => invokeTyped<GeoUpdateResult>("update_geo_assets"),
   probeExitIpInfo: (runId: number) =>

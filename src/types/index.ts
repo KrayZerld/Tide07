@@ -39,6 +39,7 @@ export interface AppConfig {
   theme: ThemeMode;
   uiScale?: UiScale;
   proxyMode?: ProxyMode | null;
+  silentStart?: boolean;
   ipv6Enabled?: boolean;
   directRules?: string[];
   proxyRules?: string[];
@@ -74,6 +75,7 @@ export interface ControllerSnapshot {
   profiles: ProfileSummary[];
   favoriteNodes: string[];
   autoRefresh: AutoRefreshConfig;
+  silentStart: boolean;
   ipv6Enabled: boolean;
   directRules: string[];
   proxyRules: string[];
@@ -139,6 +141,9 @@ export interface GeoAssetInfo {
 export interface GeoAssetsStatus {
   mmdb: GeoAssetInfo;
   geosite: GeoAssetInfo;
+  ruleset: GeoAssetInfo;
+  rulesetRevision: number | null;
+  rulesetRuleCount: number | null;
   pendingRestart: boolean;
 }
 

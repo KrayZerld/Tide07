@@ -18,11 +18,11 @@ static AUTOSTART_LOCK: Mutex<()> = Mutex::new(());
 #[derive(Debug, Clone, Serialize, PartialEq, Eq)]
 #[serde(rename_all = "camelCase")]
 pub struct AutostartStatus {
-    /// True when the current executable is registered in HKCU Run with `--silent`.
+    /// True when the current executable is registered in HKCU Run.
     pub enabled: bool,
     /// True when an entry exists under `Tide07`, but points to another directory/copy or foreign value.
     pub path_mismatch: bool,
-    /// Platform supports user-level silent autostart.
+    /// Platform supports user-level autostart.
     pub supported: bool,
 }
 
@@ -58,11 +58,10 @@ fn format_run_command_wide(exe_path: &OsStr) -> AppResult<Vec<u16>> {
         return Err(AppError::InvalidInput("可执行文件路径无效".to_string()));
     }
 
-    let suffix: Vec<u16> = "\" --silent".encode_utf16().collect();
-    let mut cmd = Vec::with_capacity(1 + exe_wide.len() + suffix.len());
+    let mut cmd = Vec::with_capacity(exe_wide.len() + 2);
     cmd.push(b'"' as u16);
     cmd.extend_from_slice(&exe_wide);
-    cmd.extend_from_slice(&suffix);
+    cmd.push(b'"' as u16);
 
     if cmd.len() > MAX_RUN_CMD_UTF16_UNITS {
         return Err(AppError::InvalidInput(format!(
@@ -120,11 +119,9 @@ fn classify_run_entry_wide(raw_wide: &[u16], current_exe: &OsStr) -> RunEntryKin
         return RunEntryKind::Foreign;
     };
     let rest_trimmed = rest.trim();
-    let entry_silent = match rest_trimmed {
-        "" => false,
-        "--silent" => true,
-        _ => return RunEntryKind::Foreign,
-    };
+    if !matches!(rest_trimmed, "" | "--silent") {
+        return RunEntryKind::Foreign;
+    }
 
     let Ok(current_str) = String::from_utf16(&os_str_to_wide(current_exe)) else {
         return RunEntryKind::Foreign;
@@ -132,7 +129,7 @@ fn classify_run_entry_wide(raw_wide: &[u16], current_exe: &OsStr) -> RunEntryKin
     let current_norm = normalize_windows_path(current_str.trim());
     let entry_norm = normalize_windows_path(entry_exe_raw.trim());
 
-    if entry_norm == current_norm && entry_silent {
+    if entry_norm == current_norm {
         return RunEntryKind::Owned;
     }
 
@@ -353,7 +350,7 @@ pub fn set_autostart_enabled(enabled: bool) -> AppResult<AutostartStatus> {
             };
             if st != ERROR_SUCCESS {
                 return Err(AppError::Internal(format!(
-                    "写入开机静默启动项失败 (code={st})"
+                    "写入开机自启动项失败 (code={st})"
                 )));
             }
         } else {
@@ -366,7 +363,7 @@ pub fn set_autostart_enabled(enabled: bool) -> AppResult<AutostartStatus> {
             let st = unsafe { RegDeleteValueW(hkey, val_name.as_ptr()) };
             if st != ERROR_SUCCESS && st != ERROR_FILE_NOT_FOUND {
                 return Err(AppError::Internal(format!(
-                    "移除开机静默启动项失败 (code={st})"
+                    "移除开机自启动项失败 (code={st})"
                 )));
             }
         }
@@ -384,7 +381,7 @@ pub fn set_autostart_enabled(enabled: bool) -> AppResult<AutostartStatus> {
 #[cfg(not(windows))]
 pub fn set_autostart_enabled(_enabled: bool) -> AppResult<AutostartStatus> {
     Err(AppError::InvalidInput(
-        "当前平台不支持 Windows 用户级开机静默启动".to_string(),
+        "当前平台不支持 Windows 用户级开机自启动".to_string(),
     ))
 }
 
@@ -398,9 +395,9 @@ mod tests {
 
     #[test]
     fn formats_and_validates_run_command_length() {
-        let p259 = "a".repeat(259 - 11);
-        let p260 = "a".repeat(260 - 11);
-        let p261 = "a".repeat(261 - 11);
+        let p259 = "a".repeat(259 - 2);
+        let p260 = "a".repeat(260 - 2);
+        let p261 = "a".repeat(261 - 2);
 
         assert_eq!(
             format_run_command_wide(OsStr::new(&p259)).unwrap().len(),
@@ -413,7 +410,7 @@ mod tests {
         assert!(format_run_command_wide(OsStr::new(&p261)).is_err());
 
         // Non-BMP emoji occupies 2 UTF-16 code units per char on Windows.
-        let emoji_path = format!("C:\\{}\\", "🌊".repeat(126));
+        let emoji_path = format!("C:\\{}\\", "🌊".repeat(130));
         assert!(format_run_command_wide(OsStr::new(&emoji_path)).is_err());
     }
 
@@ -421,22 +418,23 @@ mod tests {
     fn classifies_owned_portable_mismatch_extended_unc_and_foreign_entries() {
         let exe = OsStr::new(r"C:\Apps\Tide07\Tide07.exe");
         assert_eq!(
+            classify_run_entry_wide(&to_wide_nul(r#""c:\apps\tide07\tide07.exe""#), exe),
+            RunEntryKind::Owned
+        );
+        assert_eq!(
             classify_run_entry_wide(&to_wide_nul(r#""c:\apps\tide07\tide07.exe" --silent"#), exe),
             RunEntryKind::Owned
         );
         assert_eq!(
-            classify_run_entry_wide(
-                &to_wide_nul(r#""\\?\C:\Apps\Tide07\Tide07.exe" --silent"#),
-                exe
-            ),
+            classify_run_entry_wide(&to_wide_nul(r#""\\?\C:\Apps\Tide07\Tide07.exe""#), exe),
             RunEntryKind::Owned
         );
         assert_eq!(
-            classify_run_entry_wide(&to_wide_nul(r#""D:\Other\Tide07.exe" --silent"#), exe),
+            classify_run_entry_wide(&to_wide_nul(r#""D:\Other\Tide07.exe""#), exe),
             RunEntryKind::PathMismatch
         );
         assert_eq!(
-            classify_run_entry_wide(&to_wide_nul(r#""C:\OtherApp\Other.exe" --silent"#), exe),
+            classify_run_entry_wide(&to_wide_nul(r#""C:\OtherApp\Other.exe""#), exe),
             RunEntryKind::Foreign
         );
         assert_eq!(

@@ -1,9 +1,12 @@
 use std::collections::{HashMap, HashSet};
+use std::fs;
 use std::net::IpAddr;
+use std::path::Path;
 
 use serde::{Deserialize, Serialize};
 use yaml_rust2::{yaml::Hash, Yaml, YamlEmitter, YamlLoader};
 
+use crate::domain::subscription::write_bytes_atomic;
 use crate::shell::error::{AppError, AppResult};
 
 pub const UNIFIED_PROXY_GROUP: &str = "PROXY";
@@ -11,7 +14,248 @@ pub const UNIFIED_AI_GROUP: &str = "AI";
 pub const UNIFIED_STEAM_GROUP: &str = "STEAM";
 pub const UNIFIED_AUTO_GROUP: &str = "AUTO";
 
+/// Embedded default routing ruleset (single source of truth compiled from `rules/ruleset.yaml`).
+pub const BUILTIN_RULESET_YAML: &str = include_str!("../../../rules/ruleset.yaml");
+pub const RULESET_SCHEMA_VERSION: u32 = 1;
+pub const MAX_RULESET_BYTES: usize = 1024 * 1024;
+const MAX_RULESET_ENTRIES: usize = 10_000;
+const ALLOWED_RULE_TARGETS: &[&str] = &["DIRECT", "PROXY", "AI", "STEAM", "REJECT"];
+
 const MAX_PERSONAL_RULES_PER_LIST: usize = 512;
+
+/// Parsed external/hot-updatable routing ruleset (`rules/ruleset.yaml`).
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct ExternalRuleset {
+    pub version: u32,
+    pub revision: u32,
+    pub rules: Vec<String>,
+}
+
+/// Validates and parses raw `ruleset.yaml` bytes (used by both offline loader and remote updater).
+pub fn parse_and_validate_ruleset_bytes(bytes: &[u8]) -> AppResult<ExternalRuleset> {
+    if bytes.is_empty() {
+        return Err(AppError::InvalidInput("ruleset.yaml 内容为空".to_string()));
+    }
+    if bytes.len() > MAX_RULESET_BYTES {
+        return Err(AppError::InvalidInput(format!(
+            "ruleset.yaml 超过最大允许体积（{} KiB）",
+            MAX_RULESET_BYTES / 1024
+        )));
+    }
+    let text = std::str::from_utf8(bytes)
+        .map_err(|_| AppError::InvalidInput("ruleset.yaml 不是有效的 UTF-8 文本".to_string()))?;
+    let mut docs = YamlLoader::load_from_str(text)
+        .map_err(|err| AppError::InvalidInput(format!("解析 ruleset.yaml 失败: {err}")))?;
+    let Some(Yaml::Hash(map)) = docs.drain(..).next() else {
+        return Err(AppError::InvalidInput(
+            "ruleset.yaml 顶层必须是 YAML 映射对象".to_string(),
+        ));
+    };
+
+    let version = get_key(&map, "version")
+        .and_then(|v| v.as_i64())
+        .and_then(|v| u32::try_from(v).ok())
+        .ok_or_else(|| {
+            AppError::InvalidInput("ruleset.yaml 缺少有效的 version 字段".to_string())
+        })?;
+    if version != RULESET_SCHEMA_VERSION {
+        return Err(AppError::InvalidInput(format!(
+            "不支持的 ruleset.yaml schema 版本: {version}（仅支持 {RULESET_SCHEMA_VERSION}）"
+        )));
+    }
+
+    let revision = get_key(&map, "revision")
+        .and_then(|v| v.as_i64())
+        .and_then(|v| u32::try_from(v).ok())
+        .filter(|&r| r >= 1)
+        .ok_or_else(|| {
+            AppError::InvalidInput("ruleset.yaml 缺少有效的 revision 修订号（需 >= 1）".to_string())
+        })?;
+
+    let raw_rules = get_key(&map, "rules")
+        .and_then(|v| v.as_vec())
+        .ok_or_else(|| AppError::InvalidInput("ruleset.yaml 缺少 rules 列表".to_string()))?;
+    if raw_rules.is_empty() {
+        return Err(AppError::InvalidInput(
+            "ruleset.yaml 的 rules 列表不能为空".to_string(),
+        ));
+    }
+    if raw_rules.len() > MAX_RULESET_ENTRIES {
+        return Err(AppError::InvalidInput(format!(
+            "ruleset.yaml 规则数量超过上限（最多 {MAX_RULESET_ENTRIES} 条）"
+        )));
+    }
+
+    let mut rules = Vec::with_capacity(raw_rules.len());
+    for (idx, item) in raw_rules.iter().enumerate() {
+        let Some(raw) = item.as_str() else {
+            return Err(AppError::InvalidInput(format!(
+                "ruleset.yaml 第 {} 条规则必须是字符串",
+                idx + 1
+            )));
+        };
+        let rule = raw.trim();
+        if rule.is_empty() || rule.chars().any(|c| c.is_control()) {
+            return Err(AppError::InvalidInput(format!(
+                "ruleset.yaml 第 {} 条规则为空或包含非法控制字符",
+                idx + 1
+            )));
+        }
+        let target = extract_rule_target(rule).ok_or_else(|| {
+            AppError::InvalidInput(format!(
+                "ruleset.yaml 第 {} 条规则格式无效: {rule}",
+                idx + 1
+            ))
+        })?;
+        if !ALLOWED_RULE_TARGETS.contains(&target) {
+            return Err(AppError::InvalidInput(format!(
+                "ruleset.yaml 第 {} 条规则使用了未允许的策略组「{target}」",
+                idx + 1
+            )));
+        }
+        let is_match = rule
+            .split_once(',')
+            .is_some_and(|(kind, _)| kind.trim().eq_ignore_ascii_case("MATCH"));
+        if is_match != (idx + 1 == raw_rules.len()) {
+            return Err(AppError::InvalidInput(
+                "ruleset.yaml 必须且只能在最后一条使用 MATCH,<策略组> 兜底规则".into(),
+            ));
+        }
+        rules.push(rule.to_string());
+    }
+
+    Ok(ExternalRuleset {
+        version,
+        revision,
+        rules,
+    })
+}
+
+// Split only at the current nesting level. Quotes in the decoded rule
+// cannot be used to escape separators.
+fn rule_fields(rule: &str) -> Option<Vec<&str>> {
+    let mut fields = Vec::new();
+    let mut depth = 0usize;
+    let mut start = 0;
+    for (i, ch) in rule.char_indices() {
+        match ch {
+            '"' | '\'' => return None,
+            '(' => depth += 1,
+            ')' => depth = depth.checked_sub(1)?,
+            ',' if depth == 0 => {
+                fields.push(rule[start..i].trim());
+                start = i + 1;
+            }
+            _ => {}
+        }
+    }
+    fields.push(rule[start..].trim());
+    (depth == 0 && fields.iter().all(|p| !p.is_empty())).then_some(fields)
+}
+
+fn ungroup(value: &str) -> Option<&str> {
+    value.strip_prefix('(')?.strip_suffix(')')
+}
+
+fn extract_rule_target(rule: &str) -> Option<&str> {
+    let parts = rule_fields(rule)?;
+    if parts.first()?.eq_ignore_ascii_case("MATCH") {
+        return (parts.len() == 2).then(|| parts[1]);
+    }
+    let [kind, payload, target, options @ ..] = parts.as_slice() else {
+        return None;
+    };
+    validate_condition(kind, payload, options, 0)?;
+    Some(target)
+}
+
+// Nested conditions have no policy field. Bound recursion for downloaded input.
+fn validate_condition(kind: &str, payload: &str, options: &[&str], depth: usize) -> Option<()> {
+    if depth >= 32 || payload.contains("()") {
+        return None;
+    }
+    let kind = kind.to_ascii_uppercase();
+    if !options.is_empty()
+        && !(matches!(kind.as_str(), "GEOIP" | "IP-CIDR" | "IP-CIDR6")
+            && matches!(options, [flag] if flag.eq_ignore_ascii_case("no-resolve")))
+    {
+        return None;
+    }
+    match kind.as_str() {
+        "AND" | "OR" | "NOT" => {
+            let children = rule_fields(ungroup(payload)?)?;
+            if kind == "NOT" && children.len() != 1 {
+                return None;
+            }
+            for child in children {
+                let fields = rule_fields(ungroup(child)?)?;
+                let [nested_kind, nested_payload, flags @ ..] = fields.as_slice() else {
+                    return None;
+                };
+                validate_condition(nested_kind, nested_payload, flags, depth + 1)?;
+            }
+            Some(())
+        }
+        "DOMAIN-REGEX" => (!payload.contains(',')).then_some(()),
+        "DOMAIN" | "DOMAIN-SUFFIX" | "DOMAIN-KEYWORD" | "GEOSITE" | "GEOIP" | "IP-CIDR"
+        | "IP-CIDR6" | "SRC-IP-CIDR" | "DST-PORT" | "SRC-PORT" | "PROCESS-NAME"
+        | "PROCESS-PATH" | "NETWORK" | "IN-TYPE" => {
+            (!payload.contains(['(', ')', ','])).then_some(())
+        }
+        _ => None,
+    }
+}
+
+/// Returns the compile-time embedded default ruleset.
+pub fn builtin_ruleset() -> ExternalRuleset {
+    parse_and_validate_ruleset_bytes(BUILTIN_RULESET_YAML.as_bytes())
+        .expect("embedded rules/ruleset.yaml must always be valid")
+}
+
+/// Loads and validates `data/concord-home/ruleset.yaml`, falling back to the
+/// embedded default ruleset if missing or invalid.
+pub fn load_effective_ruleset(path: &Path) -> ExternalRuleset {
+    match fs::read(path) {
+        Ok(bytes) => match parse_and_validate_ruleset_bytes(&bytes) {
+            Ok(rs) => rs,
+            Err(err) => {
+                tracing::warn!(%err, path = %path.display(), "invalid local ruleset.yaml; falling back to embedded default");
+                builtin_ruleset()
+            }
+        },
+        Err(_) => builtin_ruleset(),
+    }
+}
+
+/// Reads metadata `(revision, rule_count)` from a local `ruleset.yaml` if valid.
+pub fn inspect_ruleset_file(path: &Path) -> Option<(u32, usize)> {
+    let bytes = fs::read(path).ok()?;
+    let parsed = parse_and_validate_ruleset_bytes(&bytes).ok()?;
+    Some((parsed.revision, parsed.rules.len()))
+}
+
+/// Synchronizes `data/concord-home/ruleset.yaml` on startup:
+/// writes the embedded default when the local file is missing/corrupt or when
+/// the embedded `revision` is strictly newer; preserves locally hot-updated
+/// files with equal or higher `revision`.
+pub fn sync_builtin_ruleset(path: &Path) -> AppResult<bool> {
+    let embedded = builtin_ruleset();
+    let should_write = match fs::read(path) {
+        Ok(bytes) => match parse_and_validate_ruleset_bytes(&bytes) {
+            Ok(local) => embedded.revision > local.revision,
+            Err(err) => {
+                tracing::warn!(%err, path = %path.display(), "repairing corrupt local ruleset.yaml from embedded default");
+                true
+            }
+        },
+        Err(_) => true,
+    };
+    if !should_write {
+        return Ok(false);
+    }
+    write_bytes_atomic(path, BUILTIN_RULESET_YAML.as_bytes())?;
+    Ok(true)
+}
 
 /// Host-managed connection enhancements, IPv6 toggle, and personal routing overrides.
 #[derive(Debug, Clone, Default, PartialEq, Eq)]
@@ -472,6 +716,20 @@ pub fn compose_pool_yaml_with_tuning(
     preset: RulesetPreset,
     tuning: &NetworkTuning,
 ) -> AppResult<ComposedPool> {
+    compose_pool_yaml_with_ruleset(sources, preferred_base_profile_id, preset, None, tuning)
+}
+
+/// Pure YAML AST composer aggregating all enabled subscriptions into Tide07's
+/// global node pool with standardized `[SubName] XX NN` naming + restrained
+/// `PROXY` / `AI` / `STEAM` / `AUTO (smart)` groups + external/hot-updatable
+/// routing ruleset + silent connection enhancements and personal routing whitelist.
+pub fn compose_pool_yaml_with_ruleset(
+    sources: &[PoolSource],
+    preferred_base_profile_id: Option<&str>,
+    preset: RulesetPreset,
+    base_rules: Option<&[String]>,
+    tuning: &NetworkTuning,
+) -> AppResult<ComposedPool> {
     if sources.is_empty() {
         return Err(AppError::InvalidInput(
             "聚合模式下没有已启用的订阅，请先启用或新增订阅".to_string(),
@@ -726,7 +984,12 @@ pub fn compose_pool_yaml_with_tuning(
     );
     out.insert(
         Yaml::String("rules".to_string()),
-        build_preset_rules(preset, &tuning.direct_rules, &tuning.proxy_rules),
+        build_preset_rules(
+            preset,
+            base_rules,
+            &tuning.direct_rules,
+            &tuning.proxy_rules,
+        ),
     );
 
     let mut yaml = String::new();
@@ -1264,104 +1527,32 @@ fn build_unified_proxy_groups(node_names: &[String]) -> Yaml {
 
 fn build_preset_rules(
     preset: RulesetPreset,
+    base_rules: Option<&[String]>,
     direct_rules: &[String],
     proxy_rules: &[String],
 ) -> Yaml {
     match preset {
         RulesetPreset::BuiltinV1 => {
-            let private_rules = [
-                // 1. Local / private networks, virtual LAN (Tailscale/CGNAT), and Windows NCSI probes
-                "GEOSITE,private,DIRECT",
-                "GEOIP,private,DIRECT,no-resolve",
-                "IP-CIDR,100.64.0.0/10,DIRECT,no-resolve",
-                "IP-CIDR,224.0.0.0/4,DIRECT,no-resolve",
-                "IP-CIDR6,fe80::/10,DIRECT,no-resolve",
-                "DOMAIN-SUFFIX,local,DIRECT",
-                "DOMAIN-SUFFIX,ts.net,DIRECT",
-                "DOMAIN-SUFFIX,msftconnecttest.com,DIRECT",
-                "DOMAIN-SUFFIX,msftncsi.com,DIRECT",
-            ];
-            let layered_rules = [
-                // 2. Dedicated AI services (keeps auth/voice/API on one consistent non-HK exit)
-                "GEOSITE,openai,AI",
-                "GEOSITE,anthropic,AI",
-                "GEOSITE,google-gemini,AI",
-                "GEOSITE,perplexity,AI",
-                "DOMAIN-SUFFIX,chatgpt.com,AI",
-                "DOMAIN-SUFFIX,sora.com,AI",
-                "DOMAIN-SUFFIX,oaistatic.com,AI",
-                "DOMAIN-SUFFIX,oaiusercontent.com,AI",
-                "DOMAIN-SUFFIX,chatgpt.livekit.cloud,AI",
-                "DOMAIN,openai-api.arkoselabs.com,AI",
-                "DOMAIN-SUFFIX,claude.ai,AI",
-                "DOMAIN-SUFFIX,claude.com,AI",
-                "DOMAIN-SUFFIX,anthropic.com,AI",
-                "DOMAIN-SUFFIX,perplexity.ai,AI",
-                "DOMAIN-SUFFIX,pplx.ai,AI",
-                "DOMAIN-SUFFIX,gemini.google.com,AI",
-                "DOMAIN-SUFFIX,aistudio.google.com,AI",
-                "DOMAIN-SUFFIX,generativelanguage.googleapis.com,AI",
-                // 3. Steam: keep desktop client API & game download CDNs DIRECT; route store/community/external API to STEAM
-                "AND,((PROCESS-NAME,steam.exe),(DOMAIN,api.steampowered.com)),DIRECT",
-                "AND,((PROCESS-NAME,steamwebhelper.exe),(DOMAIN,api.steampowered.com)),DIRECT",
-                "GEOSITE,steam@cn,DIRECT",
-                "DOMAIN-SUFFIX,steamcontent.com,DIRECT",
-                "DOMAIN-SUFFIX,content.steamchina.com,DIRECT",
-                "DOMAIN-SUFFIX,dl.steam.clngaa.com,DIRECT",
-                "DOMAIN-SUFFIX,st.dl.bscstorage.net,DIRECT",
-                "DOMAIN-SUFFIX,xz.pphimalayanrt.com,DIRECT",
-                "DOMAIN,api.steampowered.com,STEAM",
-                "GEOSITE,steam,STEAM",
-                "DOMAIN-SUFFIX,steamcommunity.com,STEAM",
-                "DOMAIN-SUFFIX,steampowered.com,STEAM",
-                "DOMAIN-SUFFIX,steamstatic.com,STEAM",
-                "DOMAIN-SUFFIX,steam-chat.com,STEAM",
-                "DOMAIN-SUFFIX,steam-api.com,STEAM",
-                "DOMAIN-SUFFIX,s.team,STEAM",
-                "DOMAIN-SUFFIX,steamcommunity-a.akamaihd.net,STEAM",
-                "DOMAIN-SUFFIX,steamstore-a.akamaihd.net,STEAM",
-                "DOMAIN-SUFFIX,steamusercontent-a.akamaihd.net,STEAM",
-                "DOMAIN-SUFFIX,steamuserimages-a.akamaihd.net,STEAM",
-                "DOMAIN-SUFFIX,steamvideo-a.akamaihd.net,STEAM",
-                // 4. Explicit overseas / proxy-required traffic (matched before GEOIP,CN to prevent DNS-poisoning misroutes)
-                "IP-CIDR,91.108.0.0/16,PROXY,no-resolve",
-                "IP-CIDR,149.154.160.0/20,PROXY,no-resolve",
-                "IP-CIDR,5.28.192.0/18,PROXY,no-resolve",
-                "IP-CIDR,109.239.140.0/24,PROXY,no-resolve",
-                "IP-CIDR6,2001:67c:4e8::/48,PROXY,no-resolve",
-                "IP-CIDR6,2001:b28:f23c::/47,PROXY,no-resolve",
-                "IP-CIDR6,2001:b28:f23f::/48,PROXY,no-resolve",
-                "IP-CIDR6,2a0a:f280::/29,PROXY,no-resolve",
-                "GEOSITE,telegram,PROXY",
-                "GEOSITE,github,PROXY",
-                "GEOSITE,google,PROXY",
-                "GEOSITE,gfw,PROXY",
-                "GEOSITE,geolocation-!cn,PROXY",
-                // 5. Mainland China & domestic CDN mirrors (Apple/Microsoft CN)
-                "GEOSITE,apple-cn,DIRECT",
-                "GEOSITE,microsoft@cn,DIRECT",
-                "GEOSITE,cn,DIRECT",
-                "DOMAIN-SUFFIX,cn,DIRECT",
-                "DOMAIN-KEYWORD,-cn,DIRECT",
-                // 6. Fallback IP & final catch-all
-                "GEOIP,CN,DIRECT",
-                "MATCH,PROXY",
-            ];
-            let mut combined = Vec::with_capacity(
-                private_rules.len() + direct_rules.len() + proxy_rules.len() + layered_rules.len(),
+            let owned_default;
+            let effective_rules: &[String] = match base_rules {
+                Some(rules) if !rules.is_empty() => rules,
+                _ => {
+                    owned_default = builtin_ruleset().rules;
+                    &owned_default
+                }
+            };
+            let personal = compile_ordered_personal_rules(
+                direct_rules,
+                proxy_rules,
+                Some(UNIFIED_PROXY_GROUP),
             );
-            for r in private_rules {
-                combined.push(Yaml::String(r.to_string()));
-            }
-            // Personal routing overrides take precedence immediately after private/LAN/NCSI,
-            // ordered by descending specificity (exact DOMAIN > longer IP/CIDR > deeper suffix).
-            for rule in
-                compile_ordered_personal_rules(direct_rules, proxy_rules, Some(UNIFIED_PROXY_GROUP))
-            {
+            let mut combined = Vec::with_capacity(personal.len() + effective_rules.len());
+            // Personal routing overrides always take highest precedence at the very top.
+            for rule in personal {
                 combined.push(Yaml::String(rule));
             }
-            for r in layered_rules {
-                combined.push(Yaml::String(r.to_string()));
+            for r in effective_rules {
+                combined.push(Yaml::String(r.clone()));
             }
             Yaml::Array(combined)
         }
@@ -1722,8 +1913,9 @@ proxies:
         );
         assert!(pos("GEOSITE,steam@cn,DIRECT") < pos("GEOSITE,steam,STEAM"));
         assert!(pos("GEOSITE,steam,STEAM") < pos("GEOSITE,gfw,PROXY"));
-        assert!(pos("GEOSITE,geolocation-!cn,PROXY") < pos("GEOSITE,cn,DIRECT"));
-        assert!(pos("GEOSITE,cn,DIRECT") < pos("GEOIP,CN,DIRECT"));
+        assert!(pos("GEOSITE,gfw,PROXY") < pos("GEOSITE,cn,DIRECT"));
+        assert!(pos("GEOSITE,cn,DIRECT") < pos("GEOSITE,geolocation-!cn,PROXY"));
+        assert!(pos("GEOSITE,geolocation-!cn,PROXY") < pos("GEOIP,CN,DIRECT"));
         assert!(pos("GEOIP,CN,DIRECT") < pos("MATCH,PROXY"));
     }
 
@@ -1919,14 +2111,12 @@ proxies:
             .filter_map(|v| v.as_str())
             .collect();
         let pos = |needle: &str| rules.iter().position(|r| *r == needle).expect(needle);
-        assert!(
-            pos("DOMAIN-SUFFIX,msftncsi.com,DIRECT") < pos("DOMAIN-SUFFIX,internal.corp,DIRECT")
-        );
-        assert!(pos("DOMAIN,sso.example.com,DIRECT") < pos("GEOSITE,openai,AI"));
-        assert!(pos("IP-CIDR,192.168.50.10/32,DIRECT,no-resolve") < pos("GEOSITE,openai,AI"));
-        assert!(pos("IP-CIDR,10.20.0.0/16,DIRECT,no-resolve") < pos("GEOSITE,openai,AI"));
-        assert!(pos("DOMAIN-SUFFIX,example.org,PROXY") < pos("GEOSITE,openai,AI"));
-        assert!(pos("IP-CIDR6,2001:db8::/32,PROXY,no-resolve") < pos("GEOSITE,openai,AI"));
+        assert!(pos("DOMAIN,sso.example.com,DIRECT") < pos("GEOSITE,private,DIRECT"));
+        assert!(pos("DOMAIN-SUFFIX,internal.corp,DIRECT") < pos("GEOSITE,private,DIRECT"));
+        assert!(pos("IP-CIDR,192.168.50.10/32,DIRECT,no-resolve") < pos("GEOSITE,private,DIRECT"));
+        assert!(pos("IP-CIDR,10.20.0.0/16,DIRECT,no-resolve") < pos("GEOSITE,private,DIRECT"));
+        assert!(pos("DOMAIN-SUFFIX,example.org,PROXY") < pos("GEOSITE,private,DIRECT"));
+        assert!(pos("IP-CIDR6,2001:db8::/32,PROXY,no-resolve") < pos("GEOSITE,private,DIRECT"));
 
         // Single-profile mode injection
         let single_yaml = r#"
@@ -1981,5 +2171,151 @@ rules:
             opos("IP-CIDR,10.0.0.1/32,PROXY,no-resolve")
                 < opos("IP-CIDR,10.0.0.0/8,DIRECT,no-resolve")
         );
+    }
+
+    #[test]
+    fn builtin_rules_order_domestic_microsoft_and_ocsp_before_geolocation_not_cn() {
+        let rules_yaml = build_preset_rules(RulesetPreset::BuiltinV1, None, &[], &[]);
+        let rules: Vec<&str> = rules_yaml
+            .as_vec()
+            .unwrap()
+            .iter()
+            .filter_map(|v| v.as_str())
+            .collect();
+        let pos = |needle: &str| rules.iter().position(|r| *r == needle).expect(needle);
+
+        // Explicit overseas/GFW/Google/exit-IP probes stay ahead of CN/domestic rules
+        assert!(pos("GEOSITE,google,PROXY") < pos("GEOSITE,cn,DIRECT"));
+        assert!(pos("GEOSITE,gfw,PROXY") < pos("DOMAIN,cn.bing.com,DIRECT"));
+        assert!(pos("DOMAIN,api.ipapi.is,PROXY") < pos("GEOSITE,geolocation-!cn,PROXY"));
+        assert!(pos("DOMAIN,ip-api.com,PROXY") < pos("GEOSITE,geolocation-!cn,PROXY"));
+        assert!(pos("DOMAIN,ipwho.is,PROXY") < pos("GEOSITE,geolocation-!cn,PROXY"));
+
+        // Domestic Microsoft/Bing/updates/telemetry/OCSP/Apple-CN/CN beat geolocation-!cn
+        let geo_not_cn = pos("GEOSITE,geolocation-!cn,PROXY");
+        assert!(pos("DOMAIN,cn.bing.com,DIRECT") < geo_not_cn);
+        assert!(pos("DOMAIN-SUFFIX,delivery.mp.microsoft.com,DIRECT") < geo_not_cn);
+        assert!(pos("DOMAIN-SUFFIX,windowsupdate.com,DIRECT") < geo_not_cn);
+        assert!(pos("DOMAIN-SUFFIX,events.data.microsoft.com,DIRECT") < geo_not_cn);
+        assert!(pos("DOMAIN-SUFFIX,lencr.org,DIRECT") < geo_not_cn);
+        assert!(pos("DOMAIN,ocsp.digicert.com,DIRECT") < geo_not_cn);
+        assert!(pos("GEOSITE,apple-cn,DIRECT") < geo_not_cn);
+        assert!(pos("GEOSITE,microsoft@cn,DIRECT") < geo_not_cn);
+        assert!(pos("GEOSITE,cn,DIRECT") < geo_not_cn);
+        assert!(geo_not_cn < pos("GEOIP,CN,DIRECT"));
+    }
+
+    fn parse_rules(lines: &[&str]) -> AppResult<ExternalRuleset> {
+        let yaml = serde_json::json!({"version":1,"revision":1,"rules":lines});
+        parse_and_validate_ruleset_bytes(yaml.to_string().as_bytes())
+    }
+
+    #[test]
+    fn accepts_known_rule_shapes_and_nested_conditions() {
+        parse_and_validate_ruleset_bytes(BUILTIN_RULESET_YAML.as_bytes()).unwrap();
+        parse_rules(&[
+            "DOMAIN,a.com,DIRECT",
+            "DOMAIN-SUFFIX,test,PROXY",
+            "DOMAIN-KEYWORD,abc,AI",
+            "DOMAIN-REGEX,^(a|b)$,REJECT",
+            "GEOSITE,cn,DIRECT",
+            "GEOIP,CN,DIRECT,no-resolve",
+            "IP-CIDR,10.0.0.0/8,DIRECT,no-resolve",
+            "IP-CIDR6,::1/128,DIRECT,no-resolve",
+            "SRC-IP-CIDR,10.0.0.0/8,PROXY",
+            "DST-PORT,443,AI",
+            "SRC-PORT,1234,DIRECT",
+            "PROCESS-NAME,steam.exe,STEAM",
+            "PROCESS-PATH,/bin/tool,PROXY",
+            "NETWORK,tcp,DIRECT",
+            "IN-TYPE,HTTP,PROXY",
+            "OR,((NOT,((DOMAIN,a.com))),(AND,((NETWORK,tcp),(GEOIP,CN,no-resolve)))),DIRECT",
+            "MaTcH,PROXY",
+        ])
+        .unwrap();
+    }
+
+    #[test]
+    fn rejects_invalid_fields_conditions_and_early_match() {
+        for rule in [
+            "UNKNOWN,a,DIRECT",
+            "DOMAIN,\"a,b\",DIRECT",
+            "DOMAIN,'a',DIRECT",
+            "DOMAIN,a.com,UNKNOWN,DIRECT",
+            "DOMAIN,,DIRECT",
+            "DOMAIN,a.com,DIRECT,",
+            "DOMAIN,(a,b),DIRECT",
+            "DOMAIN,a.com,DIRECT,no-resolve",
+            "IP-CIDR,10.0.0.0/8,DIRECT,extra",
+            "GEOIP,CN,DIRECT,no-resolve,no-resolve",
+            "GEOIP,CN,no-resolve,DIRECT",
+            "AND,(),DIRECT",
+            "OR,(()),DIRECT",
+            "AND,((DOMAIN,a),),DIRECT",
+            "OR,((XYZ,a),(NETWORK,tcp)),DIRECT",
+            "NOT,((DOMAIN,a),(DOMAIN,b)),DIRECT",
+            "AND,((DOMAIN,a,DIRECT)),DIRECT",
+            "NOT,((MATCH,DIRECT)),DIRECT",
+            "AND,((DOMAIN,a),(NOT,())),DIRECT",
+            "AND,((DOMAIN,a),NETWORK,tcp),DIRECT",
+            "AND,((DOMAIN,a),DIRECT",
+            "MaTcH,DIRECT",
+            "MATCH,PROXY",
+            "MATCH,PROXY,no-resolve",
+        ] {
+            assert!(parse_rules(&[rule, "MATCH,PROXY"]).is_err(), "{rule}");
+        }
+        assert!(parse_rules(&["match,DIRECT", "DOMAIN,a.com,DIRECT"]).is_err());
+        let nested = format!("{}DOMAIN,a{},DIRECT", "NOT,((".repeat(64), "))".repeat(64));
+        assert!(parse_rules(&[&nested, "MATCH,PROXY"]).is_err());
+    }
+
+    #[test]
+    fn validates_external_ruleset_and_syncs_by_revision() {
+        let embedded = builtin_ruleset();
+        assert_eq!(embedded.version, RULESET_SCHEMA_VERSION);
+        assert!(embedded.revision >= 1);
+        assert!(!embedded.rules.is_empty());
+
+        // Reject unsupported version, unknown policy group, and missing final MATCH
+        assert!(parse_and_validate_ruleset_bytes(
+            b"version: 99\nrevision: 1\nrules:\n  - MATCH,PROXY\n"
+        )
+        .is_err());
+        assert!(parse_and_validate_ruleset_bytes(
+            b"version: 1\nrevision: 1\nrules:\n  - DOMAIN,a.com,UNKNOWN_GROUP\n  - MATCH,PROXY\n"
+        )
+        .is_err());
+        assert!(parse_and_validate_ruleset_bytes(
+            b"version: 1\nrevision: 1\nrules:\n  - DOMAIN,a.com,DIRECT\n"
+        )
+        .is_err());
+
+        let tmp = tempfile::tempdir().unwrap();
+        let path = tmp.path().join("ruleset.yaml");
+        // Missing -> seeds embedded
+        assert!(sync_builtin_ruleset(&path).unwrap());
+        assert_eq!(
+            inspect_ruleset_file(&path),
+            Some((embedded.revision, embedded.rules.len()))
+        );
+        // Same revision -> no-op
+        assert!(!sync_builtin_ruleset(&path).unwrap());
+
+        // Locally hot-updated higher revision -> preserved on startup
+        let higher = format!(
+            "version: 1\nrevision: {}\nrules:\n  - \"DOMAIN,custom.example,DIRECT\"\n  - \"MATCH,PROXY\"\n",
+            embedded.revision + 5
+        );
+        fs::write(&path, &higher).unwrap();
+        assert!(!sync_builtin_ruleset(&path).unwrap());
+        let loaded = load_effective_ruleset(&path);
+        assert_eq!(loaded.revision, embedded.revision + 5);
+        assert_eq!(loaded.rules[0], "DOMAIN,custom.example,DIRECT");
+
+        // Corrupt local file -> repaired from embedded
+        fs::write(&path, b"not: [valid").unwrap();
+        assert!(sync_builtin_ruleset(&path).unwrap());
+        assert_eq!(load_effective_ruleset(&path).revision, embedded.revision);
     }
 }

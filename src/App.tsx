@@ -33,6 +33,7 @@ export function App() {
   const channel = useAppStore((s) => s.channel);
   const commandPaletteOpen = useAppStore((s) => s.commandPaletteOpen);
   const controller = useAppStore((s) => s.controller);
+  const runtimeSummary = useAppStore((s) => s.runtimeSummary);
 
   const bootstrap = useAppStore((s) => s.bootstrap);
   const bindBackendEvents = useAppStore((s) => s.bindBackendEvents);
@@ -79,6 +80,8 @@ export function App() {
   });
 
   const isRunning = controller?.engineState === "running";
+  const isMobile =
+    runtimeSummary?.platform === "android" || runtimeSummary?.platform === "ios";
 
   const commandItems = useMemo<CommandPaletteItem[]>(() => {
     return [
@@ -125,7 +128,13 @@ export function App() {
       {
         id: "act-toggle-proxy",
         group: "快捷操作",
-        label: isRunning ? "断开代理并恢复系统设置" : "连接代理并接管系统代理",
+        label: isMobile
+          ? isRunning
+            ? "断开 VPN 代理隧道"
+            : "开启 VPN 代理隧道"
+          : isRunning
+            ? "断开代理并恢复系统设置"
+            : "连接代理并接管系统代理",
         icon: <Power className="w-3.5 h-3.5" />,
         run: () => {
           void toggleConnection();
@@ -144,7 +153,7 @@ export function App() {
       {
         id: "act-update-geo",
         group: "快捷操作",
-        label: "在线更新离线路由资源（MMDB + GeoSite）",
+        label: "在线更新路由资源（MMDB + GeoSite + Ruleset）",
         icon: <Database className="w-3.5 h-3.5" />,
         run: () => {
           void updateGeoAssets();
@@ -169,6 +178,7 @@ export function App() {
       },
     ];
   }, [
+    isMobile,
     isRunning,
     navigate,
     probeDiagnostics,
