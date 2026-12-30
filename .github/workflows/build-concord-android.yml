@@ -1,0 +1,272 @@
+name: Build Concord Android
+
+on:
+  workflow_dispatch:
+    inputs:
+      concord_ref:
+        description: "Concord Git commit or tag (pinned commit by default)"
+        type: string
+        required: true
+        default: "6c554b4ef528eab5ab246ccfeb2dd3ad6b50b517"
+      include_x86_64:
+        description: "Also build x86_64 libconcord.so for Android emulator/CI"
+        type: boolean
+        required: false
+        default: false
+
+concurrency:
+  group: build-concord-android-${{ github.ref }}
+  cancel-in-progress: false
+
+permissions:
+  contents: read
+
+env:
+  CARGO_TERM_COLOR: always
+  ANDROID_NDK_VERSION: "28.2.13676358"
+  ANDROID_API_LEVEL: "24"
+  CA_BUNDLE_FILE: "cacert-2026-09-25.pem"
+  CA_BUNDLE_SHA256: "a41b5d356aea97a529fe27e0f7316d2f9d946d75927476cf9cf1b90637d00505"
+
+jobs:
+  plan:
+    name: Plan target matrix
+    runs-on: ubuntu-latest
+    outputs:
+      matrix: ${{ steps.set-matrix.outputs.matrix }}
+    steps:
+      - name: Build target matrix JSON
+        id: set-matrix
+        shell: bash
+        env:
+          INCLUDE_X86_64: ${{ inputs.include_x86_64 }}
+        run: |
+          if [ "$INCLUDE_X86_64" = "true" ]; then
+            matrix='{"include":[{"target":"aarch64-linux-android","clang":"aarch64-linux-android","abi":"arm64-v8a","budget":46000000},{"target":"x86_64-linux-android","clang":"x86_64-linux-android","abi":"x86_64","budget":51500000}]}'
+          else
+            matrix='{"include":[{"target":"aarch64-linux-android","clang":"aarch64-linux-android","abi":"arm64-v8a","budget":46000000}]}'
+          fi
+          echo "matrix=$matrix" >> "$GITHUB_OUTPUT"
+
+  build:
+    name: Build libconcord.so (${{ matrix.abi }})
+    needs: plan
+    runs-on: ubuntu-latest
+    timeout-minutes: 90
+    strategy:
+      fail-fast: false
+      matrix: ${{ fromJson(needs.plan.outputs.matrix) }}
+    defaults:
+      run:
+        shell: bash
+        working-directory: concord
+    steps:
+      - name: Checkout Concord source
+        uses: actions/checkout@v4
+        with:
+          repository: concord-net/concord
+          ref: ${{ inputs.concord_ref }}
+          path: concord
+          persist-credentials: false
+
+      - name: Resolve Concord metadata
+        id: meta
+        run: |
+          commit=$(git rev-parse HEAD)
+          short_sha=$(git rev-parse --short=12 HEAD)
+          echo "commit=$commit" >> "$GITHUB_OUTPUT"
+          echo "short_sha=$short_sha" >> "$GITHUB_OUTPUT"
+
+      - name: Install Rust toolchain from rust-toolchain.toml
+        run: |
+          rustc --version
+          cargo --version
+          rustup target list --installed
+
+      - name: Setup Rust cache
+        uses: Swatinem/rust-cache@v2
+        with:
+          workspaces: concord -> target
+          key: concord-android-${{ matrix.target }}-${{ steps.meta.outputs.short_sha }}
+
+      - name: Install pinned Android NDK
+        run: |
+          "$ANDROID_SDK_ROOT/cmdline-tools/latest/bin/sdkmanager" --install "ndk;$ANDROID_NDK_VERSION" > /dev/null
+          ndk="$ANDROID_SDK_ROOT/ndk/$ANDROID_NDK_VERSION"
+          host=$(ls -d "$ndk"/toolchains/llvm/prebuilt/*/)
+          clang="${host}bin/${{ matrix.clang }}${ANDROID_API_LEVEL}-clang"
+          under="${{ matrix.target }}"
+          under="${under//-/_}"
+          upper="${under^^}"
+          toolchain="$RUNNER_TEMP/android-${{ matrix.abi }}.toolchain.cmake"
+          printf 'set(ANDROID_ABI "%s")\nset(ANDROID_PLATFORM "android-%s")\ninclude("%s")\n' \
+            "${{ matrix.abi }}" "$ANDROID_API_LEVEL" "$ndk/build/cmake/android.toolchain.cmake" > "$toolchain"
+          {
+            echo "ANDROID_NDK_ROOT=$ndk"
+            echo "ANDROID_NDK_HOME=$ndk"
+            echo "NDK_LLVM_BIN=${host}bin"
+            echo "CC_$under=$clang"
+            echo "CXX_$under=$clang++"
+            echo "AR_$under=${host}bin/llvm-ar"
+            echo "CARGO_TARGET_${upper}_LINKER=$clang"
+            echo "CMAKE_TOOLCHAIN_FILE_$under=$toolchain"
+            echo "BINDGEN_EXTRA_CLANG_ARGS_$under=--sysroot=${host}sysroot --target=${{ matrix.clang }}${ANDROID_API_LEVEL}"
+            echo "BORING_BSSL_RUST_CPPLIB=c++_static"
+          } >> "$GITHUB_ENV"
+
+      - name: Cache Mozilla CA bundle
+        uses: actions/cache@v4
+        with:
+          path: ${{ runner.temp }}/ca
+          key: concord-ca-${{ env.CA_BUNDLE_FILE }}-${{ env.CA_BUNDLE_SHA256 }}
+
+      - name: Install verified CA bundle
+        run: |
+          mkdir -p "$RUNNER_TEMP/ca"
+          bundle="$RUNNER_TEMP/ca/$CA_BUNDLE_FILE"
+          if [ ! -f "$bundle" ]; then
+            curl -fsSL --retry 3 -o "$bundle" "https://curl.se/ca/$CA_BUNDLE_FILE"
+          fi
+          echo "$CA_BUNDLE_SHA256  $bundle" | sha256sum -c -
+          cp "$bundle" assets/ca-certificates.crt
+
+      - name: Build release libconcord.so
+        run: |
+          cargo run --locked -p xtask -- dist --target "${{ matrix.target }}" --out target/dist
+
+      - name: Check library size budget
+        run: |
+          cargo run --locked -p xtask -- check-size target/dist/libconcord.so "${{ matrix.budget }}"
+
+      - name: Verify C ABI exports, DT_NEEDED, and 16 KB ELF alignment
+        id: verify
+        run: |
+          set -euo pipefail
+          so="target/dist/libconcord.so"
+          llvm_nm="$NDK_LLVM_BIN/llvm-nm"
+          llvm_readelf="$NDK_LLVM_BIN/llvm-readelf"
+
+          echo "=== Verifying required C ABI symbols ==="
+          exported=$("$llvm_nm" -D --defined-only "$so" | awk '{print $NF}')
+          required=(
+            concord_start
+            concord_set_platform_host
+            concord_open_callback
+            concord_send
+            concord_close
+            concord_adopt_fd
+          )
+          for sym in "${required[@]}"; do
+            if ! grep -Fxq "$sym" <<< "$exported"; then
+              echo "::error::Missing required exported C ABI symbol: $sym"
+              exit 1
+            fi
+            echo "  [OK] $sym"
+          done
+
+          echo "=== Dynamic dependencies (DT_NEEDED) ==="
+          needed_lines=$("$llvm_readelf" -d "$so" | grep '(NEEDED)' || true)
+          echo "$needed_lines"
+
+          echo "=== Verifying 16 KB (0x4000) PT_LOAD alignment ==="
+          load_report=$("$llvm_readelf" -lW "$so" | awk '
+            $1 == "LOAD" {
+              align = $NF;
+              printf "%s\n", align;
+            }
+          ')
+          echo "$load_report"
+          if [ -z "$load_report" ]; then
+            echo "::error::No PT_LOAD segments found in $so"
+            exit 1
+          fi
+          min_align_dec=""
+          while IFS= read -r align_hex; do
+            align_dec=$((align_hex))
+            if [ -z "$min_align_dec" ] || [ "$align_dec" -lt "$min_align_dec" ]; then
+              min_align_dec="$align_dec"
+            fi
+            if [ "$align_dec" -lt 16384 ]; then
+              echo "::error::PT_LOAD segment alignment $align_hex ($align_dec bytes) is less than 16384 bytes (16 KB)"
+              exit 1
+            fi
+          done <<< "$load_report"
+          echo "  [OK] Minimum PT_LOAD alignment: $min_align_dec bytes"
+          echo "min_load_align=$min_align_dec" >> "$GITHUB_OUTPUT"
+
+      - name: Package artifact with checksums and build manifest
+        run: |
+          set -euo pipefail
+          out="../out-${{ matrix.abi }}"
+          mkdir -p "$out"
+
+          cp target/dist/libconcord.so "$out/libconcord.so"
+          if [ -f target/dist/dist.json ]; then
+            cp target/dist/dist.json "$out/dist.json"
+          fi
+          cp schema/api.json "$out/schema-api.json"
+          cp LICENSE "$out/LICENSE"
+          cp THIRD_PARTY_NOTICES.md "$out/THIRD_PARTY_NOTICES.md"
+
+          so_sha256=$(sha256sum "$out/libconcord.so" | awk '{print $1}')
+          so_bytes=$(stat -c%s "$out/libconcord.so")
+          schema_sha256=$(sha256sum "$out/schema-api.json" | awk '{print $1}')
+          rustc_ver=$(rustc -V)
+          needed_json=$("$NDK_LLVM_BIN/llvm-readelf" -d "$out/libconcord.so" \
+            | sed -n 's/.*Shared library: \[\(.*\)\]/\1/p' \
+            | jq -R . | jq -s .)
+
+          jq -n \
+            --arg repository "concord-net/concord" \
+            --arg requested_ref "${{ inputs.concord_ref }}" \
+            --arg commit "${{ steps.meta.outputs.commit }}" \
+            --arg target "${{ matrix.target }}" \
+            --arg abi "${{ matrix.abi }}" \
+            --arg ndk_version "$ANDROID_NDK_VERSION" \
+            --arg android_api_level "$ANDROID_API_LEVEL" \
+            --arg rustc "$rustc_ver" \
+            --arg ca_bundle "$CA_BUNDLE_FILE" \
+            --arg so_sha256 "$so_sha256" \
+            --argjson so_bytes "$so_bytes" \
+            --argjson min_load_align_bytes "${{ steps.verify.outputs.min_load_align }}" \
+            --arg schema_api_sha256 "$schema_sha256" \
+            --argjson dt_needed "$needed_json" \
+            '{
+              repository: $repository,
+              requestedRef: $requested_ref,
+              commit: $commit,
+              target: $target,
+              abi: $abi,
+              ndkVersion: $ndk_version,
+              androidApiLevel: ($android_api_level | tonumber),
+              rustc: $rustc,
+              caBundle: $ca_bundle,
+              libconcord: {
+                file: "libconcord.so",
+                bytes: $so_bytes,
+                sha256: $so_sha256,
+                minPtLoadAlignBytes: $min_load_align_bytes,
+                dtNeeded: $dt_needed
+              },
+              schemaApiSha256: $schema_api_sha256
+            }' > "$out/build-manifest.json"
+
+          (
+            cd "$out"
+            sha256sum libconcord.so schema-api.json build-manifest.json LICENSE THIRD_PARTY_NOTICES.md > SHA256SUMS.txt
+          )
+
+          echo "### Build Summary (${{ matrix.abi }})" >> "$GITHUB_STEP_SUMMARY"
+          echo "- **Concord Commit**: \`${{ steps.meta.outputs.commit }}\`" >> "$GITHUB_STEP_SUMMARY"
+          echo "- **Size**: \`$so_bytes\` bytes" >> "$GITHUB_STEP_SUMMARY"
+          echo "- **SHA-256**: \`$so_sha256\`" >> "$GITHUB_STEP_SUMMARY"
+          echo "- **Min PT_LOAD Align**: \`${{ steps.verify.outputs.min_load_align }}\` bytes" >> "$GITHUB_STEP_SUMMARY"
+          echo "- **schema/api.json SHA-256**: \`$schema_sha256\`" >> "$GITHUB_STEP_SUMMARY"
+
+      - name: Upload Android core artifact
+        uses: actions/upload-artifact@v4
+        with:
+          name: concord-android-${{ matrix.abi }}-${{ steps.meta.outputs.short_sha }}
+          path: out-${{ matrix.abi }}/**
+          retention-days: 30
+          if-no-files-found: error
