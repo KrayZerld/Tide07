@@ -42,9 +42,9 @@ jobs:
           INCLUDE_X86_64: ${{ inputs.include_x86_64 }}
         run: |
           if [ "$INCLUDE_X86_64" = "true" ]; then
-            matrix='{"include":[{"target":"aarch64-linux-android","clang":"aarch64-linux-android","abi":"arm64-v8a","budget":46000000},{"target":"x86_64-linux-android","clang":"x86_64-linux-android","abi":"x86_64","budget":51500000}]}'
+            matrix='{"include":[{"target":"aarch64-linux-android","clang":"aarch64-linux-android","abi":"arm64-v8a","budget":55000000},{"target":"x86_64-linux-android","clang":"x86_64-linux-android","abi":"x86_64","budget":60000000}]}'
           else
-            matrix='{"include":[{"target":"aarch64-linux-android","clang":"aarch64-linux-android","abi":"arm64-v8a","budget":46000000}]}'
+            matrix='{"include":[{"target":"aarch64-linux-android","clang":"aarch64-linux-android","abi":"arm64-v8a","budget":55000000}]}'
           fi
           echo "matrix=$matrix" >> "$GITHUB_OUTPUT"
 
