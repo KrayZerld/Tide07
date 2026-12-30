@@ -1,7 +1,11 @@
 use std::fs;
 use std::path::{Path, PathBuf};
 
-use crate::shell::error::{AppError, AppResult};
+use crate::error::{AppError, AppResult};
+
+/// Cross-platform alias for application storage layout (`PortablePaths` on Windows,
+/// `from_data_dir(noBackupFilesDir)` on Android).
+pub type AppPaths = PortablePaths;
 
 /// Portable directory layout rooted beside the Tide07 executable (`<AppDir>`).
 ///
@@ -40,6 +44,56 @@ impl PortablePaths {
             .parent()
             .ok_or_else(|| AppError::Portable("无法解析当前可执行文件所在目录".to_string()))?;
         Ok(Self::from_root(app_dir))
+    }
+
+    /// Builds the storage layout rooted at an explicit `data_dir` (used on Android
+    /// `context.noBackupFilesDir/data`, where no sibling `exe` directory exists).
+    pub fn from_data_dir(data_dir: impl AsRef<Path>) -> Self {
+        let data_dir = data_dir.as_ref().to_path_buf();
+        let app_dir = data_dir
+            .parent()
+            .map(Path::to_path_buf)
+            .unwrap_or_else(|| data_dir.clone());
+        let bin_dir = app_dir.join("bin");
+        let concord_bin = bin_dir.join("concord");
+        let mmdb_seed = bin_dir.join("Country.mmdb");
+        let geosite_seed = bin_dir.join("GeoSite.dat");
+        let logs_dir = data_dir.join("logs");
+        let log_file = logs_dir.join("tide07.log");
+        let profiles_index_file = data_dir.join("profiles.json");
+        let webview2_dir = data_dir.join("webview2");
+        let recovery_dir = data_dir.join("recovery");
+        let proxy_backup_file = recovery_dir.join("proxy_backup.json");
+        let concord_home = data_dir.join("concord-home");
+        let concord_mmdb = concord_home.join("Country.mmdb");
+        let concord_geosite = concord_home.join("GeoSite.dat");
+        let concord_ruleset = concord_home.join("ruleset.yaml");
+        let profiles_dir = concord_home.join("profiles");
+        let staging_dir = concord_home.join("staging");
+        let active_effective_file = staging_dir.join("active.yaml");
+        let candidate_effective_file = staging_dir.join("candidate.yaml");
+
+        Self {
+            app_dir,
+            concord_bin,
+            mmdb_seed,
+            geosite_seed,
+            data_dir,
+            logs_dir,
+            log_file,
+            profiles_index_file,
+            webview2_dir,
+            recovery_dir,
+            proxy_backup_file,
+            concord_home,
+            concord_mmdb,
+            concord_geosite,
+            concord_ruleset,
+            profiles_dir,
+            staging_dir,
+            active_effective_file,
+            candidate_effective_file,
+        }
     }
 
     /// Builds the portable layout from an explicit root directory (also used by tests).
@@ -181,9 +235,7 @@ mod tests {
         fs::create_dir_all(&paths.data_dir).unwrap();
         fs::write(&paths.logs_dir, b"occupied").unwrap();
         paths.ensure_writable_dirs().unwrap();
-        assert!(
-            crate::shell::file_log::RotatingFileWriter::open(&paths.log_file, 1024, 3).is_err()
-        );
+        assert!(crate::file_log::RotatingFileWriter::open(&paths.log_file, 1024, 3).is_err());
         assert_eq!(fs::read(&paths.logs_dir).unwrap(), b"occupied");
     }
 

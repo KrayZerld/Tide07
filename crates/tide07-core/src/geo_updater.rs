@@ -8,12 +8,10 @@ use std::time::{Duration, UNIX_EPOCH};
 use futures_util::StreamExt;
 use serde::{Deserialize, Serialize};
 
-use crate::domain::portable::PortablePaths;
-use crate::domain::ruleset::{
-    builtin_ruleset, inspect_ruleset_file, parse_and_validate_ruleset_bytes,
-};
-use crate::domain::subscription::write_bytes_atomic;
-use crate::shell::error::{AppError, AppResult};
+use crate::atomic_json::write_bytes_atomic;
+use crate::error::{AppError, AppResult};
+use crate::portable::PortablePaths;
+use crate::ruleset::{builtin_ruleset, inspect_ruleset_file, parse_and_validate_ruleset_bytes};
 
 const MMDB_DOWNLOAD_URL: &str =
     "https://github.com/MetaCubeX/meta-rules-dat/releases/download/latest/country.mmdb";
@@ -101,7 +99,7 @@ struct TransactionHeader {
     version: u32,
 }
 
-pub(super) type GeoTransaction = Transaction<3>;
+pub type GeoTransaction = Transaction<3>;
 
 enum Pending {
     Legacy(Transaction<2>),
@@ -116,7 +114,7 @@ enum Pending {
         deserialize = "[Stamp; N]: Deserialize<'de>, [Option<Stamp>; N]: Deserialize<'de>"
     )
 )]
-pub(super) struct Transaction<const N: usize> {
+pub struct Transaction<const N: usize> {
     version: u32,
     // Until Concord confirms the updated resource set, a crash must undo all writes.
     deferred: bool,
@@ -124,7 +122,7 @@ pub(super) struct Transaction<const N: usize> {
     original: [Option<Stamp>; N],
 }
 
-pub(super) struct Download {
+pub struct Download {
     bytes: [Vec<u8>; 3],
     _guard: UpdateInFlightGuard,
 }
@@ -328,7 +326,7 @@ fn read_existing_file_strict(path: &Path) -> AppResult<Option<Vec<u8>>> {
     }
 }
 
-pub(super) async fn download_geo_assets(active_mixed_port: Option<u16>) -> AppResult<Download> {
+pub async fn download_geo_assets(active_mixed_port: Option<u16>) -> AppResult<Download> {
     if GEO_UPDATE_IN_FLIGHT
         .compare_exchange(false, true, Ordering::SeqCst, Ordering::SeqCst)
         .is_err()
@@ -378,13 +376,13 @@ fn check_revision(paths: &PortablePaths, bytes: &[u8]) -> AppResult<()> {
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
-pub(super) enum Reload {
+pub enum Reload {
     Update,
     Rollback,
 }
 
 impl GeoTransaction {
-    pub(super) fn prepare(paths: &PortablePaths, download: &Download) -> AppResult<Self> {
+    pub fn prepare(paths: &PortablePaths, download: &Download) -> AppResult<Self> {
         if pending_manifest_path(paths).try_exists()? {
             return Err(AppError::Conflict("已有待恢复的 Geo 更新，请先重启".into()));
         }
@@ -414,11 +412,7 @@ impl GeoTransaction {
         Ok(tx)
     }
 
-    pub(super) fn replace(
-        &mut self,
-        paths: &PortablePaths,
-        download: &Download,
-    ) -> AppResult<bool> {
+    pub fn replace(&mut self, paths: &PortablePaths, download: &Download) -> AppResult<bool> {
         if let Err(err) = Self::install(paths, &download.bytes) {
             self.restore(paths).map_err(|rb| {
                 AppError::Internal(format!(
@@ -436,7 +430,7 @@ impl GeoTransaction {
         Ok(true)
     }
 
-    pub(super) async fn confirm<F: std::future::Future<Output = AppResult<()>>>(
+    pub async fn confirm<F: std::future::Future<Output = AppResult<()>>>(
         &self,
         paths: &PortablePaths,
         mut reload: impl FnMut(Reload) -> F,
@@ -523,7 +517,7 @@ impl<const N: usize> Transaction<N> {
     }
 }
 
-pub(super) fn ensure_consistent(paths: &PortablePaths) -> AppResult<()> {
+pub fn ensure_consistent(paths: &PortablePaths) -> AppResult<()> {
     if load_transaction(paths)?.is_some_and(|tx| match tx {
         Pending::Legacy(tx) => !tx.deferred,
         Pending::Current(tx) => !tx.deferred,

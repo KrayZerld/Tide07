@@ -5,10 +5,10 @@ use futures_util::StreamExt;
 use tokio_util::sync::CancellationToken;
 use yaml_rust2::{Yaml, YamlEmitter, YamlLoader};
 
-pub use tide07_core::atomic_json::write_bytes_atomic;
-pub use tide07_core::profiles::SubscriptionUserInfo;
+pub use crate::atomic_json::write_bytes_atomic;
+pub use crate::profiles::SubscriptionUserInfo;
 
-use crate::shell::error::{AppError, AppResult};
+use crate::error::{AppError, AppResult};
 
 /// Maximum subscription payload accepted after HTTP transfer/decompression (16 MiB).
 pub const MAX_SUBSCRIPTION_BYTES: usize = 16 * 1024 * 1024;

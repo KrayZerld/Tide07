@@ -13,9 +13,7 @@ fn assets() -> Download {
     while geosite.len() < MIN_GEOSITE_BYTES {
         geosite.extend(b"\x0a\x0c\x0a\x02US\x12\x06\x08\x02\x12\x02us");
     }
-    let ruleset = crate::domain::ruleset::BUILTIN_RULESET_YAML
-        .as_bytes()
-        .to_vec();
+    let ruleset = crate::ruleset::BUILTIN_RULESET_YAML.as_bytes().to_vec();
     Download {
         bytes: [mmdb, geosite, ruleset],
         _guard: UpdateInFlightGuard,

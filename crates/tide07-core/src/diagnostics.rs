@@ -6,7 +6,7 @@ use futures_util::StreamExt;
 use serde::Serialize;
 use serde_json::Value;
 
-use crate::shell::error::{AppError, AppResult};
+use crate::error::{AppError, AppResult};
 
 const IP_PROBE_TIMEOUT: Duration = Duration::from_secs(5);
 const SERVICE_ITEM_TIMEOUT: Duration = Duration::from_secs(6);
