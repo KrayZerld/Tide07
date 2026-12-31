@@ -137,17 +137,24 @@ fn import_refresh_and_delete_keep_secrets_out_of_index() {
 
 #[test]
 fn sanitize_profile_name_rejects_urls_and_tokens() {
-    let url = "https://sub.example.com/v1?token=secret123";
+    let url = "https://sub.example.com/s/abcdef1234567890/v1?token=secret123";
     assert_eq!(sanitize_profile_name(Some(url), url), None);
     assert_eq!(sanitize_profile_name(Some("my-sub?token=abc"), url), None);
     assert_eq!(
         sanitize_profile_name(Some("https://other.example/x"), url),
         None
     );
+    assert_eq!(sanitize_profile_name(Some("secret123.yaml"), url), None);
+    assert_eq!(sanitize_profile_name(Some("abcdef1234567890"), url), None);
     assert_eq!(
         sanitize_profile_name(Some("  Tokyo Node  "), url).as_deref(),
         Some("Tokyo Node")
     );
+    // Verify the M3 verification shell's test direct rule passes shared domain validation.
+    let (direct, proxy) =
+        sanitize_personal_rules_pair(&["tide07-m3-test.example.cn".to_string()], &[]).unwrap();
+    assert_eq!(direct, vec!["tide07-m3-test.example.cn"]);
+    assert!(proxy.is_empty());
 }
 
 #[test]

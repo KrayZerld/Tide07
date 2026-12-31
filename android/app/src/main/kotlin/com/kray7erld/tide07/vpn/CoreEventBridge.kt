@@ -8,7 +8,7 @@ import java.util.concurrent.Executors
 import org.json.JSONObject
 
 internal object CoreEventBridge {
-    private const val MAX_CALLBACK_UTF8_BYTES = 96 * 1024
+    private const val MAX_CALLBACK_UTF8_BYTES = 160 * 1024
     private const val MAX_AUX_QUEUE = 32
 
     val callbacks = RemoteCallbackList<ITideControlCallback>()
@@ -21,6 +21,13 @@ internal object CoreEventBridge {
 
     fun onCoreEvent(topic: String, payloadJson: String) {
         if (topic !in setOf("state", "traffic", "delay_batch", "error")) return
+        // Detect Faulted BEFORE size truncation so oversized snapshots never swallow fault cleanup.
+        if (topic == "state" && runCatching {
+                JSONObject(payloadJson).optString("phase") == "Faulted"
+            }.getOrDefault(false)
+        ) {
+            VpnCoreCoordinator.checkFault()
+        }
         val bytesOk = payloadJson.length <= MAX_CALLBACK_UTF8_BYTES &&
             payloadJson.toByteArray().size <= MAX_CALLBACK_UTF8_BYTES
         val name = if (bytesOk) topic else "error"
@@ -67,12 +74,6 @@ internal object CoreEventBridge {
             }
             if (next == null) return
             val (name, payload) = next
-            if (name == "state" && runCatching {
-                    JSONObject(payload).optString("phase") == "Faulted"
-                }.getOrDefault(false)
-            ) {
-                VpnCoreCoordinator.checkFault()
-            }
             val count = callbacks.beginBroadcast()
             try {
                 repeat(count) { index ->

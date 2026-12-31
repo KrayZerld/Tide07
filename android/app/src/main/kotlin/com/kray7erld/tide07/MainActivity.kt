@@ -431,8 +431,10 @@ class MainActivity : AppCompatActivity() {
         val req = JSONObject(payload.toString()).put("cmd", "importSubscription")
         client.dispatchCommand(req.toString()) { reply ->
             if (runCatching { JSONObject(reply).optBoolean("ok") }.getOrDefault(false)) {
-                urlInput.setText("")
-                nameInput.setText("")
+                if (urlInput.text.toString().trim() == url && nameInput.text.toString().trim() == name) {
+                    urlInput.setText("")
+                    nameInput.setText("")
+                }
             }
             report("importSubscription", reply)
         }
@@ -542,12 +544,13 @@ class MainActivity : AppCompatActivity() {
     }
 
     private fun sanitizeLog(raw: String): String =
-        raw.replace(Regex("https?://[^\\s\"']+"), "[redacted-url]").take(180)
+        raw.replace(Regex("https?://[^\\s\"']+", RegexOption.IGNORE_CASE), "[redacted-url]").take(220)
 
     private fun appendLog(msg: String) {
+        val safeMsg = sanitizeLog(msg)
         val ts = SimpleDateFormat("HH:mm:ss", Locale.US).format(Date())
         runOnUiThread {
-            logView.append("[$ts] $msg\n")
+            logView.append("[$ts] $safeMsg\n")
             if (logView.length() > 16000) {
                 logView.text = logView.text.takeLast(12000)
             }
@@ -644,7 +647,7 @@ class MainActivity : AppCompatActivity() {
     private fun dp(value: Int): Int = (value * resources.displayMetrics.density).toInt().coerceAtLeast(1)
 
     companion object {
-        private const val TEST_DIRECT_RULE = "__tide07_m3_test.example.cn"
+        private const val TEST_DIRECT_RULE = "tide07-m3-test.example.cn"
         private val BG_CANVAS = Color.parseColor("#0E0F12")
         private val BG_CARD = Color.parseColor("#14161B")
         private val BG_CONSOLE = Color.parseColor("#0B0C0F")

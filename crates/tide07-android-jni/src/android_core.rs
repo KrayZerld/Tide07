@@ -530,8 +530,10 @@ impl AndroidTideCore {
                     bridge::error(&format!("secret cleanup deferred: {}", err.code()));
                 }
             }
-            if path.try_exists()? {
-                let _ = fs::remove_file(path);
+            if let Err(err) = fs::remove_file(path) {
+                if err.kind() != std::io::ErrorKind::NotFound {
+                    bridge::error(&format!("profile yaml cleanup deferred: {}", err.kind()));
+                }
             }
         }
         result
@@ -885,7 +887,12 @@ fn dispatch_inner(raw: &str) -> AppResult<Value> {
 }
 
 fn sanitize_profile_name(candidate: Option<&str>, source_url: &str) -> Option<String> {
-    let trimmed = candidate?.trim();
+    let clean: String = candidate?
+        .chars()
+        .filter(|c| !c.is_control())
+        .take(64)
+        .collect();
+    let trimmed = clean.trim();
     if trimmed.is_empty() {
         return None;
     }
@@ -901,13 +908,34 @@ fn sanitize_profile_name(candidate: Option<&str>, source_url: &str) -> Option<St
     {
         return None;
     }
-    let clean: String = trimmed
-        .chars()
-        .filter(|c| !c.is_control())
-        .take(64)
-        .collect();
-    let clean = clean.trim();
-    (!clean.is_empty()).then(|| clean.to_string())
+    // Reject names leaking query values (>= 6 chars) or long opaque path tokens (>= 12 chars)
+    // from the source subscription URL (e.g. Content-Disposition filename echoing a path token).
+    let no_frag = url_trimmed.split('#').next().unwrap_or(url_trimmed);
+    let (before_query, query) = match no_frag.split_once('?') {
+        Some((p, q)) => (p, Some(q)),
+        None => (no_frag, None),
+    };
+    if let Some(q) = query {
+        for pair in q.split('&') {
+            if let Some((_, val)) = pair.split_once('=') {
+                let v = val.trim();
+                if v.len() >= 6 && lower.contains(&v.to_ascii_lowercase()) {
+                    return None;
+                }
+            }
+        }
+    }
+    if let Some((_, after_scheme)) = before_query.split_once("://") {
+        if let Some((_, path_part)) = after_scheme.split_once('/') {
+            for seg in path_part.split('/') {
+                let s = seg.trim();
+                if s.len() >= 12 && lower.contains(&s.to_ascii_lowercase()) {
+                    return None;
+                }
+            }
+        }
+    }
+    Some(trimmed.to_string())
 }
 
 fn update_geo(

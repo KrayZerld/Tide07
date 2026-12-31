@@ -18,7 +18,10 @@ class TideControlClient(
 ) : AutoCloseable {
     private val app = context.applicationContext
     private val main = Handler(Looper.getMainLooper())
-    private val io = Executors.newCachedThreadPool()
+    // Serialize lifecycle operations (start/stop/standby/snapshot) to prevent reordering,
+    // while keeping a bounded pool for read/network commands so stopVpn is never blocked.
+    private val lifecycleIo = Executors.newSingleThreadExecutor()
+    private val commandIo = Executors.newFixedThreadPool(4)
     private var binding: Binding? = null
     private var session: Session? = null
     private var closed = false
@@ -103,14 +106,18 @@ class TideControlClient(
     private fun disconnect() {
         val old = session
         session = null
-        if (old != null) io.execute { runCatching { old.api.unregisterCallback(old.callback) } }
+        if (old != null) lifecycleIo.execute { runCatching { old.api.unregisterCallback(old.callback) } }
         binding?.let { runCatching { app.unbindService(it) } }
         binding = null
     }
 
-    private fun request(action: ITideControlService.() -> String, done: (String) -> Unit) {
+    private fun request(
+        action: ITideControlService.() -> String,
+        done: (String) -> Unit,
+        executor: java.util.concurrent.Executor = lifecycleIo
+    ) {
         val current = session ?: return done(UNAVAILABLE)
-        io.execute {
+        executor.execute {
             val result = try {
                 current.api.action().bounded()
             } catch (_: RemoteException) {
@@ -125,18 +132,18 @@ class TideControlClient(
 
     fun getSnapshotJson(done: (String) -> Unit) {
         val current = session ?: return done(UNAVAILABLE)
-        request({ getSnapshotJson() }) { reply ->
+        request({ getSnapshotJson() }, { reply ->
             if (session === current) {
                 runCatching { JSONObject(reply).optJSONObject("data") }.getOrNull()
                     ?.let { current.state(it.toString()) }
             }
             done(reply)
-        }
+        })
     }
 
     fun dispatchCommand(commandJson: String, done: (String) -> Unit) {
         if (commandJson.bounded() == INVALID) return done(INVALID)
-        request({ dispatchCommand(commandJson) }, done)
+        request({ dispatchCommand(commandJson) }, done, commandIo)
     }
 
     fun startStandby(done: (String) -> Unit) = request({ startStandby() }, done)
@@ -152,6 +159,7 @@ class TideControlClient(
         closed = true
         main.removeCallbacks(retry)
         disconnect()
-        io.shutdown()
+        lifecycleIo.shutdown()
+        commandIo.shutdown()
     }
 }

@@ -26,8 +26,10 @@ internal object VpnCoreCoordinator {
     private const val COMPILE = """{"cmd":"compileAndApply"}"""
     private const val DENIED = """{"ok":false,"code":"VPN_PERMISSION","error":"VPN authorization required"}"""
     private val handler = Handler(HandlerThread("TideCore").apply { start() }.looper)
-    // Offload long-running network/read-only commands so stop/revoke are never blocked on TideCore.
-    private val networkIo = java.util.concurrent.Executors.newCachedThreadPool()
+    // Bounded pool + permit gate for offloaded network/read-only commands so Binder threads
+    // cannot be exhausted while stop/revoke remain responsive on TideCore.
+    private val networkIo = java.util.concurrent.Executors.newFixedThreadPool(4)
+    private val networkPermits = java.util.concurrent.Semaphore(4)
     private val OFFLOAD_CMDS = setOf(
         "probeExitIp", "probeServices", "checkAndUpdateGeo",
         "importSubscription", "refreshSubscription",
@@ -122,16 +124,21 @@ internal object VpnCoreCoordinator {
         if (cmd in setOf("bootstrap", "networkUpdate")) return INVALID
         val serialized = command.toString()
         if (cmd in OFFLOAD_CMDS) {
-            val readyErr = call { """{"ok":true}""" }
-            if (!readyErr.ok()) return readyErr
-            val future = networkIo.submit<String> { safe { Native.nativeDispatch(serialized) } }
+            if (!networkPermits.tryAcquire()) return CONFLICT
             return try {
-                future.get(60, TimeUnit.SECONDS)
-            } catch (_: TimeoutException) {
-                future.cancel(true)
-                UNAVAILABLE
-            } catch (_: Exception) {
-                UNAVAILABLE
+                val readyErr = call { """{"ok":true}""" }
+                if (!readyErr.ok()) return readyErr
+                val future = networkIo.submit<String> { safe { Native.nativeDispatch(serialized) } }
+                try {
+                    future.get(60, TimeUnit.SECONDS)
+                } catch (_: TimeoutException) {
+                    future.cancel(true)
+                    UNAVAILABLE
+                } catch (_: Exception) {
+                    UNAVAILABLE
+                }
+            } finally {
+                networkPermits.release()
             }
         }
         // Serialize the validated object so duplicate fields cannot bypass the command guard.
