@@ -74,7 +74,11 @@ data class CoreSettingsDto(
 
 data class GeoStatusDto(
     val mmdbPresent: Boolean = false,
+    val mmdbSizeBytes: Long = 0L,
+    val mmdbUpdatedAtMs: Long? = null,
     val geositePresent: Boolean = false,
+    val geositeSizeBytes: Long = 0L,
+    val geositeUpdatedAtMs: Long? = null,
     val pendingRestart: Boolean = false,
     val lastUpdatedAt: Long? = null,
 )
@@ -255,8 +259,14 @@ object TideParsers {
             GeoStatusDto(
                 mmdbPresent = mmdbObj?.optBoolean("exists", false)
                     ?: geoObj.optBoolean("mmdbPresent", geoObj.optBoolean("countryMmdbExists", false)),
+                mmdbSizeBytes = mmdbObj?.optLong("sizeBytes", 0L) ?: 0L,
+                mmdbUpdatedAtMs = mmdbObj?.takeIf { it.has("updatedAtMs") && !it.isNull("updatedAtMs") }
+                    ?.optLong("updatedAtMs"),
                 geositePresent = geositeObj?.optBoolean("exists", false)
                     ?: geoObj.optBoolean("geositePresent", geoObj.optBoolean("geoSiteExists", false)),
+                geositeSizeBytes = geositeObj?.optLong("sizeBytes", 0L) ?: 0L,
+                geositeUpdatedAtMs = geositeObj?.takeIf { it.has("updatedAtMs") && !it.isNull("updatedAtMs") }
+                    ?.optLong("updatedAtMs"),
                 pendingRestart = geoObj.optBoolean("pendingRestart", false),
                 lastUpdatedAt = if (geoObj.has("lastUpdatedAt") && !geoObj.isNull("lastUpdatedAt")) geoObj.optLong("lastUpdatedAt") else null,
             )

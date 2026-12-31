@@ -25,6 +25,12 @@ object TideColors {
     val FloatBorder = Color(0x24F0EFEA)
 
     // Brand Identity — Tidal Blue
+    // Mirror desktop distinction: --brand-signal (#0284C7) for dots/underlines/active rules,
+    // --swiss-accent (#38BDF8) for darkroom legible text & waveform strokes.
+    val BrandSignal = Color(0xFF0284C7)
+    val BrandSignalSoft = Color(0x240284C7) // 14%
+    val BrandSignalRule = Color(0x520284C7) // 32%
+
     val Accent = Color(0xFF38BDF8)
     val AccentInk = Color(0xFF0F1012)
     val AccentSoft = Color(0x2438BDF8)      // 14%

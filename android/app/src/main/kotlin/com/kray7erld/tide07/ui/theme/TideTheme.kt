@@ -12,6 +12,7 @@ import androidx.compose.ui.text.font.FontWeight
 import androidx.compose.ui.unit.dp
 import androidx.compose.ui.unit.sp
 
+// Offline font hook: drop inter_*.ttf / jetbrains_mono_*.ttf into res/font/ to bind custom FontFamily.
 val TideSansFamily: FontFamily = FontFamily.SansSerif
 val TideMonoFamily: FontFamily = FontFamily.Monospace
 
@@ -55,7 +56,41 @@ object TideText {
         fontFamily = TideMonoFamily,
         fontWeight = FontWeight.SemiBold,
         fontSize = 13.sp,
-        letterSpacing = 1.4.sp,
+        letterSpacing = 2.0.sp,
+        fontFeatureSettings = "tnum",
+        color = TideColors.Ink,
+    )
+    val Eyebrow = TextStyle(
+        fontFamily = TideMonoFamily,
+        fontWeight = FontWeight.Medium,
+        fontSize = 10.sp,
+        letterSpacing = 2.0.sp,
+        fontFeatureSettings = "tnum",
+        color = TideColors.InkMuted,
+    )
+    val PageTitle = TextStyle(
+        fontFamily = TideSansFamily,
+        fontWeight = FontWeight.Medium,
+        fontSize = 20.sp,
+        lineHeight = 26.sp,
+        letterSpacing = (-0.3).sp,
+        color = TideColors.Ink,
+    )
+    val IpDisplay = TextStyle(
+        fontFamily = TideMonoFamily,
+        fontWeight = FontWeight.SemiBold,
+        fontSize = 30.sp,
+        lineHeight = 34.sp,
+        letterSpacing = (-0.8).sp,
+        fontFeatureSettings = "tnum",
+        color = TideColors.Ink,
+    )
+    val IpDisplayCompact = TextStyle(
+        fontFamily = TideMonoFamily,
+        fontWeight = FontWeight.SemiBold,
+        fontSize = 21.sp,
+        lineHeight = 26.sp,
+        letterSpacing = (-0.4).sp,
         fontFeatureSettings = "tnum",
         color = TideColors.Ink,
     )
@@ -63,7 +98,49 @@ object TideText {
         fontFamily = TideMonoFamily,
         fontWeight = FontWeight.Medium,
         fontSize = 11.sp,
-        letterSpacing = 1.1.sp,
+        letterSpacing = 1.4.sp,
+        fontFeatureSettings = "tnum",
+        color = TideColors.InkMuted,
+    )
+    val EditorialAction = TextStyle(
+        fontFamily = TideMonoFamily,
+        fontWeight = FontWeight.Medium,
+        fontSize = 11.sp,
+        letterSpacing = 1.4.sp,
+        fontFeatureSettings = "tnum",
+        color = TideColors.InkSecondary,
+    )
+    val SpecKey = TextStyle(
+        fontFamily = TideMonoFamily,
+        fontWeight = FontWeight.Normal,
+        fontSize = 10.sp,
+        letterSpacing = 1.6.sp,
+        fontFeatureSettings = "tnum",
+        color = TideColors.InkMuted,
+    )
+    val SpecValue = TextStyle(
+        fontFamily = TideMonoFamily,
+        fontWeight = FontWeight.Normal,
+        fontSize = 12.sp,
+        lineHeight = 17.sp,
+        fontFeatureSettings = "tnum",
+        color = TideColors.InkSecondary,
+    )
+    val NodeCountry = TextStyle(
+        fontFamily = TideMonoFamily,
+        fontWeight = FontWeight.SemiBold,
+        fontSize = 15.sp,
+        lineHeight = 18.sp,
+        letterSpacing = 1.4.sp,
+        fontFeatureSettings = "tnum",
+        color = TideColors.Ink,
+    )
+    val NodeSeq = TextStyle(
+        fontFamily = TideMonoFamily,
+        fontWeight = FontWeight.Normal,
+        fontSize = 13.sp,
+        lineHeight = 18.sp,
+        letterSpacing = 0.5.sp,
         fontFeatureSettings = "tnum",
         color = TideColors.InkMuted,
     )

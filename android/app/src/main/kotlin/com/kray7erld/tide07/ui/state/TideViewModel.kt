@@ -62,6 +62,12 @@ class TideViewModel(application: Application) : AndroidViewModel(application) {
     private val _probingDiagnostics = MutableStateFlow(false)
     val probingDiagnostics: StateFlow<Boolean> = _probingDiagnostics.asStateFlow()
 
+    private val _probingExitIp = MutableStateFlow(false)
+    val probingExitIp: StateFlow<Boolean> = _probingExitIp.asStateFlow()
+
+    private val _probingServices = MutableStateFlow(false)
+    val probingServices: StateFlow<Boolean> = _probingServices.asStateFlow()
+
     private val _connections = MutableStateFlow(ConnectionsPageState())
     val connections: StateFlow<ConnectionsPageState> = _connections.asStateFlow()
 
@@ -250,25 +256,35 @@ class TideViewModel(application: Application) : AndroidViewModel(application) {
         }
     }
 
-    fun probeDiagnostics() {
+    fun probeExitIp() {
+        if (_probingExitIp.value) return
+        _probingExitIp.value = true
         _probingDiagnostics.value = true
-        var pending = 2
-        fun finishOne() {
-            pending -= 1
-            if (pending <= 0) _probingDiagnostics.value = false
-        }
         dispatch("probeExitIp") { data, ok ->
             if (ok && data is JSONObject) {
                 _exitIp.value = TideParsers.parseExitIp(data)
             }
-            finishOne()
+            _probingExitIp.value = false
+            _probingDiagnostics.value = _probingServices.value
         }
+    }
+
+    fun probeServices() {
+        if (_probingServices.value) return
+        _probingServices.value = true
+        _probingDiagnostics.value = true
         dispatch("probeServices") { data, ok ->
             if (ok) {
                 _serviceProbes.value = TideParsers.parseServiceProbes(data)
             }
-            finishOne()
+            _probingServices.value = false
+            _probingDiagnostics.value = _probingExitIp.value
         }
+    }
+
+    fun probeDiagnostics() {
+        probeExitIp()
+        probeServices()
     }
 
     fun refreshConnections(query: String = _connections.value.query, reset: Boolean = true) {

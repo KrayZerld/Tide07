@@ -1,5 +1,10 @@
 package com.kray7erld.tide07.ui.theme
 
+import androidx.compose.animation.core.RepeatMode
+import androidx.compose.animation.core.animateFloat
+import androidx.compose.animation.core.infiniteRepeatable
+import androidx.compose.animation.core.rememberInfiniteTransition
+import androidx.compose.animation.core.tween
 import androidx.compose.foundation.BorderStroke
 import androidx.compose.foundation.background
 import androidx.compose.foundation.border
@@ -11,6 +16,7 @@ import androidx.compose.foundation.layout.ColumnScope
 import androidx.compose.foundation.layout.PaddingValues
 import androidx.compose.foundation.layout.Row
 import androidx.compose.foundation.layout.Spacer
+import androidx.compose.foundation.layout.defaultMinSize
 import androidx.compose.foundation.layout.fillMaxWidth
 import androidx.compose.foundation.layout.height
 import androidx.compose.foundation.layout.padding
@@ -18,20 +24,34 @@ import androidx.compose.foundation.layout.size
 import androidx.compose.foundation.layout.width
 import androidx.compose.foundation.shape.CircleShape
 import androidx.compose.foundation.text.BasicTextField
+import androidx.compose.material.icons.Icons
+import androidx.compose.material.icons.outlined.Close
+import androidx.compose.material.icons.outlined.Search
 import androidx.compose.material3.Button
 import androidx.compose.material3.ButtonDefaults
 import androidx.compose.material3.HorizontalDivider
+import androidx.compose.material3.Icon
 import androidx.compose.material3.OutlinedButton
 import androidx.compose.material3.Surface
 import androidx.compose.material3.Switch
 import androidx.compose.material3.SwitchDefaults
 import androidx.compose.material3.Text
 import androidx.compose.runtime.Composable
+import androidx.compose.runtime.getValue
+import androidx.compose.runtime.mutableStateOf
+import androidx.compose.runtime.remember
+import androidx.compose.runtime.setValue
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
+import androidx.compose.ui.draw.alpha
 import androidx.compose.ui.draw.clip
+import androidx.compose.ui.draw.drawBehind
+import androidx.compose.ui.focus.onFocusChanged
+import androidx.compose.ui.geometry.Offset
 import androidx.compose.ui.graphics.Color
 import androidx.compose.ui.graphics.SolidColor
+import androidx.compose.ui.text.font.FontWeight
+import androidx.compose.ui.text.style.TextDecoration
 import androidx.compose.ui.text.style.TextOverflow
 import androidx.compose.ui.unit.Dp
 import androidx.compose.ui.unit.dp
@@ -297,5 +317,320 @@ fun TideEmptyState(
         Text(text = title, style = TideText.Title.copy(color = TideColors.InkSecondary))
         Spacer(Modifier.height(6.dp))
         Text(text = subtitle, style = TideText.BodyMuted)
+    }
+}
+
+// =========================================================================
+// Swedish Editorial Darkroom Primitives (Frameless Hairline Grammar)
+// =========================================================================
+
+@Composable
+fun TideSignalDot(
+    color: Color,
+    modifier: Modifier = Modifier,
+    size: Dp = 6.dp,
+    hollow: Boolean = false,
+    pulsing: Boolean = false,
+) {
+    val alpha = if (pulsing) {
+        val transition = rememberInfiniteTransition(label = "signalPulse")
+        val animated by transition.animateFloat(
+            initialValue = 1f,
+            targetValue = 0.4f,
+            animationSpec = infiniteRepeatable(
+                animation = tween(durationMillis = 900),
+                repeatMode = RepeatMode.Reverse,
+            ),
+            label = "signalPulseAlpha",
+        )
+        animated
+    } else {
+        1f
+    }
+    Box(
+        modifier = modifier
+            .size(size)
+            .alpha(alpha)
+            .clip(CircleShape)
+            .then(
+                if (hollow) {
+                    Modifier.border(1.dp, color, CircleShape)
+                } else {
+                    Modifier.background(color)
+                },
+            ),
+    )
+}
+
+@Composable
+fun TidePageHeader(
+    eyebrow: String,
+    title: String,
+    modifier: Modifier = Modifier,
+    trailing: (@Composable () -> Unit)? = null,
+) {
+    Column(modifier = modifier.fillMaxWidth()) {
+        Row(
+            modifier = Modifier
+                .fillMaxWidth()
+                .padding(bottom = 12.dp),
+            verticalAlignment = Alignment.Bottom,
+            horizontalArrangement = Arrangement.SpaceBetween,
+        ) {
+            Column(modifier = Modifier.weight(1f)) {
+                Text(
+                    text = eyebrow,
+                    style = TideText.Eyebrow,
+                    maxLines = 1,
+                    overflow = TextOverflow.Ellipsis,
+                )
+                Spacer(Modifier.height(4.dp))
+                Text(
+                    text = title,
+                    style = TideText.PageTitle,
+                    maxLines = 1,
+                    overflow = TextOverflow.Ellipsis,
+                )
+            }
+            if (trailing != null) {
+                Spacer(Modifier.width(12.dp))
+                trailing()
+            }
+        }
+        TideHairline()
+    }
+}
+
+@Composable
+fun TideEditorialSectionHeader(
+    eyebrow: String,
+    modifier: Modifier = Modifier,
+    trailing: (@Composable () -> Unit)? = null,
+) {
+    Row(
+        modifier = modifier.fillMaxWidth(),
+        verticalAlignment = Alignment.CenterVertically,
+        horizontalArrangement = Arrangement.SpaceBetween,
+    ) {
+        Text(
+            text = eyebrow,
+            style = TideText.Eyebrow,
+            maxLines = 1,
+            overflow = TextOverflow.Ellipsis,
+            modifier = Modifier.weight(1f, fill = false),
+        )
+        if (trailing != null) {
+            Spacer(Modifier.width(12.dp))
+            trailing()
+        }
+    }
+}
+
+@Composable
+fun TideUnderlineTab(
+    text: String,
+    selected: Boolean,
+    onClick: () -> Unit,
+    modifier: Modifier = Modifier,
+    count: Int? = null,
+    indicatorColor: Color = TideColors.BrandSignal,
+) {
+    Box(
+        modifier = modifier
+            .defaultMinSize(minHeight = 36.dp)
+            .clickable(onClick = onClick)
+            .drawBehind {
+                if (selected) {
+                    val strokePx = 1.5.dp.toPx()
+                    drawLine(
+                        color = indicatorColor,
+                        start = Offset(0f, size.height - strokePx / 2f),
+                        end = Offset(size.width, size.height - strokePx / 2f),
+                        strokeWidth = strokePx,
+                    )
+                }
+            }
+            .padding(horizontal = 2.dp, vertical = 8.dp),
+        contentAlignment = Alignment.Center,
+    ) {
+        Row(
+            verticalAlignment = Alignment.CenterVertically,
+            horizontalArrangement = Arrangement.spacedBy(4.dp),
+        ) {
+            Text(
+                text = text,
+                style = TideText.EditorialAction.copy(
+                    fontWeight = if (selected) FontWeight.Medium else FontWeight.Normal,
+                    color = if (selected) TideColors.Ink else TideColors.InkMuted,
+                ),
+                maxLines = 1,
+                overflow = TextOverflow.Ellipsis,
+            )
+            if (count != null) {
+                Text(
+                    text = count.toString(),
+                    style = TideText.Caption.copy(
+                        color = if (selected) TideColors.Accent else TideColors.InkMuted,
+                    ),
+                    maxLines = 1,
+                )
+            }
+        }
+    }
+}
+
+@Composable
+fun TideEditorialTrigger(
+    text: String,
+    onClick: () -> Unit,
+    modifier: Modifier = Modifier,
+    enabled: Boolean = true,
+    active: Boolean = false,
+    danger: Boolean = false,
+    underlined: Boolean = true,
+) {
+    val fg = when {
+        !enabled -> TideColors.InkMuted.copy(alpha = 0.45f)
+        danger -> TideColors.Danger
+        active -> TideColors.Ink
+        else -> TideColors.InkSecondary
+    }
+    Box(
+        modifier = modifier
+            .defaultMinSize(minHeight = 34.dp)
+            .clickable(enabled = enabled, onClick = onClick)
+            .drawBehind {
+                if (active) {
+                    val strokePx = 1.5.dp.toPx()
+                    drawLine(
+                        color = if (danger) TideColors.Danger else TideColors.BrandSignal,
+                        start = Offset(0f, size.height - strokePx / 2f),
+                        end = Offset(size.width, size.height - strokePx / 2f),
+                        strokeWidth = strokePx,
+                    )
+                }
+            }
+            .padding(horizontal = 2.dp, vertical = 6.dp),
+        contentAlignment = Alignment.Center,
+    ) {
+        Text(
+            text = text,
+            style = TideText.EditorialAction.copy(
+                color = fg,
+                fontWeight = if (active) FontWeight.Medium else FontWeight.Normal,
+                textDecoration = if (underlined && !active) TextDecoration.Underline else TextDecoration.None,
+            ),
+            maxLines = 1,
+            overflow = TextOverflow.Ellipsis,
+        )
+    }
+}
+
+@Composable
+fun TideInlineSwitch(
+    checked: Boolean,
+    onCheckedChange: (Boolean) -> Unit,
+    modifier: Modifier = Modifier,
+    enabled: Boolean = true,
+) {
+    Row(
+        modifier = modifier
+            .defaultMinSize(minHeight = 40.dp)
+            .clickable(enabled = enabled) { onCheckedChange(!checked) }
+            .padding(horizontal = 4.dp, vertical = 6.dp),
+        verticalAlignment = Alignment.CenterVertically,
+        horizontalArrangement = Arrangement.spacedBy(8.dp),
+    ) {
+        Text(
+            text = if (checked) "ON" else "OFF",
+            style = TideText.EditorialAction.copy(
+                fontWeight = if (checked) FontWeight.Medium else FontWeight.Normal,
+                color = when {
+                    !enabled -> TideColors.InkMuted.copy(alpha = 0.45f)
+                    checked -> TideColors.Ink
+                    else -> TideColors.InkMuted
+                },
+            ),
+        )
+        TideSignalDot(
+            color = when {
+                !enabled -> TideColors.InkMuted.copy(alpha = 0.45f)
+                checked -> TideColors.BrandSignal
+                else -> TideColors.InkMuted
+            },
+            size = 8.dp,
+            hollow = !checked,
+        )
+    }
+}
+
+@Composable
+fun TideUnderlineSearchField(
+    value: String,
+    onValueChange: (String) -> Unit,
+    placeholder: String,
+    modifier: Modifier = Modifier,
+) {
+    var focused by remember { mutableStateOf(false) }
+    val ruleColor = if (focused) TideColors.Ink else TideColors.Rule
+    Row(
+        modifier = modifier
+            .fillMaxWidth()
+            .defaultMinSize(minHeight = 38.dp)
+            .drawBehind {
+                val strokePx = 1.dp.toPx()
+                drawLine(
+                    color = ruleColor,
+                    start = Offset(0f, size.height - strokePx / 2f),
+                    end = Offset(size.width, size.height - strokePx / 2f),
+                    strokeWidth = strokePx,
+                )
+            }
+            .padding(vertical = 8.dp),
+        verticalAlignment = Alignment.CenterVertically,
+    ) {
+        Icon(
+            imageVector = Icons.Outlined.Search,
+            contentDescription = null,
+            tint = TideColors.InkMuted,
+            modifier = Modifier.size(15.dp),
+        )
+        Spacer(Modifier.width(8.dp))
+        Box(modifier = Modifier.weight(1f)) {
+            if (value.isEmpty()) {
+                Text(
+                    text = placeholder,
+                    style = TideText.Mono.copy(color = TideColors.InkMuted),
+                    maxLines = 1,
+                    overflow = TextOverflow.Ellipsis,
+                )
+            }
+            BasicTextField(
+                value = value,
+                onValueChange = onValueChange,
+                singleLine = true,
+                textStyle = TideText.Mono.copy(color = TideColors.Ink),
+                cursorBrush = SolidColor(TideColors.Accent),
+                modifier = Modifier
+                    .fillMaxWidth()
+                    .onFocusChanged { focused = it.isFocused },
+            )
+        }
+        if (value.isNotEmpty()) {
+            Spacer(Modifier.width(6.dp))
+            Box(
+                modifier = Modifier
+                    .size(24.dp)
+                    .clickable { onValueChange("") },
+                contentAlignment = Alignment.Center,
+            ) {
+                Icon(
+                    imageVector = Icons.Outlined.Close,
+                    contentDescription = "Clear",
+                    tint = TideColors.InkMuted,
+                    modifier = Modifier.size(14.dp),
+                )
+            }
+        }
     }
 }

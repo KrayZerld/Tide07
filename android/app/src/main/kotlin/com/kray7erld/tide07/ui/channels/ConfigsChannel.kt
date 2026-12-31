@@ -15,16 +15,21 @@ import androidx.compose.foundation.layout.Column
 import androidx.compose.foundation.layout.PaddingValues
 import androidx.compose.foundation.layout.Row
 import androidx.compose.foundation.layout.Spacer
+import androidx.compose.foundation.layout.defaultMinSize
 import androidx.compose.foundation.layout.fillMaxSize
 import androidx.compose.foundation.layout.fillMaxWidth
 import androidx.compose.foundation.layout.height
 import androidx.compose.foundation.layout.padding
+import androidx.compose.foundation.layout.size
 import androidx.compose.foundation.layout.width
 import androidx.compose.foundation.lazy.LazyColumn
 import androidx.compose.foundation.lazy.items
+import androidx.compose.material.icons.Icons
+import androidx.compose.material.icons.outlined.NorthEast
 import androidx.compose.material3.AlertDialog
 import androidx.compose.material3.Checkbox
 import androidx.compose.material3.CheckboxDefaults
+import androidx.compose.material3.Icon
 import androidx.compose.material3.Text
 import androidx.compose.runtime.Composable
 import androidx.compose.runtime.LaunchedEffect
@@ -37,25 +42,30 @@ import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.draw.clip
 import androidx.compose.ui.platform.LocalContext
+import androidx.compose.ui.text.font.FontWeight
 import androidx.compose.ui.text.style.TextOverflow
 import androidx.compose.ui.unit.dp
 import androidx.lifecycle.compose.collectAsStateWithLifecycle
 import com.kray7erld.tide07.ui.model.PerAppProxyConfig
 import com.kray7erld.tide07.ui.model.PerAppProxyMode
+import com.kray7erld.tide07.ui.model.TideFormat
 import com.kray7erld.tide07.ui.state.TideViewModel
-import com.kray7erld.tide07.ui.theme.TideCard
 import com.kray7erld.tide07.ui.theme.TideColors
-import com.kray7erld.tide07.ui.theme.TideGhostButton
+import com.kray7erld.tide07.ui.theme.TideEditorialSectionHeader
+import com.kray7erld.tide07.ui.theme.TideEditorialTrigger
 import com.kray7erld.tide07.ui.theme.TideHairline
-import com.kray7erld.tide07.ui.theme.TidePill
-import com.kray7erld.tide07.ui.theme.TidePrimaryButton
+import com.kray7erld.tide07.ui.theme.TideInlineSwitch
+import com.kray7erld.tide07.ui.theme.TidePageHeader
 import com.kray7erld.tide07.ui.theme.TideRadii
-import com.kray7erld.tide07.ui.theme.TideSectionHeader
-import com.kray7erld.tide07.ui.theme.TideSwitch
 import com.kray7erld.tide07.ui.theme.TideText
 import com.kray7erld.tide07.ui.theme.TideTextField
+import com.kray7erld.tide07.ui.theme.TideUnderlineSearchField
+import com.kray7erld.tide07.ui.theme.TideUnderlineTab
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.withContext
+import java.text.SimpleDateFormat
+import java.util.Date
+import java.util.Locale
 
 @Composable
 fun ConfigsChannel(viewModel: TideViewModel) {
@@ -69,37 +79,56 @@ fun ConfigsChannel(viewModel: TideViewModel) {
     var pendingPerAppMode by remember { mutableStateOf<PerAppProxyMode?>(null) }
 
     LazyColumn(
-        modifier = Modifier.fillMaxSize(),
-        contentPadding = PaddingValues(horizontal = 14.dp, vertical = 14.dp),
-        verticalArrangement = Arrangement.spacedBy(12.dp),
+        modifier = Modifier
+            .fillMaxSize()
+            .background(TideColors.Bg),
+        contentPadding = PaddingValues(horizontal = 18.dp, vertical = 18.dp),
     ) {
+        item(key = "header") {
+            TidePageHeader(
+                eyebrow = "05 · CONFIGS",
+                title = "系统配置",
+            )
+        }
+
         // 01. Network & Routing
         item(key = "routing") {
-            TideCard {
-                TideSectionHeader(index = "01", title = "NETWORK & ROUTING")
-                Spacer(Modifier.height(10.dp))
+            Column(
+                modifier = Modifier
+                    .fillMaxWidth()
+                    .padding(vertical = 20.dp),
+            ) {
+                TideEditorialSectionHeader(eyebrow = "01 · NETWORK & ROUTING")
+                Spacer(Modifier.height(12.dp))
+                TideHairline()
+
                 Row(
-                    modifier = Modifier.fillMaxWidth(),
+                    modifier = Modifier
+                        .fillMaxWidth()
+                        .defaultMinSize(minHeight = 52.dp)
+                        .padding(vertical = 10.dp),
                     verticalAlignment = Alignment.CenterVertically,
                     horizontalArrangement = Arrangement.SpaceBetween,
                 ) {
                     Column(modifier = Modifier.weight(1f)) {
-                        Text(text = "启用 IPv6 隧道", style = TideText.Body)
+                        Text(text = "IPv6 隧道与解析", style = TideText.Body)
                         Text(text = "为 TUN 接口分配 IPv6 路由与 DNS 解析", style = TideText.Caption)
                     }
                     Spacer(Modifier.width(12.dp))
-                    TideSwitch(
+                    TideInlineSwitch(
                         checked = snapshot.settings.ipv6Enabled,
                         onCheckedChange = viewModel::setIpv6,
                     )
                 }
 
-                Spacer(Modifier.height(10.dp))
                 TideHairline()
-                Spacer(Modifier.height(10.dp))
 
                 Row(
-                    modifier = Modifier.fillMaxWidth(),
+                    modifier = Modifier
+                        .fillMaxWidth()
+                        .defaultMinSize(minHeight = 52.dp)
+                        .clickable { showRulesDialog = true }
+                        .padding(vertical = 10.dp),
                     verticalAlignment = Alignment.CenterVertically,
                     horizontalArrangement = Arrangement.SpaceBetween,
                 ) {
@@ -110,26 +139,31 @@ fun ConfigsChannel(viewModel: TideViewModel) {
                             style = TideText.Caption,
                         )
                     }
-                    TideGhostButton(
+                    Spacer(Modifier.width(12.dp))
+                    TideEditorialTrigger(
                         text = "EDIT RULES",
                         onClick = { showRulesDialog = true },
-                        modifier = Modifier.height(30.dp),
                     )
                 }
             }
+            TideHairline()
         }
 
-        // 02. Per-App Proxy (TunPlan)
+        // 02. Per-App Proxy (TUN)
         item(key = "per_app") {
-            TideCard {
-                TideSectionHeader(index = "02", title = "PER-APP PROXY (TUN)")
+            Column(
+                modifier = Modifier
+                    .fillMaxWidth()
+                    .padding(vertical = 20.dp),
+            ) {
+                TideEditorialSectionHeader(eyebrow = "02 · PER-APP PROXY (TUN)")
                 Spacer(Modifier.height(10.dp))
                 Row(
                     modifier = Modifier.fillMaxWidth(),
-                    horizontalArrangement = Arrangement.spacedBy(6.dp),
+                    horizontalArrangement = Arrangement.spacedBy(18.dp),
                 ) {
                     PerAppProxyMode.entries.forEach { mode ->
-                        TidePill(
+                        TideUnderlineTab(
                             text = mode.label,
                             selected = perAppConfig.mode == mode,
                             onClick = {
@@ -141,116 +175,112 @@ fun ConfigsChannel(viewModel: TideViewModel) {
                                     viewModel.toast("分应用模式已设为「${mode.label}」，重连 VPN 后生效")
                                 }
                             },
-                            modifier = Modifier.weight(1f),
                         )
                     }
                 }
+                TideHairline()
+
                 if (perAppConfig.mode != PerAppProxyMode.ALL) {
-                    Spacer(Modifier.height(10.dp))
                     Row(
-                        modifier = Modifier.fillMaxWidth(),
+                        modifier = Modifier
+                            .fillMaxWidth()
+                            .defaultMinSize(minHeight = 48.dp)
+                            .clickable { showPerAppDialog = true }
+                            .padding(vertical = 10.dp),
                         verticalAlignment = Alignment.CenterVertically,
                         horizontalArrangement = Arrangement.SpaceBetween,
                     ) {
                         Text(
                             text = "已选择 ${perAppConfig.packages.size} 个应用（重连隧道生效）",
                             style = TideText.Caption,
+                            modifier = Modifier.weight(1f),
                         )
-                        TideGhostButton(
+                        Spacer(Modifier.width(12.dp))
+                        TideEditorialTrigger(
                             text = "SELECT APPS",
                             onClick = { showPerAppDialog = true },
-                            accent = true,
-                            modifier = Modifier.height(30.dp),
                         )
                     }
                 }
             }
+            TideHairline()
         }
 
-        // 03. Geo Database Assets
+        // 03. Offline Routing Resources
         item(key = "geo") {
-            TideCard {
-                TideSectionHeader(index = "03", title = "GEO ROUTING ASSETS")
-                Spacer(Modifier.height(10.dp))
-                Row(
-                    modifier = Modifier.fillMaxWidth(),
-                    verticalAlignment = Alignment.CenterVertically,
-                    horizontalArrangement = Arrangement.SpaceBetween,
-                ) {
-                    Column(modifier = Modifier.weight(1f)) {
-                        val mmdb = if (snapshot.geo.mmdbPresent) "READY" else "MISSING"
-                        val gs = if (snapshot.geo.geositePresent) "READY" else "MISSING"
-                        Text(
-                            text = "Country.mmdb: $mmdb · GeoSite.dat: $gs",
-                            style = TideText.Mono,
+            val updating = busyAction == "checkAndUpdateGeo"
+            Column(
+                modifier = Modifier
+                    .fillMaxWidth()
+                    .padding(vertical = 20.dp),
+            ) {
+                TideEditorialSectionHeader(
+                    eyebrow = if (snapshot.geo.pendingRestart) {
+                        "03 · ROUTING RESOURCES · 重启生效"
+                    } else {
+                        "03 · ROUTING RESOURCES"
+                    },
+                    trailing = {
+                        TideEditorialTrigger(
+                            text = if (updating) "UPDATING" else "UPDATE ALL",
+                            onClick = viewModel::checkAndUpdateGeo,
+                            enabled = !updating,
                         )
-                        if (snapshot.geo.pendingRestart) {
-                            Text(
-                                text = "已下载新版本，重启隧道后生效",
-                                style = TideText.Caption.copy(color = TideColors.Warning),
-                            )
-                        }
-                    }
-                    Spacer(Modifier.width(8.dp))
-                    TideGhostButton(
-                        text = if (busyAction == "checkAndUpdateGeo") "UPDATING..." else "UPDATE GEO",
-                        onClick = viewModel::checkAndUpdateGeo,
-                        enabled = busyAction != "checkAndUpdateGeo",
-                        accent = true,
-                        modifier = Modifier.height(30.dp),
-                    )
-                }
+                    },
+                )
+                Spacer(Modifier.height(12.dp))
+                TideHairline()
+
+                GeoAssetRow(
+                    fileName = "Country.mmdb",
+                    present = snapshot.geo.mmdbPresent,
+                    sizeBytes = snapshot.geo.mmdbSizeBytes,
+                    updatedAtMs = snapshot.geo.mmdbUpdatedAtMs ?: snapshot.geo.lastUpdatedAt,
+                )
+                TideHairline()
+                GeoAssetRow(
+                    fileName = "GeoSite.dat",
+                    present = snapshot.geo.geositePresent,
+                    sizeBytes = snapshot.geo.geositeSizeBytes,
+                    updatedAtMs = snapshot.geo.geositeUpdatedAtMs ?: snapshot.geo.lastUpdatedAt,
+                )
             }
+            TideHairline()
         }
 
         // 04. Android Keep-Alive & System Permissions
         item(key = "system") {
-            TideCard {
-                TideSectionHeader(index = "04", title = "ANDROID SYSTEM & KEEP-ALIVE")
-                Spacer(Modifier.height(8.dp))
-                Text(
-                    text = "建议开启“不受电池限制”或在最近任务锁定 Tide07，避免系统一键清理撤权；同时可在下拉通知栏添加「Tide07」快捷开关磁贴。",
-                    style = TideText.BodyMuted,
-                )
-                Spacer(Modifier.height(10.dp))
-                Row(
-                    modifier = Modifier.fillMaxWidth(),
-                    horizontalArrangement = Arrangement.spacedBy(8.dp),
-                ) {
-                    TideGhostButton(
-                        text = "电池优化设置",
-                        onClick = { openBatteryOptimizationSettings(context) },
-                        modifier = Modifier.weight(1f).height(32.dp),
-                    )
-                    TideGhostButton(
-                        text = "系统 VPN 设置",
-                        onClick = { openVpnSettings(context) },
-                        modifier = Modifier.weight(1f).height(32.dp),
-                    )
-                }
-                Spacer(Modifier.height(8.dp))
-                TideGhostButton(
-                    text = "前台服务通知管理",
-                    onClick = { openNotificationSettings(context) },
-                    modifier = Modifier.fillMaxWidth().height(32.dp),
-                )
-            }
-        }
+            Column(
+                modifier = Modifier
+                    .fillMaxWidth()
+                    .padding(vertical = 20.dp),
+            ) {
+                TideEditorialSectionHeader(eyebrow = "04 · ANDROID SYSTEM & KEEP-ALIVE")
+                Spacer(Modifier.height(12.dp))
+                TideHairline()
 
-        // 05. Colophon
-        item(key = "colophon") {
-            TideCard(backgroundColor = TideColors.Darkroom) {
-                TideSectionHeader(index = "05", title = "COLOPHON")
-                Spacer(Modifier.height(8.dp))
-                Text(text = "TIDE / 07 · ANDROID", style = TideText.Masthead)
-                Spacer(Modifier.height(4.dp))
-                Text(
-                    text = "Version ${snapshot.appVersion} · SDK ${snapshot.sdkInt.takeIf { it > 0 } ?: Build.VERSION.SDK_INT} · Dual-Process (:vpn) · arm64-v8a 16KB",
-                    style = TideText.Caption,
+                SystemActionRow(
+                    title = "电池优化设置",
+                    subtitle = "建议设为「不受限制」以防后台被清理",
+                    onClick = { openBatteryOptimizationSettings(context) },
                 )
-                Spacer(Modifier.height(4.dp))
+                TideHairline()
+                SystemActionRow(
+                    title = "系统 VPN 设置",
+                    subtitle = "管理常驻 VPN 授权与始终开启",
+                    onClick = { openVpnSettings(context) },
+                )
+                TideHairline()
+                SystemActionRow(
+                    title = "前台服务通知管理",
+                    subtitle = "配置常驻状态栏通知与静默显示",
+                    onClick = { openNotificationSettings(context) },
+                )
+                TideHairline()
+
+                Spacer(Modifier.height(12.dp))
                 Text(
-                    text = "Core: tide07-core (Rust) + Concord C ABI · UI: Jetpack Compose Darkroom Swiss",
+                    text = "可在下拉通知栏添加「Tide07」快捷开关磁贴；点击顶栏 TIDE / 07 查看完整关于与版本信息。",
                     style = TideText.Caption,
                 )
             }
@@ -288,6 +318,86 @@ fun ConfigsChannel(viewModel: TideViewModel) {
 }
 
 @Composable
+private fun GeoAssetRow(
+    fileName: String,
+    present: Boolean,
+    sizeBytes: Long,
+    updatedAtMs: Long?,
+) {
+    Row(
+        modifier = Modifier
+            .fillMaxWidth()
+            .defaultMinSize(minHeight = 50.dp)
+            .padding(vertical = 10.dp),
+        verticalAlignment = Alignment.CenterVertically,
+        horizontalArrangement = Arrangement.SpaceBetween,
+    ) {
+        Text(
+            text = fileName,
+            style = TideText.Mono.copy(fontWeight = FontWeight.Medium, color = TideColors.Ink),
+        )
+        Spacer(Modifier.width(12.dp))
+        Row(
+            verticalAlignment = Alignment.CenterVertically,
+            horizontalArrangement = Arrangement.spacedBy(6.dp),
+        ) {
+            val statusLabel = when {
+                !present -> "未就绪"
+                sizeBytes > 0L -> TideFormat.bytes(sizeBytes)
+                else -> "Ready"
+            }
+            Text(
+                text = statusLabel,
+                style = TideText.Mono.copy(
+                    color = if (present) TideColors.Ink else TideColors.Warning,
+                ),
+            )
+            if (present && updatedAtMs != null && updatedAtMs > 0L) {
+                Text(text = "·", style = TideText.Caption.copy(color = TideColors.RuleStrong))
+                Text(
+                    text = formatGeoTime(updatedAtMs),
+                    style = TideText.Caption,
+                )
+            }
+        }
+    }
+}
+
+@Composable
+private fun SystemActionRow(
+    title: String,
+    subtitle: String,
+    onClick: () -> Unit,
+) {
+    Row(
+        modifier = Modifier
+            .fillMaxWidth()
+            .defaultMinSize(minHeight = 52.dp)
+            .clickable(onClick = onClick)
+            .padding(vertical = 10.dp),
+        verticalAlignment = Alignment.CenterVertically,
+        horizontalArrangement = Arrangement.SpaceBetween,
+    ) {
+        Column(modifier = Modifier.weight(1f)) {
+            Text(text = title, style = TideText.Body)
+            Text(
+                text = subtitle,
+                style = TideText.Caption,
+                maxLines = 1,
+                overflow = TextOverflow.Ellipsis,
+            )
+        }
+        Spacer(Modifier.width(12.dp))
+        Icon(
+            imageVector = Icons.Outlined.NorthEast,
+            contentDescription = null,
+            tint = TideColors.InkMuted,
+            modifier = Modifier.size(14.dp),
+        )
+    }
+}
+
+@Composable
 private fun PersonalRulesDialog(
     initialDirect: List<String>,
     initialProxy: List<String>,
@@ -299,32 +409,39 @@ private fun PersonalRulesDialog(
 
     AlertDialog(
         onDismissRequest = onDismiss,
-        containerColor = TideColors.Surface,
+        containerColor = TideColors.Bg,
         shape = TideRadii.Modal,
-        title = { Text(text = "个人分流规则（每行一条域名）", style = TideText.Title) },
+        title = {
+            Column(verticalArrangement = Arrangement.spacedBy(4.dp)) {
+                Text(text = "PERSONAL ROUTING OVERRIDES", style = TideText.Eyebrow)
+                Text(text = "个人分流规则（每行一条域名）", style = TideText.Title)
+            }
+        },
         text = {
             Column(verticalArrangement = Arrangement.spacedBy(10.dp)) {
-                Text(text = "DIRECT RULES（直连白名单）", style = TideText.Caption)
+                Text(text = "ALWAYS DIRECT · 始终直连", style = TideText.Eyebrow)
                 TideTextField(
                     value = directText,
                     onValueChange = { directText = it },
-                    placeholder = "example.cn",
+                    placeholder = "company.internal\n192.168.50.0/24",
                     singleLine = false,
                     modifier = Modifier.height(92.dp),
                 )
-                Text(text = "PROXY RULES（强制代理）", style = TideText.Caption)
+                Text(text = "ALWAYS PROXY · 始终代理", style = TideText.Eyebrow)
                 TideTextField(
                     value = proxyText,
                     onValueChange = { proxyText = it },
-                    placeholder = "openai.com",
+                    placeholder = "example.org\nopenai.com",
                     singleLine = false,
                     modifier = Modifier.height(92.dp),
                 )
             }
         },
         confirmButton = {
-            TidePrimaryButton(
-                text = "SAVE",
+            TideEditorialTrigger(
+                text = "SAVE RULES",
+                active = true,
+                underlined = false,
                 onClick = {
                     val d = directText.lines().map { it.trim() }.filter { it.isNotEmpty() }.distinct()
                     val p = proxyText.lines().map { it.trim() }.filter { it.isNotEmpty() }.distinct()
@@ -333,7 +450,11 @@ private fun PersonalRulesDialog(
             )
         },
         dismissButton = {
-            TideGhostButton(text = "CANCEL", onClick = onDismiss)
+            TideEditorialTrigger(
+                text = "CANCEL",
+                underlined = false,
+                onClick = onDismiss,
+            )
         },
     )
 }
@@ -388,40 +509,44 @@ private fun PerAppSelectorDialog(
                 app.label.contains(q, ignoreCase = true) ||
                 app.packageName.contains(q, ignoreCase = true)
             matchSys && matchQuery
-        }.sortedWith(compareByDescending<InstalledAppEntry> { selected.contains(it.packageName) }.thenBy { it.label.lowercase() })
+        }.sortedWith(
+            compareByDescending<InstalledAppEntry> { selected.contains(it.packageName) }
+                .thenBy { it.label.lowercase() },
+        )
     }
 
     AlertDialog(
         onDismissRequest = onDismiss,
-        containerColor = TideColors.Surface,
+        containerColor = TideColors.Bg,
         shape = TideRadii.Modal,
         title = {
-            Text(
-                text = "${config.mode.label}（已选 ${selected.size}）",
-                style = TideText.Title,
-            )
+            Column(verticalArrangement = Arrangement.spacedBy(4.dp)) {
+                Text(text = "PER-APP PROXY", style = TideText.Eyebrow)
+                Text(text = "${config.mode.label}（已选 ${selected.size}）", style = TideText.Title)
+            }
         },
         text = {
             Column(verticalArrangement = Arrangement.spacedBy(8.dp)) {
-                TideTextField(
+                TideUnderlineSearchField(
                     value = search,
                     onValueChange = { search = it },
-                    placeholder = "搜索应用名或包名...",
+                    placeholder = "搜索应用名或包名…",
                 )
                 Row(
                     modifier = Modifier.fillMaxWidth(),
                     horizontalArrangement = Arrangement.SpaceBetween,
                     verticalAlignment = Alignment.CenterVertically,
                 ) {
-                    TidePill(
+                    TideEditorialTrigger(
                         text = if (showSystem) "隐藏系统应用" else "显示系统应用",
-                        selected = showSystem,
+                        active = showSystem,
+                        underlined = false,
                         onClick = { showSystem = !showSystem },
                     )
-                    TideGhostButton(
+                    TideEditorialTrigger(
                         text = "清空",
                         onClick = { selected = emptySet() },
-                        modifier = Modifier.height(28.dp),
+                        enabled = selected.isNotEmpty(),
                     )
                 }
                 LazyColumn(
@@ -449,8 +574,8 @@ private fun PerAppSelectorDialog(
                                     selected = if (it) selected + app.packageName else selected - app.packageName
                                 },
                                 colors = CheckboxDefaults.colors(
-                                    checkedColor = TideColors.Accent,
-                                    checkmarkColor = TideColors.AccentInk,
+                                    checkedColor = TideColors.BrandSignal,
+                                    checkmarkColor = TideColors.Ink,
                                     uncheckedColor = TideColors.InkMuted,
                                 ),
                             )
@@ -475,16 +600,27 @@ private fun PerAppSelectorDialog(
         },
         confirmButton = {
             val allowSave = config.mode != PerAppProxyMode.ONLY || selected.isNotEmpty()
-            TidePrimaryButton(
+            TideEditorialTrigger(
                 text = "SAVE",
                 enabled = allowSave,
+                active = allowSave,
+                underlined = false,
                 onClick = { onSave(config.copy(packages = selected)) },
             )
         },
         dismissButton = {
-            TideGhostButton(text = "CANCEL", onClick = onDismiss)
+            TideEditorialTrigger(
+                text = "CANCEL",
+                underlined = false,
+                onClick = onDismiss,
+            )
         },
     )
+}
+
+private fun formatGeoTime(unix: Long): String {
+    val millis = if (unix > 1_000_000_000_000L) unix else unix * 1000L
+    return SimpleDateFormat("MM-dd HH:mm", Locale.US).format(Date(millis))
 }
 
 private fun openBatteryOptimizationSettings(context: Context) {
