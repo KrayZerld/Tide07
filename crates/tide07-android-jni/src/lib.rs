@@ -1,4 +1,4 @@
-//! Thin Rust JNI bridge for Tide07 Android M0 probe.
+//! Thin Rust JNI bridge for Tide07 Android engine.
 //!
 //! Connects Kotlin `TideVpnService` to prebuilt `libconcord.so` via its 6-symbol C ABI.
 
@@ -6,196 +6,17 @@ pub mod android_core;
 pub mod concord_ffi;
 pub mod rpc;
 
-use std::collections::HashMap;
-use std::ffi::c_void;
+mod bridge;
+mod session;
+pub mod streams;
+use serde_json::json;
+#[cfg(any(test, target_os = "android"))]
+use serde_json::Value;
+pub use session::{call_rpc, close_session, ensure_session_open, rpc_client};
 use std::sync::atomic::{AtomicU64, Ordering};
-use std::sync::{mpsc, Arc, Mutex, OnceLock};
-use std::time::Duration;
-
-use serde_json::{json, Value};
-
-use crate::concord_ffi::{concord_close, concord_open_callback, concord_send};
-use crate::rpc::build_rpc_request;
-
-const RPC_TIMEOUT: Duration = Duration::from_secs(10);
-
-struct SessionBox {
-    pending: Mutex<HashMap<u64, mpsc::Sender<Value>>>,
-    events: Mutex<Vec<Value>>,
-}
-
-impl SessionBox {
-    fn new() -> Self {
-        Self {
-            pending: Mutex::new(HashMap::new()),
-            events: Mutex::new(Vec::new()),
-        }
-    }
-
-    fn on_message(&self, bytes: &[u8]) {
-        let Ok(val) = serde_json::from_slice::<Value>(bytes) else {
-            return;
-        };
-        if let Some(id) = val.get("id").and_then(Value::as_u64) {
-            let tx = self
-                .pending
-                .lock()
-                .unwrap_or_else(|e| e.into_inner())
-                .remove(&id);
-            if let Some(tx) = tx {
-                let _ = tx.send(val);
-            }
-            return;
-        }
-        let mut events = self.events.lock().unwrap_or_else(|e| e.into_inner());
-        if events.len() >= 128 {
-            events.remove(0);
-        }
-        events.push(val);
-    }
-}
-
-struct ActiveSession {
-    handle: u64,
-    inbox: Arc<SessionBox>,
-}
-
-static SESSION: OnceLock<Mutex<Option<ActiveSession>>> = OnceLock::new();
-static NEXT_RPC_ID: AtomicU64 = AtomicU64::new(1);
 static PROTECT_CALLS: AtomicU64 = AtomicU64::new(0);
 static PROTECT_ALLOWED: AtomicU64 = AtomicU64::new(0);
 static PROTECT_DENIED: AtomicU64 = AtomicU64::new(0);
-
-fn session_slot() -> &'static Mutex<Option<ActiveSession>> {
-    SESSION.get_or_init(|| Mutex::new(None))
-}
-
-unsafe extern "C" fn deliver_callback(context: *mut c_void, data: *const u8, len: usize) -> bool {
-    if context.is_null() {
-        return false;
-    }
-    let result = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
-        // SAFETY: `context` is an `Arc::into_raw` pointer of `SessionBox`, alive until `release_callback`.
-        let inbox = unsafe { &*context.cast::<SessionBox>() };
-        if len > tide07_core::ipc::frame::DEFAULT_HOST_MAX_REPLY_BYTES {
-            inbox
-                .pending
-                .lock()
-                .unwrap_or_else(|e| e.into_inner())
-                .clear();
-            let _ = session_slot()
-                .lock()
-                .unwrap_or_else(|e| e.into_inner())
-                .take();
-            return false;
-        }
-        let slice = if len == 0 || data.is_null() {
-            &[]
-        } else {
-            // SAFETY: Concord guarantees `data` points to `len` valid bytes during this call.
-            unsafe { std::slice::from_raw_parts(data, len) }
-        };
-        inbox.on_message(slice);
-        true
-    }));
-    result.unwrap_or(false)
-}
-
-unsafe extern "C" fn release_session_callback(context: *mut c_void) {
-    if context.is_null() {
-        return;
-    }
-    let _ = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
-        // SAFETY: balances `Arc::into_raw` passed to `concord_open_callback`.
-        unsafe {
-            drop(Arc::from_raw(context.cast::<SessionBox>()));
-        }
-    }));
-}
-
-pub fn ensure_session_open() -> Result<u64, String> {
-    let mut guard = session_slot().lock().unwrap_or_else(|e| e.into_inner());
-    if let Some(active) = guard.as_ref() {
-        return Ok(active.handle);
-    }
-
-    let inbox = Arc::new(SessionBox::new());
-    let raw_ctx = Arc::into_raw(Arc::clone(&inbox))
-        .cast_mut()
-        .cast::<c_void>();
-    // SAFETY: `deliver_callback` and `release_session_callback` are thread-safe C callbacks.
-    let handle =
-        unsafe { concord_open_callback(deliver_callback, raw_ctx, Some(release_session_callback)) };
-    if handle == 0 {
-        return Err("concord_open_callback returned 0 (core not started)".to_string());
-    }
-    *guard = Some(ActiveSession { handle, inbox });
-    Ok(handle)
-}
-
-pub fn close_session() {
-    let active = session_slot()
-        .lock()
-        .unwrap_or_else(|e| e.into_inner())
-        .take();
-    if let Some(active) = active {
-        // SAFETY: `active.handle` was returned by `concord_open_callback`.
-        unsafe {
-            concord_close(active.handle);
-        }
-    }
-}
-
-pub fn call_rpc(method: &str, params: Value) -> Result<Value, String> {
-    let (handle, inbox) = {
-        let guard = session_slot().lock().unwrap_or_else(|e| e.into_inner());
-        let active = guard
-            .as_ref()
-            .ok_or_else(|| "Concord RPC session is not open".to_string())?;
-        (active.handle, Arc::clone(&active.inbox))
-    };
-
-    let id = NEXT_RPC_ID.fetch_add(1, Ordering::Relaxed);
-    let payload = build_rpc_request(id, method, params);
-    let (tx, rx) = mpsc::channel::<Value>();
-    inbox
-        .pending
-        .lock()
-        .unwrap_or_else(|e| e.into_inner())
-        .insert(id, tx);
-
-    // SAFETY: `payload` is a valid readable slice for the duration of `concord_send`.
-    let sent = unsafe { concord_send(handle, payload.as_ptr(), payload.len()) };
-    if sent == 0 {
-        inbox
-            .pending
-            .lock()
-            .unwrap_or_else(|e| e.into_inner())
-            .remove(&id);
-        return Err(format!("concord_send failed for method {method}"));
-    }
-
-    match rx.recv_timeout(RPC_TIMEOUT) {
-        Ok(reply) => {
-            if let Some(err) = reply.get("error") {
-                Err(format!("RPC {method} error: {err}"))
-            } else {
-                reply
-                    .get("result")
-                    .cloned()
-                    .ok_or_else(|| format!("RPC {method}: missing result"))
-            }
-        }
-        Err(err) => {
-            inbox
-                .pending
-                .lock()
-                .unwrap_or_else(|e| e.into_inner())
-                .remove(&id);
-            Err(format!("RPC {method} timeout/closed: {err}"))
-        }
-    }
-}
 
 pub fn open_fd_count() -> i64 {
     #[cfg(any(target_os = "linux", target_os = "android"))]
@@ -212,10 +33,7 @@ pub fn open_fd_count() -> i64 {
 }
 
 pub fn probe_stats_json() -> String {
-    let session_active = session_slot()
-        .lock()
-        .unwrap_or_else(|e| e.into_inner())
-        .is_some();
+    let session_active = rpc_client().is_ok();
     json!({
         "openFdCount": open_fd_count(),
         "protectCalls": PROTECT_CALLS.load(Ordering::Relaxed),
@@ -273,11 +91,15 @@ mod android_jni {
         build_apply_whole_params, build_hello_params, build_init_params, build_tun_start_params,
     };
     use crate::{
+        android_core::{CorePhase, Operation},
+        streams::{self, engine},
+    };
+    use crate::{
         call_rpc, ensure_session_open, probe_stats_json, PROTECT_ALLOWED, PROTECT_CALLS,
         PROTECT_DENIED,
     };
 
-    static JAVA_VM: OnceLock<JavaVM> = OnceLock::new();
+    pub(crate) static JAVA_VM: OnceLock<JavaVM> = OnceLock::new();
 
     struct VpnHostContext {
         service_ref: GlobalRef,
@@ -452,7 +274,7 @@ mod android_jni {
     }
 
     fn err_json(msg: impl ToString) -> String {
-        json!({ "ok": false, "error": msg.to_string() }).to_string()
+        json!({ "ok": false,"code":"INTERNAL_ERROR", "error": msg.to_string() }).to_string()
     }
 
     #[no_mangle]
@@ -463,6 +285,13 @@ mod android_jni {
         sdk_int: jint,
     ) -> jstring {
         let out = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+            let _op = Operation::start()?;
+            let phase = engine().phase;
+            // A lost live session may reconnect only to retry explicit cleanup.
+            let reconnect = phase == CorePhase::Faulted && super::rpc_client().is_err();
+            if !reconnect && !matches!(phase, CorePhase::Uninitialized | CorePhase::CoreReady) {
+                return Err("stop engine first".into());
+            }
             if JAVA_VM.get().is_none() {
                 if let Ok(vm) = env.get_java_vm() {
                     let _ = JAVA_VM.set(vm);
@@ -479,8 +308,19 @@ mod android_jni {
                 return Err(format!("concord_start returned {started}"));
             }
             let session = ensure_session_open()?;
-            let hello = call_rpc("core.hello", build_hello_params("0.1.0-m0"))?;
-            let _ = call_rpc("core.init", build_init_params(&home, sdk_int))?;
+            let version = crate::android_core::snapshot()["appInfo"]["version"]
+                .as_str()
+                .unwrap_or(env!("CARGO_PKG_VERSION"))
+                .to_owned();
+            let hello = call_rpc("core.hello", build_hello_params(&version))
+                .and_then(|hello| {
+                    call_rpc("core.init", build_init_params(&home, sdk_int)).map(|_| hello)
+                })
+                .inspect_err(|_| super::close_session())?;
+            let mut state = engine();
+            if state.phase == CorePhase::Uninitialized {
+                state.transition(CorePhase::CoreReady)
+            }
             Ok::<_, String>(json!({
                 "session": session,
                 "hello": hello
@@ -502,12 +342,15 @@ mod android_jni {
         yaml_path: JString,
     ) -> jstring {
         let out = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+            let _op = Operation::start()?;
             let path: String = env
                 .get_string(&yaml_path)
                 .map_err(|e| format!("invalid yamlPath: {e}"))?
                 .into();
             let validate = call_rpc("config.validate", json!({ "profile": { "path": path } }))?;
+            crate::android_core::validate(&validate).map_err(|e| e.to_string())?;
             let apply = call_rpc("config.apply", build_apply_whole_params(&path))?;
+            engine().changed();
             Ok::<_, String>(json!({ "validate": validate, "apply": apply }))
         }))
         .unwrap_or_else(|_| Err("panic inside nativeApplyYaml".to_string()));
@@ -525,9 +368,16 @@ mod android_jni {
         _class: JClass,
     ) -> jstring {
         let out = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
-            let patch = call_rpc("config.patch", json!({ "mixedPort": 0 }))?;
-            let start = call_rpc("engine.start", json!({}))?;
-            Ok::<_, String>(json!({ "patch": patch, "engineStart": start }))
+            let _op = Operation::start()?;
+            streams::start(false, |standby| {
+                let patch = call_rpc("config.patch", json!({ "mixedPort": 0 }))?;
+                let start = if standby {
+                    json!({"state":"running"})
+                } else {
+                    call_rpc("engine.start", json!({}))?
+                };
+                Ok::<_, String>(json!({ "patch": patch, "engineStart": start }))
+            })
         }))
         .unwrap_or_else(|_| Err("panic inside nativeStartStandby".to_string()));
 
@@ -593,22 +443,27 @@ mod android_jni {
                 .map_err(|e| format!("invalid dnsIp: {e}"))?
                 .into();
 
-            let _ = call_rpc("engine.start", json!({}))?;
-            // SAFETY: `tun_fd` was detached from Android `ParcelFileDescriptor`; ownership transfers to Concord.
-            let handle = unsafe { concord_adopt_fd(owned_fd.into_raw_fd()) };
-            if handle == 0 {
-                return Err("concord_adopt_fd returned 0".to_string());
-            }
-            let tun = call_rpc(
-                "tun.start",
-                build_tun_start_params(
-                    handle,
-                    mtu.max(1280) as u32,
-                    &[cidr.as_str()],
-                    &[dns.as_str()],
-                ),
-            )?;
-            Ok::<_, String>(json!({ "adoptedHandle": handle, "tunStart": tun }))
+            let _op = Operation::start()?;
+            streams::start(true, |standby| {
+                if !standby {
+                    call_rpc("engine.start", json!({}))?;
+                }
+                // SAFETY: `tun_fd` was detached from Android `ParcelFileDescriptor`; ownership transfers to Concord.
+                let handle = unsafe { concord_adopt_fd(owned_fd.into_raw_fd()) };
+                if handle == 0 {
+                    return Err("concord_adopt_fd returned 0".to_string());
+                }
+                let tun = call_rpc(
+                    "tun.start",
+                    build_tun_start_params(
+                        handle,
+                        mtu.max(1280) as u32,
+                        &[cidr.as_str()],
+                        &[dns.as_str()],
+                    ),
+                )?;
+                Ok::<_, String>(json!({ "adoptedHandle": handle, "tunStart": tun }))
+            })
         }))
         .unwrap_or_else(|_| Err("panic inside nativeStartTun".to_string()));
 
@@ -625,14 +480,26 @@ mod android_jni {
         _class: JClass,
     ) -> jstring {
         let out = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
-            super::stop_report(
+            let Ok(_op) = Operation::engine_write() else {
+                return json!({"ok":false,"code":"CONFLICT","error":"engine operation in progress, retry stop"}).to_string();
+            };
+            engine().transition(CorePhase::Stopping);
+            let report = super::stop_report(
                 |method| call_rpc(method, json!({})),
                 // SAFETY: null removes the current host after in-flight callbacks finish.
                 || unsafe { concord_set_platform_host(std::ptr::null()) },
-            )
-            .to_string()
+            );
+            if report["ok"] == true {
+                engine().transition(CorePhase::CoreReady)
+            } else {
+                engine().fault(report["error"].as_str().unwrap_or("stop failed"))
+            }
+            report.to_string()
         }))
-        .unwrap_or_else(|_| err_json("panic inside nativeStopTun"));
+        .unwrap_or_else(|_| {
+            engine().fault("stop panic");
+            err_json("panic inside nativeStopTun")
+        });
         return_jstring(&mut env, out)
     }
 

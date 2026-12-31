@@ -32,12 +32,146 @@ use tide07_core::subscription::{fetch_subscription, sanitize_and_admit_clash_yam
 use tokio::runtime::Runtime;
 use tokio_util::sync::CancellationToken;
 
-use crate::{call_rpc, probe_stats_json};
+pub use crate::streams::CorePhase;
+use crate::{
+    bridge, call_rpc, probe_stats_json,
+    streams::{self, engine},
+};
+use std::collections::BTreeMap;
+use std::path::Path;
+use std::sync::atomic::{AtomicBool, Ordering};
+use tide07_core::geo_updater::{download_geo_assets, GeoTransaction, Reload};
+use tide07_core::platform::SecretStore;
+
+// Reject concurrent mutations, including reentrant calls from the secret store.
+// No waiting and no business mutex around JNI or Concord RPCs.
+static BUSY: AtomicBool = AtomicBool::new(false);
+static ENGINE_WRITE: AtomicBool = AtomicBool::new(false);
+pub(crate) struct Operation(&'static AtomicBool);
+impl Operation {
+    fn acquire(flag: &'static AtomicBool) -> AppResult<Self> {
+        flag.compare_exchange(false, true, Ordering::Acquire, Ordering::Relaxed)
+            .map(|_| Self(flag))
+            .map_err(|_| AppError::Conflict("core busy".into()))
+    }
+    fn begin() -> AppResult<Self> {
+        Self::acquire(&BUSY)
+    }
+    // Stopping must remain available during HTTP downloads and Keystore calls.
+    pub fn engine_write() -> AppResult<Self> {
+        Self::acquire(&ENGINE_WRITE)
+    }
+    #[cfg(target_os = "android")]
+    pub fn start() -> Result<(Self, Self), String> {
+        Self::begin()
+            .and_then(|op| Self::engine_write().map(|write| (op, write)))
+            .map_err(|e| e.to_string())
+    }
+}
+impl Drop for Operation {
+    fn drop(&mut self) {
+        self.0.store(false, Ordering::Release)
+    }
+}
+
+pub(crate) fn snapshot() -> Value {
+    match require_core() {
+        Ok(core) => core.snapshot_json(),
+        Err(_) => engine().snapshot(),
+    }
+}
+fn invalid(msg: &str) -> AppError {
+    AppError::InvalidInput(msg.into())
+}
+fn rpc(method: &str, params: Value) -> AppResult<Value> {
+    call_rpc(method, params).map_err(AppError::Internal)
+}
+
+fn profile_key(id: &str) -> String {
+    format!("profile_url:{id}")
+}
+fn secure_url(store: &dyn SecretStore, record: &mut ProfileRecord, url: &str) -> AppResult<()> {
+    let key = profile_key(&record.id);
+    store.set_secret(&key, url)?;
+    record.url = Some(key);
+    Ok(())
+}
+fn get_url(store: Option<&dyn SecretStore>, rec: &ProfileRecord) -> AppResult<String> {
+    let key = profile_key(&rec.id);
+    if let Some(store) = store {
+        if let Some(url) = store.get_secret(&key)? {
+            return Ok(url);
+        }
+    }
+    rec.url
+        .clone()
+        .filter(|u| u != &key)
+        .ok_or_else(|| AppError::NotFound("subscription secret unavailable".into()))
+}
+pub(crate) fn validate(report: &Value) -> AppResult<()> {
+    let Some(issues) = report.get("issues") else {
+        return Ok(());
+    };
+    let issues = issues
+        .as_array()
+        .ok_or_else(|| invalid("config.validate malformed issues"))?;
+    let count = issues
+        .iter()
+        .filter(|v| {
+            v["severity"]
+                .as_str()
+                .is_some_and(|s| s.eq_ignore_ascii_case("error"))
+        })
+        .count();
+    if count > 0 {
+        return Err(invalid(&format!(
+            "config.validate rejected candidate ({count} errors)"
+        )));
+    }
+    Ok(())
+}
+fn transaction(
+    candidate: &Path,
+    active: &Path,
+    mut invoke: impl FnMut(&str, Value) -> AppResult<Value>,
+    selection: &BTreeMap<String, String>,
+    mode: TunnelMode,
+    old_mode: TunnelMode,
+    mut fault: impl FnMut(&str),
+) -> AppResult<Value> {
+    let bytes = fs::read(candidate)?;
+    let report = invoke("config.validate", json!({"profile":{"path":candidate}}))?;
+    validate(&report)?;
+    let mut apply = |path: &Path, mode: TunnelMode| -> AppResult<Value> {
+        let res = invoke(
+            "config.apply",
+            json!({"source":{"whole":{"path":path,"selection":selection}}}),
+        )?;
+        invoke("config.patch", json!({"mixedPort":0,"mode":mode}))?;
+        Ok(res)
+    };
+    let result = apply(candidate, mode).and_then(|v| {
+        write_bytes_atomic(active, &bytes)?;
+        Ok(v)
+    });
+    match result {
+        Ok(v) => Ok(v),
+        Err(err) => {
+            if !active.is_file() || apply(active, old_mode).is_err() {
+                fault("configuration rollback unavailable or failed");
+                return Err(AppError::Internal(format!(
+                    "{err}, rollback unavailable or failed"
+                )));
+            }
+            Err(err)
+        }
+    }
+}
 
 static RUNTIME: OnceLock<Runtime> = OnceLock::new();
 static CORE: OnceLock<Mutex<Option<Arc<AndroidTideCore>>>> = OnceLock::new();
 
-fn runtime() -> &'static Runtime {
+pub(crate) fn runtime() -> &'static Runtime {
     RUNTIME.get_or_init(|| {
         tokio::runtime::Builder::new_multi_thread()
             .worker_threads(2)
@@ -63,17 +197,19 @@ pub struct AndroidTideCore {
     pub paths: AppPaths,
     pub profiles: ProfileStore,
     pub settings: CoreSettingsStore,
-    pub interception: Mutex<Option<ActiveInterception>>,
+
     pub sdk_int: i32,
+    published: Mutex<Value>,
+    volatile_urls: Mutex<BTreeMap<String, String>>,
 }
 
 impl AndroidTideCore {
     pub fn bootstrap(data_dir: PathBuf, sdk_int: i32) -> AppResult<Self> {
         let paths = AppPaths::from_data_dir(data_dir);
         paths.ensure_writable_dirs()?;
-        let _ = apply_pending_geo_update(&paths);
-        let _ = paths.seed_geo_assets();
-        let _ = sync_builtin_ruleset(&paths.concord_ruleset);
+        apply_pending_geo_update(&paths)?;
+        paths.seed_geo_assets()?;
+        sync_builtin_ruleset(&paths.concord_ruleset)?;
 
         let profiles = ProfileStore::load(
             paths.profiles_index_file.clone(),
@@ -81,7 +217,7 @@ impl AndroidTideCore {
         );
         let settings = CoreSettingsStore::load(paths.data_dir.join("core_settings.json"));
 
-        Ok(Self {
+        let core = Self {
             app_info: AppInfo {
                 name: "Tide07-Android".to_string(),
                 version: env!("CARGO_PKG_VERSION").to_string(),
@@ -89,47 +225,106 @@ impl AndroidTideCore {
             paths,
             profiles,
             settings,
-            interception: Mutex::new(None),
-            sdk_int,
-        })
-    }
 
-    pub fn set_interception(&self, next: Option<ActiveInterception>) {
-        *self.interception.lock().unwrap_or_else(|e| e.into_inner()) = next;
+            sdk_int,
+            published: Mutex::new(Value::Null),
+            volatile_urls: Mutex::default(),
+        };
+        core.publish();
+        Ok(core)
     }
 
     pub fn current_interception(&self) -> Option<ActiveInterception> {
-        self.interception
-            .lock()
-            .unwrap_or_else(|e| e.into_inner())
-            .clone()
+        engine().interception.clone()
     }
-
-    pub fn snapshot_json(&self) -> Value {
+    // Snapshot readers never see a candidate while validation or rollback is in progress.
+    fn metadata(&self) -> Value {
         let idx = self.profiles.snapshot();
-        let cfg = self.settings.get();
-        let geo = get_geo_assets_status(&self.paths);
-        let interception = self.current_interception();
-        let stats: Value = serde_json::from_str(&probe_stats_json()).unwrap_or(Value::Null);
-
+        let mut summaries = idx.summaries();
+        {
+            let memory = self.volatile_urls.lock().unwrap_or_else(|e| e.into_inner());
+            for p in &mut summaries {
+                p.has_url |= memory.contains_key(&p.id)
+            }
+        }
         json!({
-            "appInfo": self.app_info,
-            "sdkInt": self.sdk_int,
-            "dataDir": self.paths.data_dir,
-            "concordHome": self.paths.concord_home,
-            "activeInterception": interception,
-            "settings": cfg,
-            "poolMode": idx.pool_mode,
-            "activeProfileId": idx.active_id,
-            "profiles": idx.summaries(),
-            "geo": geo,
-            "stats": stats,
+            "appInfo":self.app_info,"sdkInt":self.sdk_int,"dataDir":self.paths.data_dir,
+            "concordHome":self.paths.concord_home,"settings":self.settings.get(),
+            "poolMode":idx.pool_mode,"activeProfileId":idx.active_id,
+            "profiles":summaries,"geo":get_geo_assets_status(&self.paths)
         })
     }
-
-    /// Compiles the active configuration (pool or single profile) for `TargetPlatform::AndroidTun`
-    /// and atomically writes it to `staging/active.yaml`.
-    pub fn compile_active_yaml(&self) -> AppResult<PathBuf> {
+    fn publish(&self) {
+        let metadata = self.metadata();
+        *self.published.lock().unwrap_or_else(|e| e.into_inner()) = metadata;
+    }
+    pub fn snapshot_json(&self) -> Value {
+        let stats: Value = serde_json::from_str(&probe_stats_json()).unwrap_or_default();
+        let state = engine();
+        let mut value = self
+            .published
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .clone();
+        value["stats"] = stats;
+        value
+            .as_object_mut()
+            .unwrap()
+            .extend(state.snapshot().as_object().unwrap().clone());
+        value
+    }
+    fn apply(&self, old_mode: TunnelMode) -> AppResult<Value> {
+        let path = self.compile_candidate_yaml()?;
+        engine().cancel_delay(None);
+        transaction(
+            &path,
+            &self.paths.active_effective_file,
+            rpc,
+            &self.profiles.snapshot().selections,
+            self.settings.get().proxy_mode,
+            old_mode,
+            |msg| engine().fault(msg),
+        )?;
+        Ok(json!({"activeYamlPath":self.paths.active_effective_file}))
+    }
+    fn check_size(&self) -> AppResult<()> {
+        if self.metadata().to_string().len() > 128 * 1024 {
+            return Err(invalid("snapshot size limit exceeded"));
+        }
+        Ok(())
+    }
+    fn change(&self, update: impl FnOnce() -> AppResult<()>) -> AppResult<Value> {
+        let idx = self.profiles.snapshot();
+        let cfg = self.settings.get();
+        let _write = Operation::engine_write()?;
+        let live = engine().live();
+        update()?;
+        let result = self.check_size().and_then(|_| {
+            if live {
+                self.apply(cfg.proxy_mode)?;
+            }
+            Ok(())
+        });
+        if let Err(err) = result {
+            let a = self.profiles.update(|i| *i = idx);
+            let b = self.settings.update(|s| *s = cfg);
+            if a.is_err() || b.is_err() {
+                engine().fault("metadata rollback failed")
+            }
+            return Err(err);
+        }
+        self.changed()
+    }
+    fn changed(&self) -> AppResult<Value> {
+        let metadata = self.metadata();
+        {
+            let mut state = engine();
+            *self.published.lock().unwrap_or_else(|e| e.into_inner()) = metadata;
+            state.changed();
+        }
+        Ok(self.snapshot_json())
+    }
+    pub fn compile_candidate_yaml(&self) -> AppResult<PathBuf> {
         let idx = self.profiles.snapshot();
         let cfg = self.settings.get();
         let tuning = NetworkTuning {
@@ -141,14 +336,12 @@ impl AndroidTideCore {
         let yaml_text = if idx.pool_mode {
             let mut sources = Vec::new();
             for rec in idx.profiles.iter().filter(|p| p.enabled_in_pool) {
-                let profile_path = self.paths.profiles_dir.join(format!("{}.yaml", rec.id));
-                if let Ok(raw) = fs::read_to_string(&profile_path) {
-                    sources.push(PoolSource {
-                        id: rec.id.clone(),
-                        name: rec.name.clone(),
-                        admitted_yaml: raw,
-                    });
-                }
+                let raw = fs::read_to_string(self.profiles.yaml_path(&rec.id)?)?;
+                sources.push(PoolSource {
+                    id: rec.id.clone(),
+                    name: rec.name.clone(),
+                    admitted_yaml: raw,
+                });
             }
             if sources.is_empty() {
                 return Err(AppError::InvalidInput(
@@ -170,58 +363,171 @@ impl AndroidTideCore {
                 .active_id
                 .as_deref()
                 .ok_or_else(|| AppError::InvalidInput("未选择当前订阅".to_string()))?;
-            let profile_path = self.paths.profiles_dir.join(format!("{active_id}.yaml"));
+            let profile_path = self.profiles.yaml_path(active_id)?;
             let raw = fs::read_to_string(&profile_path)?;
             apply_single_profile_tuning_for_platform(&raw, &tuning, TargetPlatform::AndroidTun)?
         };
 
-        write_bytes_atomic(&self.paths.active_effective_file, yaml_text.as_bytes())?;
-        Ok(self.paths.active_effective_file.clone())
+        write_bytes_atomic(&self.paths.candidate_effective_file, yaml_text.as_bytes())?;
+        Ok(self.paths.candidate_effective_file.clone())
     }
 
-    pub async fn import_subscription(
+    fn migrate(&self, store: &dyn SecretStore) -> AppResult<()> {
+        let mut idx = self.profiles.snapshot();
+        let mut dirty = false;
+        let memory = self
+            .volatile_urls
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .clone();
+        for rec in &mut idx.profiles {
+            if let Some(url) = rec
+                .url
+                .clone()
+                .filter(|u| u != &profile_key(&rec.id))
+                .or_else(|| memory.get(&rec.id).cloned())
+            {
+                secure_url(store, rec, &url)?;
+                dirty = true;
+            }
+        }
+        if dirty {
+            self.profiles.update(|i| *i = idx)?;
+            self.volatile_urls
+                .lock()
+                .unwrap_or_else(|e| e.into_inner())
+                .clear();
+            engine().changed()
+        }
+        Ok(())
+    }
+    fn record(&self, id: &str) -> AppResult<ProfileRecord> {
+        self.profiles
+            .snapshot()
+            .find(id)
+            .cloned()
+            .ok_or_else(|| AppError::NotFound("subscription".into()))
+    }
+    fn import(
         &self,
         url: String,
         name: Option<String>,
-    ) -> AppResult<ProfileRecord> {
+        existing: Option<ProfileRecord>,
+        store: Option<&dyn SecretStore>,
+    ) -> AppResult<Value> {
         let cancel = CancellationToken::new();
-        let fetched = fetch_subscription(&url, None, Some(&cancel)).await?;
-        let raw_yaml = std::str::from_utf8(&fetched.bytes)
-            .map_err(|_| AppError::InvalidInput("订阅内容不是有效的 UTF-8 文本".to_string()))?;
-        let admitted_yaml = sanitize_and_admit_clash_yaml(raw_yaml)?;
-        let id = new_profile_id();
-        let profile_path = self.paths.profiles_dir.join(format!("{id}.yaml"));
-        write_bytes_atomic(&profile_path, admitted_yaml.as_bytes())?;
-
-        let display_name = name
-            .map(|s| s.trim().to_string())
-            .filter(|s| !s.is_empty())
-            .or(fetched.suggested_name)
-            .unwrap_or_else(|| format!("Profile {}", &id[..id.len().min(6)]));
-
-        let record = ProfileRecord {
-            id: id.clone(),
-            name: display_name,
+        let fetched = runtime()
+            .block_on(fetch_subscription(&url, None, Some(&cancel)))
+            .map_err(|_| invalid("subscription fetch failed"))?;
+        let raw = std::str::from_utf8(&fetched.bytes)
+            .map_err(|_| invalid("invalid subscription UTF-8"))?;
+        let yaml =
+            sanitize_and_admit_clash_yaml(raw).map_err(|_| invalid("invalid subscription YAML"))?;
+        let mut rec = existing.clone().unwrap_or_else(|| ProfileRecord {
+            id: new_profile_id(),
+            name: name
+                .filter(|s| !s.trim().is_empty())
+                .or(fetched.suggested_name)
+                .unwrap_or_else(|| "Subscription".into()),
             host: extract_host_from_url(&url),
-            url: Some(url),
-            updated_at: Some(unix_now_secs()),
+            url: None,
+            updated_at: None,
             warning_count: 0,
-            user_info: fetched.user_info,
+            user_info: None,
             last_refresh_error: None,
             enabled_in_pool: true,
+        });
+        rec.user_info = fetched.user_info;
+        rec.updated_at = Some(unix_now_secs());
+        rec.last_refresh_error = None;
+        let id = rec.id.clone();
+        let path = self.profiles.yaml_path(&id)?;
+        let backup = if path.try_exists()? {
+            Some(fs::read(&path)?)
+        } else {
+            None
         };
-        let record_clone = record.clone();
-        self.profiles.update(|idx| {
-            idx.profiles.push(record_clone);
-            if idx.active_id.is_none() {
-                idx.active_id = Some(id.clone());
+        if let Some(store) = store {
+            secure_url(store, &mut rec, &url)?
+        } else {
+            rec.url = None;
+            self.volatile_urls
+                .lock()
+                .unwrap_or_else(|e| e.into_inner())
+                .insert(id.clone(), url);
+        }
+        let result = self.change(|| {
+            write_bytes_atomic(&path, yaml.as_bytes())?;
+            self.profiles.update(|idx| {
+                if let Some(old) = idx.profiles.iter_mut().find(|r| r.id == id) {
+                    *old = rec
+                } else {
+                    idx.profiles.push(rec)
+                }
+                idx.active_id.get_or_insert(id.clone());
+                idx.pool_base_profile_id.get_or_insert(id.clone());
+            })?;
+            Ok(())
+        });
+        if result.is_err() {
+            if existing.is_none() {
+                self.volatile_urls
+                    .lock()
+                    .unwrap_or_else(|e| e.into_inner())
+                    .remove(&id);
             }
-            if idx.pool_base_profile_id.is_none() {
-                idx.pool_base_profile_id = Some(id.clone());
+            if let Some(old) = backup {
+                if write_bytes_atomic(&path, &old).is_err() {
+                    engine().fault("profile restore failed")
+                }
+            } else if path.exists() {
+                fs::remove_file(path)?
             }
-        })?;
-        let _ = self.compile_active_yaml();
-        Ok(record)
+            if let Some(s) = store.filter(|_| existing.is_none()) {
+                s.delete_secret(&profile_key(&id))?
+            }
+        }
+        result
+    }
+    fn delete(&self, id: &str, store: Option<&dyn SecretStore>) -> AppResult<Value> {
+        let rec = self.record(id)?;
+        let path = self.profiles.yaml_path(id)?;
+        let key = profile_key(id);
+        let secret = if rec.url.as_ref() == Some(&key) {
+            let s = store.ok_or_else(|| AppError::Conflict("secret store required".into()))?;
+            let old = s.get_secret(&key)?;
+            s.delete_secret(&key)?;
+            old
+        } else {
+            None
+        };
+        let result = self.change(|| {
+            self.profiles.update(|idx| {
+                idx.profiles.retain(|r| r.id != id);
+                let first = idx.profiles.first().map(|r| r.id.clone());
+                if idx.active_id.as_deref() == Some(id) {
+                    idx.active_id = first.clone()
+                }
+                if idx.pool_base_profile_id.as_deref() == Some(id) {
+                    idx.pool_base_profile_id = first
+                }
+            })?;
+            Ok(())
+        });
+        if result.is_err() {
+            if let (Some(s), Some(old)) = (store, secret) {
+                s.set_secret(&key, &old)?
+            }
+        } else {
+            self.volatile_urls
+                .lock()
+                .unwrap_or_else(|e| e.into_inner())
+                .remove(id);
+            if path.try_exists()? {
+                fs::remove_file(path)?
+            }
+        }
+        result
     }
 }
 
@@ -233,8 +539,58 @@ enum AndroidCommand {
         data_dir: String,
         #[serde(rename = "sdkInt")]
         sdk_int: i32,
+        #[serde(rename = "appVersion")]
+        app_version: Option<String>,
     },
     Snapshot,
+    RefreshSubscription {
+        id: String,
+    },
+    DeleteSubscription {
+        id: String,
+    },
+    SelectProfile {
+        id: String,
+    },
+    SetPoolMode {
+        enabled: bool,
+    },
+    SetProfilePoolEnabled {
+        id: String,
+        enabled: bool,
+    },
+    CompileAndApply,
+    GetGeoStatus,
+    CheckAndUpdateGeo,
+    StartDelayTest {
+        group: Option<String>,
+        url: Option<String>,
+        #[serde(rename = "timeoutMs")]
+        timeout_ms: Option<u64>,
+    },
+    CancelDelayTest {
+        #[serde(rename = "runId")]
+        run_id: Option<u64>,
+    },
+    GetConnections {
+        offset: Option<usize>,
+        limit: Option<usize>,
+        query: Option<String>,
+    },
+    GetLogs {
+        limit: Option<usize>,
+        after: Option<u64>,
+    },
+    CloseConnection {
+        id: Value,
+    },
+    CloseAllConnections,
+    NetworkUpdate {
+        #[serde(rename = "dnsServers")]
+        dns_servers: Vec<std::net::IpAddr>,
+        #[serde(rename = "interfaceChanged")]
+        interface_changed: bool,
+    },
     ImportSubscription {
         url: String,
         name: Option<String>,
@@ -270,72 +626,76 @@ fn require_core() -> AppResult<Arc<AndroidTideCore>> {
         .ok_or_else(|| AppError::Conflict("AndroidTideCore 尚未初始化，请先调用 bootstrap".into()))
 }
 
-pub fn dispatch_command(raw_json: &str) -> String {
-    match dispatch_inner(raw_json) {
-        Ok(data) => json!({ "ok": true, "data": data }).to_string(),
-        Err(err) => {
-            json!({ "ok": false, "code": err.code(), "error": err.to_string() }).to_string()
+pub fn dispatch_command(raw: &str) -> String {
+    let result = dispatch_inner(raw).and_then(|data| {
+        let out = json!({"ok":true,"data":data}).to_string();
+        if out.len() > bridge::MAX_JSON {
+            Err(invalid("response too large"))
+        } else {
+            Ok(out)
         }
-    }
+    });
+    result.unwrap_or_else(|err| {
+        let msg: String = err.to_string().chars().take(1024).collect();
+        bridge::error(&msg);
+        json!({"ok":false,"code":err.code(),"error":msg}).to_string()
+    })
 }
-
-fn dispatch_inner(raw_json: &str) -> AppResult<Value> {
-    let cmd: AndroidCommand = serde_json::from_str(raw_json)
-        .map_err(|e| AppError::InvalidInput(format!("无效命令 JSON: {e}")))?;
-
+fn dispatch_inner(raw: &str) -> AppResult<Value> {
+    use AndroidCommand::*;
+    if raw.len() > bridge::MAX_JSON {
+        return Err(invalid("command too large"));
+    }
+    let cmd: AndroidCommand =
+        serde_json::from_str(raw).map_err(|_| invalid("invalid command JSON or fields"))?;
     match cmd {
-        AndroidCommand::Bootstrap { data_dir, sdk_int } => {
-            let core = Arc::new(AndroidTideCore::bootstrap(
-                PathBuf::from(data_dir),
-                sdk_int,
-            )?);
-            let snap = core.snapshot_json();
-            *core_slot().lock().unwrap_or_else(|e| e.into_inner()) = Some(core);
-            Ok(snap)
-        }
-        AndroidCommand::Snapshot => Ok(require_core()?.snapshot_json()),
-        AndroidCommand::ImportSubscription { url, name } => {
-            let core = require_core()?;
-            let _rec = runtime().block_on(core.import_subscription(url, name))?;
-            Ok(core.snapshot_json())
-        }
-        AndroidCommand::CompileActiveYaml => {
-            let core = require_core()?;
-            let path = core.compile_active_yaml()?;
-            Ok(json!({ "activeYamlPath": path }))
-        }
-        AndroidCommand::SetMode { mode } => {
-            let core = require_core()?;
-            core.settings.update(|s| s.proxy_mode = mode)?;
-            let _ = call_rpc("config.patch", json!({ "mode": mode }));
-            Ok(core.snapshot_json())
-        }
-        AndroidCommand::SetIpv6 { enabled } => {
-            let core = require_core()?;
-            core.settings.update(|s| s.ipv6_enabled = enabled)?;
-            let _ = core.compile_active_yaml();
-            Ok(core.snapshot_json())
-        }
-        AndroidCommand::SetPersonalRules {
-            direct_rules,
-            proxy_rules,
+        Snapshot => return Ok(snapshot()),
+        GetConnections {
+            offset,
+            limit,
+            query,
         } => {
-            let core = require_core()?;
-            let (direct, proxy) = sanitize_personal_rules_pair(&direct_rules, &proxy_rules)?;
-            core.settings.update(|s| {
-                s.direct_rules = direct;
-                s.proxy_rules = proxy;
-            })?;
-            let _ = core.compile_active_yaml();
-            Ok(core.snapshot_json())
+            return Ok(engine().page(
+                offset.unwrap_or(0),
+                limit.unwrap_or(50),
+                &query.unwrap_or_default(),
+            ))
         }
-        AndroidCommand::GetServicePresets => Ok(json!(all_service_presets())),
+        GetLogs { limit, after } => return Ok(engine().logs(limit.unwrap_or(100), after)),
+        CancelDelayTest { run_id } => {
+            return Ok(json!({"cancelled":engine().cancel_delay(run_id)}))
+        }
+        NetworkUpdate {
+            dns_servers,
+            interface_changed,
+        } => {
+            return rpc(
+                "network.update",
+                json!({"dnsServers":dns_servers,"interfaceChanged":interface_changed}),
+            )
+        }
+        CloseConnection { id } => {
+            let id = match id {
+                Value::String(s) if !s.trim().is_empty() => s
+                    .parse::<u64>()
+                    .map(Value::from)
+                    .unwrap_or(Value::String(s)),
+                v if v.is_u64() => v,
+                _ => return Err(invalid("invalid connection id")),
+            };
+            return rpc("connection.close", json!({"ids":[id]}));
+        }
+        CloseAllConnections => return rpc("connection.close", json!({"all":true})),
+        GetProxyGroups => return rpc("proxy.groups", json!({})),
+        GetGeoStatus => return Ok(json!(get_geo_assets_status(&require_core()?.paths))),
+        AndroidCommand::GetServicePresets => return Ok(json!(all_service_presets())),
         AndroidCommand::ProbeExitIp => {
             let core = require_core()?;
-            let via_tunnel = core.current_interception().is_some();
+            let interception = core.current_interception();
+            let via_tunnel = interception.is_some();
             let identity = ProbeIdentity {
                 session_epoch: 1,
-                route_generation: match core.current_interception() {
+                route_generation: match interception {
                     Some(ActiveInterception::AndroidTun { generation }) => generation,
                     _ => 0,
                 },
@@ -347,15 +707,16 @@ fn dispatch_inner(raw_json: &str) -> AppResult<Value> {
                     .await
                     .map_err(|_| AppError::Internal("出口 IP 探测超时".into()))?
             })?;
-            Ok(json!({ "viaTunnel": via_tunnel, "info": info }))
+            return Ok(json!({ "viaTunnel": via_tunnel, "info": info }));
         }
         AndroidCommand::ProbeServices => {
             let core = require_core()?;
             let ids = core.settings.get().service_check_ids;
-            let via_tunnel = core.current_interception().is_some();
+            let interception = core.current_interception();
+            let via_tunnel = interception.is_some();
             let identity = ProbeIdentity {
                 session_epoch: 1,
-                route_generation: match core.current_interception() {
+                route_generation: match interception {
                     Some(ActiveInterception::AndroidTun { generation }) => generation,
                     _ => 0,
                 },
@@ -370,29 +731,201 @@ fn dispatch_inner(raw_json: &str) -> AppResult<Value> {
                 .await
                 .map_err(|_| AppError::Internal("服务连通性探测超时".into()))?
             })?;
-            Ok(json!(results))
+            return Ok(json!(results));
         }
-        AndroidCommand::GetProxyGroups => {
-            let res = call_rpc("proxy.groups", json!({})).map_err(AppError::Internal)?;
-            Ok(res)
+
+        _ => {}
+    }
+    let _op = Operation::begin()?;
+    let store = bridge::store();
+    if let Bootstrap {
+        data_dir,
+        sdk_int,
+        app_version,
+    } = cmd
+    {
+        if !Path::new(&data_dir).is_absolute() || sdk_int < 24 {
+            return Err(invalid("invalid dataDir or sdkInt"));
         }
-        AndroidCommand::SelectProxyNode { group, node } => {
-            let params = serde_json::to_value(ProxySelectParams {
-                group: group.clone(),
-                proxy: node.clone(),
+        if !matches!(
+            engine().phase,
+            CorePhase::Uninitialized | CorePhase::CoreReady
+        ) {
+            return Err(AppError::Conflict("stop engine before bootstrap".into()));
+        }
+        let mut core = AndroidTideCore::bootstrap(data_dir.into(), sdk_int)?;
+        if let Some(v) = app_version {
+            core.app_info.version = v
+        }
+        if let Some(s) = store.as_deref() {
+            core.migrate(s)?
+        }
+        core.check_size()?;
+        core.publish();
+        let _write = Operation::engine_write()?;
+        *core_slot().lock().unwrap_or_else(|e| e.into_inner()) = Some(Arc::new(core));
+        engine().transition(CorePhase::CoreReady);
+        return Ok(snapshot());
+    }
+    let core = require_core()?;
+    if let Some(s) = store.as_deref() {
+        core.migrate(s)?
+    }
+    let idx = &core.profiles;
+    match cmd {
+        ImportSubscription { url, name } => core.import(url, name, None, store.as_deref()),
+        RefreshSubscription { id } => {
+            let rec = core.record(&id)?;
+            let url = if store.is_none() && rec.url.is_none() {
+                core.volatile_urls
+                    .lock()
+                    .unwrap_or_else(|e| e.into_inner())
+                    .get(&id)
+                    .cloned()
+                    .ok_or_else(|| AppError::NotFound("subscription secret unavailable".into()))?
+            } else {
+                get_url(store.as_deref(), &rec)?
+            };
+            core.import(url, None, Some(rec), store.as_deref())
+        }
+        DeleteSubscription { id } => core.delete(&id, store.as_deref()),
+        SelectProfile { id } => {
+            core.record(&id)?;
+            core.change(|| {
+                idx.update(|i| {
+                    i.active_id = Some(id.clone());
+                    i.pool_base_profile_id = Some(id);
+                })?;
+                Ok(())
+            })
+        }
+        SetPoolMode { enabled } => core.change(|| {
+            idx.update(|i| i.pool_mode = enabled)?;
+            Ok(())
+        }),
+        SetProfilePoolEnabled { id, enabled } => {
+            core.record(&id)?;
+            core.change(|| {
+                idx.update(|i| {
+                    for p in &mut i.profiles {
+                        if p.id == id {
+                            p.enabled_in_pool = enabled
+                        }
+                    }
+                })?;
+                Ok(())
+            })
+        }
+        SetMode { mode } => core.change(|| {
+            core.settings.update(|s| s.proxy_mode = mode)?;
+            Ok(())
+        }),
+        SetIpv6 { enabled } => core.change(|| {
+            core.settings.update(|s| s.ipv6_enabled = enabled)?;
+            Ok(())
+        }),
+        SetPersonalRules {
+            direct_rules,
+            proxy_rules,
+        } => {
+            let (direct, proxy) = sanitize_personal_rules_pair(&direct_rules, &proxy_rules)?;
+            core.change(|| {
+                core.settings.update(|s| {
+                    s.direct_rules = direct;
+                    s.proxy_rules = proxy;
+                })?;
+                Ok(())
+            })
+        }
+        CompileActiveYaml => Ok(json!({"activeYamlPath":core.compile_candidate_yaml()?})),
+        CompileAndApply => {
+            let _write = Operation::engine_write()?;
+            let result = core.apply(core.settings.get().proxy_mode)?;
+            engine().changed();
+            Ok(result)
+        }
+        SelectProxyNode { group, node } => {
+            let _write = Operation::engine_write()?;
+            let res = rpc(
+                "proxy.select",
+                json!(ProxySelectParams {
+                    group: group.clone(),
+                    proxy: node.clone()
+                }),
+            )?;
+            idx.update(|i| {
+                i.selections.insert(group, node);
             })?;
-            let res = call_rpc("proxy.select", params).map_err(AppError::Internal)?;
+            engine().changed();
             Ok(res)
         }
+        StartDelayTest {
+            group,
+            url,
+            timeout_ms,
+        } => streams::delay(group, url, timeout_ms),
+        CheckAndUpdateGeo => {
+            let download = runtime().block_on(download_geo_assets(None))?;
+            let _write = Operation::engine_write()?;
+            let mut tx = GeoTransaction::prepare(&core.paths, &download)?;
+            let result = update_geo(&core, &mut tx, &download);
+            core.changed()?;
+            result?;
+            Ok(json!(get_geo_assets_status(&core.paths)))
+        }
+        _ => Err(invalid("unsupported command")),
     }
 }
 
+fn update_geo(
+    core: &Arc<AndroidTideCore>,
+    tx: &mut GeoTransaction,
+    download: &tide07_core::geo_updater::Download,
+) -> AppResult<()> {
+    if !tx.replace(&core.paths, download)? {
+        return Ok(());
+    }
+    let live = engine().live();
+    // confirm() restores the previous Geo files before requesting a rollback reload.
+    // Run synchronous RPCs outside the async context used by confirm().
+    let result = runtime().block_on(tx.confirm(&core.paths, |kind| {
+        let core = core.clone();
+        async move {
+            if !live {
+                return Ok(());
+            }
+            tokio::task::spawn_blocking(move || {
+                let mode = core.settings.get().proxy_mode;
+                if kind == Reload::Update {
+                    core.apply(mode)?;
+                } else {
+                    let params = json!({"source":{"whole":{
+                        "path":core.paths.active_effective_file,
+                        "selection":core.profiles.snapshot().selections
+                    }}});
+                    rpc("config.apply", params)?;
+                    rpc("config.patch", json!({"mode":mode,"mixedPort":0}))?;
+                }
+                Ok(())
+            })
+            .await
+            .map_err(|_| AppError::Internal("Geo reload panic".into()))?
+        }
+    }));
+    if result.is_err() && get_geo_assets_status(&core.paths).pending_restart {
+        engine().fault("Geo recovery required")
+    }
+    result
+}
+#[cfg(test)]
+static TEST_ENGINE: Mutex<()> = Mutex::new(());
 #[cfg(test)]
 mod tests {
     use super::*;
 
     #[test]
     fn bootstrap_and_dispatch_manage_settings_and_android_rules() {
+        let _test = TEST_ENGINE.lock().unwrap_or_else(|e| e.into_inner());
         let tmp = tempfile::tempdir().unwrap();
         let data_dir = tmp.path().join("data");
 
@@ -400,12 +933,14 @@ mod tests {
             &json!({
                 "cmd": "bootstrap",
                 "dataDir": data_dir.to_string_lossy(),
-                "sdkInt": 35
+                "sdkInt": 35,"appVersion":"3.1"
             })
             .to_string(),
         ))
         .unwrap();
-        assert_eq!(boot["ok"], true);
+        assert_eq!(boot["ok"], true, "{boot}");
+        assert_eq!(boot["data"]["phase"], "CoreReady");
+        assert_eq!(boot["data"]["appInfo"]["version"], "3.1");
         assert_eq!(boot["data"]["sdkInt"], 35);
         assert_eq!(boot["data"]["settings"]["proxyMode"], "rule");
 
@@ -436,3 +971,7 @@ mod tests {
         );
     }
 }
+
+#[cfg(test)]
+#[path = "contract_tests.rs"]
+mod contract_tests;

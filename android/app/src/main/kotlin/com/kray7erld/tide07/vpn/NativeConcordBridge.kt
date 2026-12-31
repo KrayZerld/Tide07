@@ -28,4 +28,10 @@ object NativeConcordBridge {
 
     @JvmStatic
     external fun nativeDispatch(commandJson: String): String
+
+    @JvmStatic
+    external fun nativeSetSecretStore(store: Any?): Int
+
+    @JvmStatic
+    external fun nativeSetEventListener(listener: Any?): Int
 }
