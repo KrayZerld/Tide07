@@ -387,12 +387,15 @@ pub fn delay(group: Option<String>, url: Option<String>, timeout: Option<u64>) -
         .as_array()
         .ok_or_else(|| AppError::Internal("missing groups".into()))?;
     let names: BTreeSet<_> = groups.iter().filter_map(|g| g["name"].as_str()).collect();
-    let proxies: BTreeSet<_> = groups
+    let proxies: Vec<String> = groups
         .iter()
         .filter(|g| group.as_ref().is_none_or(|n| g["name"] == *n))
         .flat_map(|g| g["all"].as_array().into_iter().flatten())
         .filter_map(Value::as_str)
         .filter(|n| !names.contains(n) && !matches!(*n, "DIRECT" | "REJECT"))
+        .map(str::to_string)
+        .collect::<BTreeSet<_>>()
+        .into_iter()
         .collect();
     if proxies.is_empty()
         || url
@@ -401,12 +404,8 @@ pub fn delay(group: Option<String>, url: Option<String>, timeout: Option<u64>) -
     {
         return Err(AppError::InvalidInput("invalid delay target".into()));
     }
-    let params = json!({
-        "proxies": proxies,
-        "url": url.unwrap_or_else(||"https://www.gstatic.com/generate_204".into()),
-        "timeout":timeout.unwrap_or(2500).clamp(100,30000),
-        "concurrency":3, "credit":4
-    });
+    let test_url = url.unwrap_or_else(|| "https://www.gstatic.com/generate_204".into());
+    let timeout_ms = timeout.unwrap_or(2500).clamp(100, 30000);
     let (id, token) = {
         let mut e = engine();
         if !e.live() {
@@ -419,60 +418,83 @@ pub fn delay(group: Option<String>, url: Option<String>, timeout: Option<u64>) -
         (e.run_id, t)
     };
     runtime().spawn(async move {
-        let result = tokio::select! {
-            _=token.cancelled()=>return,
-            r=tokio::time::timeout(RPC_TIMEOUT,client.subscribe("delay.run",&params))=>r,
-        };
-        let mut pending=Vec::new();
-        let mut flush=tokio::time::interval(Duration::from_millis(200));
-        flush.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Skip);
-        let mut done = false;
-        if let Ok(Ok(mut sub)) = result {
-            loop {
-                let batch = tokio::select! {
-                    _=token.cancelled()=>break,
-                    _=flush.tick(),if !pending.is_empty()=>{
-                        bridge::delay_batch(json!({"runId":id,"items":pending,"done":false}),&token).await;
-                        pending.clear();
-                        continue
-                    }
-                    b=tokio::time::timeout(Duration::from_secs(45),sub.next_batch())=>b,
+        let (tx, mut rx) = tokio::sync::mpsc::channel::<Value>(64);
+        let sem = std::sync::Arc::new(tokio::sync::Semaphore::new(3));
+        let rpc_budget = Duration::from_millis(timeout_ms).saturating_add(Duration::from_secs(3));
+        for proxy in proxies {
+            let permit = tokio::select! {
+                _ = token.cancelled() => break,
+                p = sem.clone().acquire_owned() => match p { Ok(p) => p, Err(_) => break },
+            };
+            let client = client.clone();
+            let token = token.clone();
+            let tx = tx.clone();
+            let test_url = test_url.clone();
+            tokio::spawn(async move {
+                let _permit = permit;
+                if token.is_cancelled() {
+                    return;
+                }
+                let params = json!({
+                    "proxy": proxy,
+                    "url": test_url,
+                    "timeout": timeout_ms,
+                });
+                let res = tokio::select! {
+                    _ = token.cancelled() => return,
+                    r = tokio::time::timeout(rpc_budget, client.call::<_, Value>("delay.test", &params)) => r,
                 };
-                let Ok(Some(batch)) = batch else { break };
-                if batch.resync || batch.dropped > 0 {
-                    break;
-                }
-                for row in batch.data{
-                    if row.to_string().len()>4096{continue}
-                    done=row["type"]=="done";
-                    pending.push(row);
-                    if done||pending.len()>=32{
-                        bridge::delay_batch(json!({"runId":id,"items":pending,"done":done}),&token).await;
-                        pending.clear();
+                let item = match res {
+                    Ok(Ok(val)) => {
+                        let name = val["name"].as_str().unwrap_or(&proxy);
+                        let value = val["value"].as_i64().unwrap_or(-2);
+                        json!({"name": name, "delayMs": value})
                     }
-                    if done||token.is_cancelled(){break}
+                    Ok(Err(err)) => {
+                        json!({"name": proxy, "delayMs": -2, "error": err.to_string().chars().take(120).collect::<String>()})
+                    }
+                    Err(_) => json!({"name": proxy, "delayMs": -1}),
+                };
+                let _ = tx.send(item).await;
+            });
+        }
+        drop(tx);
+
+        let mut pending = Vec::new();
+        let mut flush = tokio::time::interval(Duration::from_millis(200));
+        flush.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Skip);
+        loop {
+            tokio::select! {
+                _ = token.cancelled() => break,
+                _ = flush.tick(), if !pending.is_empty() => {
+                    bridge::delay_batch(json!({"runId": id, "items": pending, "done": false}), &token).await;
+                    pending.clear();
                 }
-                if done||token.is_cancelled()
-                    || !matches!(
-                        tokio::time::timeout(Duration::from_secs(1), sub.grant_credit(1)).await,
-                        Ok(Ok(()))
-                    )
-                {
-                    break;
+                next = rx.recv() => match next {
+                    Some(row) => {
+                        pending.push(row);
+                        if pending.len() >= 32 {
+                            bridge::delay_batch(json!({"runId": id, "items": pending, "done": false}), &token).await;
+                            pending.clear();
+                        }
+                    }
+                    None => break,
                 }
             }
-            let _ = tokio::time::timeout(Duration::from_secs(1), sub.cancel()).await;
         }
-        if !done && !token.is_cancelled() {
-            bridge::delay_batch(json!({"runId":id,"items":pending,"done":true,"error":"delay.run interrupted"}),&token).await;
-            bridge::error("delay.run interrupted");
+        if !token.is_cancelled() {
+            bridge::delay_batch(
+                json!({"runId": id, "items": pending, "done": true}),
+                &token,
+            )
+            .await;
         }
         let mut e = engine();
         if e.run_id == id {
-            e.delay = None
+            e.delay = None;
         }
     });
-    Ok(json!({"runId":id}))
+    Ok(json!({"runId": id}))
 }
 
 #[cfg(test)]

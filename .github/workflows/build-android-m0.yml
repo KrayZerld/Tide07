@@ -135,6 +135,22 @@ jobs:
           cp target/aarch64-linux-android/release/libtide07_android.so android/app/src/main/jniLibs/arm64-v8a/libtide07_android.so
           ls -lh android/app/src/main/jniLibs/arm64-v8a/
 
+      - name: Download offline Geo seed assets
+        run: |
+          set -euo pipefail
+          mkdir -p android/app/src/main/assets/geo
+          curl -fSL --retry 3 -o android/app/src/main/assets/geo/Country.mmdb \
+            "https://github.com/MetaCubeX/meta-rules-dat/releases/download/latest/country.mmdb"
+          curl -fSL --retry 3 -o android/app/src/main/assets/geo/GeoSite.dat \
+            "https://github.com/MetaCubeX/meta-rules-dat/releases/download/latest/geosite.dat"
+          mmdb_size=$(stat -c%s android/app/src/main/assets/geo/Country.mmdb)
+          geosite_size=$(stat -c%s android/app/src/main/assets/geo/GeoSite.dat)
+          if [ "$mmdb_size" -lt 262144 ] || [ "$geosite_size" -lt 131072 ]; then
+            echo "::error::Downloaded Geo seed files unexpectedly small (mmdb=$mmdb_size, geosite=$geosite_size)"
+            exit 1
+          fi
+          ls -lh android/app/src/main/assets/geo/
+
       - name: Setup JDK 17
         uses: actions/setup-java@v4
         with:
