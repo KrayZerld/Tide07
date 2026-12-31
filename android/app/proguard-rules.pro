@@ -1,0 +1,4 @@
+-keep class com.kray7erld.tide07.vpn.NativeConcordBridge { *; }
+-keep class com.kray7erld.tide07.vpn.AndroidKeystoreSecretStore { *; }
+-keep class com.kray7erld.tide07.vpn.CoreEventBridge { *; }
+-keep class com.kray7erld.tide07.vpn.TideVpnService { *; }

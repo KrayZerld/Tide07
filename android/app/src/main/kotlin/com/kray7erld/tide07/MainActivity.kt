@@ -1,13 +1,8 @@
 package com.kray7erld.tide07
 
-import android.content.BroadcastReceiver
-import android.content.Context
-import android.content.Intent
-import android.content.IntentFilter
 import android.graphics.Color
 import android.graphics.Typeface
 import android.net.VpnService
-import android.os.Build
 import android.os.Bundle
 import android.view.Gravity
 import android.widget.Button
@@ -16,8 +11,8 @@ import android.widget.ScrollView
 import android.widget.TextView
 import androidx.activity.result.contract.ActivityResultContracts
 import androidx.appcompat.app.AppCompatActivity
-import androidx.core.content.ContextCompat
-import com.kray7erld.tide07.vpn.TideVpnService
+import com.kray7erld.tide07.ipc.TideControlClient
+import org.json.JSONObject
 import java.text.SimpleDateFormat
 import java.util.Date
 import java.util.Locale
@@ -26,25 +21,16 @@ class MainActivity : AppCompatActivity() {
 
     private lateinit var logView: TextView
     private lateinit var logScroll: ScrollView
-    private var pendingVpnAction: String? = null
+    private lateinit var client: TideControlClient
 
     private val vpnPermissionLauncher =
         registerForActivityResult(ActivityResultContracts.StartActivityForResult()) { result ->
-            val action = pendingVpnAction
-            pendingVpnAction = null
-            if (result.resultCode == RESULT_OK && action != null) {
-                dispatchVpnAction(action, foreground = true)
+            if (result.resultCode == RESULT_OK) {
+                client.startVpn(done = ::report)
             } else {
                 appendLog("[UI] VPN authorization denied by user")
             }
         }
-
-    private val logReceiver = object : BroadcastReceiver() {
-        override fun onReceive(context: Context?, intent: Intent?) {
-            val msg = intent?.getStringExtra(TideVpnService.EXTRA_MESSAGE) ?: return
-            appendLog(msg)
-        }
-    }
 
     override fun onCreate(savedInstanceState: Bundle?) {
         super.onCreate(savedInstanceState)
@@ -56,7 +42,7 @@ class MainActivity : AppCompatActivity() {
         }
 
         val title = TextView(this).apply {
-            text = "TIDE / 07  ·  M0 ANDROID PROBE"
+            text = "TIDE / 07  ·  ANDROID CONTROL"
             setTextColor(Color.parseColor("#F4F4F5"))
             textSize = 18f
             typeface = Typeface.MONOSPACE
@@ -65,24 +51,10 @@ class MainActivity : AppCompatActivity() {
         root.addView(title)
 
         val actions = listOf(
-            "1. Init Core (hello + init + apply)" to {
-                dispatchVpnAction(TideVpnService.ACTION_INIT_CORE, foreground = false)
-            },
-            "2. Start Standby (No VPN Auth)" to {
-                dispatchVpnAction(TideVpnService.ACTION_START_STANDBY, foreground = false)
-            },
-            "3. Authorize & Start TUN VPN" to {
-                requestVpnThenRun(TideVpnService.ACTION_START_VPN)
-            },
-            "4. Stop TUN VPN" to {
-                dispatchVpnAction(TideVpnService.ACTION_STOP_VPN, foreground = false)
-            },
-            "5. Stress 100x Start/Stop (FD Check)" to {
-                requestVpnThenRun(TideVpnService.ACTION_STRESS_100)
-            },
-            "6. Query FD & Protect Stats" to {
-                dispatchVpnAction(TideVpnService.ACTION_GET_STATS, foreground = false)
-            },
+            "1. Query snapshot" to { client.getSnapshotJson(::report) },
+            "2. Start Standby" to { client.startStandby(::report) },
+            "3. Authorize & Start TUN VPN" to { requestVpnThenRun() },
+            "4. Stop TUN VPN" to { client.stopVpn(::report) }
         )
 
         actions.forEach { (label, onClick) ->
@@ -108,7 +80,7 @@ class MainActivity : AppCompatActivity() {
             setTextColor(Color.parseColor("#38BDF8"))
             textSize = 12f
             typeface = Typeface.MONOSPACE
-            text = "Ready. Tap step 1 to verify libconcord.so + JNI.\n"
+            text = "Connecting to Tide07...\n"
         }
         logScroll = ScrollView(this).apply {
             setBackgroundColor(Color.parseColor("#121419"))
@@ -125,44 +97,27 @@ class MainActivity : AppCompatActivity() {
         root.addView(logScroll, scrollLp)
 
         setContentView(root)
+        client = TideControlClient(this) { topic, payload ->
+            if (topic == "state") appendLog(JSONObject(payload).optString("phase"))
+            if (topic == "error") appendLog("Core error")
+        }
+        client.connect()
     }
 
-    override fun onStart() {
-        super.onStart()
-        val filter = IntentFilter(TideVpnService.BROADCAST_LOG)
-        ContextCompat.registerReceiver(
-            this,
-            logReceiver,
-            filter,
-            ContextCompat.RECEIVER_NOT_EXPORTED
-        )
+    override fun onDestroy() {
+        client.close()
+        super.onDestroy()
     }
 
-    override fun onStop() {
-        unregisterReceiver(logReceiver)
-        super.onStop()
-    }
-
-    private fun requestVpnThenRun(action: String) {
+    private fun requestVpnThenRun() {
         val prepareIntent = VpnService.prepare(this)
-        if (prepareIntent != null) {
-            pendingVpnAction = action
-            vpnPermissionLauncher.launch(prepareIntent)
-        } else {
-            dispatchVpnAction(action, foreground = true)
-        }
+        if (prepareIntent != null) vpnPermissionLauncher.launch(prepareIntent)
+        else client.startVpn(done = ::report)
     }
 
-    private fun dispatchVpnAction(action: String, foreground: Boolean) {
-        val intent = Intent(this, TideVpnService::class.java).apply {
-            this.action = action
-        }
-        if (foreground && Build.VERSION.SDK_INT >= Build.VERSION_CODES.O) {
-            startForegroundService(intent)
-        } else {
-            startService(intent)
-        }
-        appendLog("[UI] Dispatched $action")
+    private fun report(reply: String) {
+        val json = JSONObject(reply)
+        appendLog(if (json.optBoolean("ok")) "OK" else json.optString("code", "Failed"))
     }
 
     private fun appendLog(msg: String) {

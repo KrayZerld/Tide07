@@ -1,0 +1,12 @@
+<full-backup-content>
+    <!-- noBackupFilesDir is also excluded by the framework. -->
+    <exclude domain="root" path="." />
+    <exclude domain="file" path="." />
+    <exclude domain="database" path="." />
+    <exclude domain="sharedpref" path="." />
+    <exclude domain="device_root" path="." />
+    <exclude domain="device_file" path="." />
+    <exclude domain="device_database" path="." />
+    <exclude domain="device_sharedpref" path="." />
+    <exclude domain="external" path="." />
+</full-backup-content>

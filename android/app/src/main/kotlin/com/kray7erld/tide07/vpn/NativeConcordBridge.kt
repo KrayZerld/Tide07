@@ -2,6 +2,7 @@ package com.kray7erld.tide07.vpn
 
 object NativeConcordBridge {
     init {
+        check(android.app.Application.getProcessName().endsWith(":vpn"))
         System.loadLibrary("tide07_android")
     }
 

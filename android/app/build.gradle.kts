@@ -7,6 +7,8 @@ android {
     namespace = "com.kray7erld.tide07"
     compileSdk = 35
 
+    buildFeatures { aidl = true }
+
     defaultConfig {
         applicationId = "com.kray7erld.tide07"
         minSdk = 29
@@ -22,6 +24,7 @@ android {
     buildTypes {
         release {
             isMinifyEnabled = false
+            proguardFiles(getDefaultProguardFile("proguard-android-optimize.txt"), "proguard-rules.pro")
         }
     }
 
@@ -42,6 +45,7 @@ android {
 }
 
 dependencies {
+    testImplementation("junit:junit:4.13.2")
     implementation("androidx.core:core-ktx:1.15.0")
     implementation("androidx.appcompat:appcompat:1.7.0")
 }
