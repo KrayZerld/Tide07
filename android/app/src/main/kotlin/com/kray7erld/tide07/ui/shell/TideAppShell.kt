@@ -53,7 +53,6 @@ import androidx.compose.ui.geometry.Offset
 import androidx.compose.ui.graphics.Color
 import androidx.compose.ui.graphics.vector.ImageVector
 import androidx.compose.ui.platform.LocalContext
-import androidx.compose.ui.text.font.FontWeight
 import androidx.compose.ui.text.style.TextOverflow
 import androidx.compose.ui.unit.dp
 import androidx.compose.ui.window.Dialog
@@ -173,6 +172,16 @@ private fun TideMasthead(
         snapshot.phase == CorePhase.CORE_READY ||
         snapshot.phase == CorePhase.UNINITIALIZED
 
+    val statusText = when {
+        !snapshot.connectedToService -> "连接中"
+        snapshot.phase == CorePhase.RUNNING -> "已连接"
+        snapshot.phase == CorePhase.STANDBY -> "待机"
+        snapshot.phase == CorePhase.STARTING -> "启动中"
+        snapshot.phase == CorePhase.STOPPING -> "断开中"
+        snapshot.phase == CorePhase.FAULTED -> "异常"
+        else -> "未连接"
+    }
+
     Column(
         modifier = Modifier
             .fillMaxWidth()
@@ -182,8 +191,8 @@ private fun TideMasthead(
         Row(
             modifier = Modifier
                 .fillMaxWidth()
-                .height(48.dp)
-                .padding(horizontal = 16.dp),
+                .height(46.dp)
+                .padding(horizontal = 18.dp),
             verticalAlignment = Alignment.CenterVertically,
             horizontalArrangement = Arrangement.SpaceBetween,
         ) {
@@ -217,10 +226,10 @@ private fun TideMasthead(
                 )
             }
 
-            // Right: Restrained Frameless Status Signal
+            // Right: Compact Status Signal
             Row(
                 verticalAlignment = Alignment.CenterVertically,
-                horizontalArrangement = Arrangement.spacedBy(7.dp),
+                horizontalArrangement = Arrangement.spacedBy(6.dp),
             ) {
                 TideSignalDot(
                     color = dotColor,
@@ -229,8 +238,8 @@ private fun TideMasthead(
                     pulsing = isPulsing,
                 )
                 Text(
-                    text = if (snapshot.connectedToService) snapshot.phase.display else "BINDING",
-                    style = TideText.Eyebrow.copy(
+                    text = statusText,
+                    style = TideText.Caption.copy(
                         color = when {
                             !snapshot.connectedToService -> TideColors.InkMuted
                             snapshot.phase == CorePhase.RUNNING -> TideColors.InkSecondary
@@ -261,13 +270,13 @@ private fun TideBottomNavigation(
         Row(
             modifier = Modifier
                 .fillMaxWidth()
-                .height(58.dp),
+                .height(54.dp),
             verticalAlignment = Alignment.CenterVertically,
         ) {
             TideChannel.entries.forEach { item ->
                 val isSelected = item == selected
                 val tint = if (isSelected) TideColors.Ink else TideColors.InkMuted
-                Column(
+                Box(
                     modifier = Modifier
                         .weight(1f)
                         .fillMaxHeight()
@@ -275,44 +284,24 @@ private fun TideBottomNavigation(
                         .drawBehind {
                             if (isSelected) {
                                 val strokePx = 1.5.dp.toPx()
+                                val barW = 24.dp.toPx()
+                                val left = (size.width - barW) / 2f
                                 drawLine(
                                     color = TideColors.BrandSignal,
-                                    start = Offset(size.width * 0.2f, strokePx / 2f),
-                                    end = Offset(size.width * 0.8f, strokePx / 2f),
+                                    start = Offset(left, strokePx / 2f),
+                                    end = Offset(left + barW, strokePx / 2f),
                                     strokeWidth = strokePx,
                                 )
                             }
                         },
-                    horizontalAlignment = Alignment.CenterHorizontally,
-                    verticalArrangement = Arrangement.Center,
+                    contentAlignment = Alignment.Center,
                 ) {
                     Icon(
                         imageVector = channelIcon(item),
-                        contentDescription = item.label,
+                        contentDescription = item.shortLabel,
                         tint = tint,
-                        modifier = Modifier.size(18.dp),
+                        modifier = Modifier.size(21.dp),
                     )
-                    Spacer(Modifier.height(4.dp))
-                    Row(
-                        verticalAlignment = Alignment.CenterVertically,
-                        horizontalArrangement = Arrangement.spacedBy(3.dp),
-                    ) {
-                        Text(
-                            text = item.code,
-                            style = TideText.Caption.copy(
-                                color = if (isSelected) TideColors.Accent else TideColors.InkMuted,
-                            ),
-                            maxLines = 1,
-                        )
-                        Text(
-                            text = item.shortLabel,
-                            style = TideText.Caption.copy(
-                                fontWeight = if (isSelected) FontWeight.Medium else FontWeight.Normal,
-                                color = if (isSelected) TideColors.Ink else TideColors.InkMuted,
-                            ),
-                            maxLines = 1,
-                        )
-                    }
                 }
             }
         }
@@ -364,7 +353,6 @@ private fun TideColophonDialog(
                 .background(TideColors.Bg)
                 .border(1.dp, TideColors.RuleStrong, TideRadii.Modal),
         ) {
-            // Header
             Row(
                 modifier = Modifier
                     .fillMaxWidth()
@@ -373,7 +361,7 @@ private fun TideColophonDialog(
                 horizontalArrangement = Arrangement.SpaceBetween,
             ) {
                 Text(
-                    text = "TIDE / 07 · ABOUT · COLOPHON",
+                    text = "TIDE / 07 · COLOPHON",
                     style = TideText.Eyebrow,
                 )
                 Box(
@@ -393,7 +381,6 @@ private fun TideColophonDialog(
             }
             TideHairline()
 
-            // Identity Body
             Column(
                 modifier = Modifier
                     .fillMaxWidth()
@@ -423,18 +410,17 @@ private fun TideColophonDialog(
 
                 val sdk = snapshot.sdkInt.takeIf { it > 0 } ?: Build.VERSION.SDK_INT
                 Text(
-                    text = "ANDROID SDK $sdk · DUAL-PROCESS (:vpn) · ARM64-V8A",
+                    text = "ANDROID SDK $sdk · :vpn · ARM64-V8A",
                     style = TideText.Caption,
                 )
                 Text(
-                    text = "CORE: tide07-core (Rust) + Concord C ABI",
+                    text = "CORE: tide07-core (Rust) + Concord",
                     style = TideText.Caption,
                 )
             }
 
             TideHairline()
 
-            // 2-Column Copy Strip
             Row(modifier = Modifier.fillMaxWidth()) {
                 ColophonCopyCell(
                     label = "HOMEPAGE",

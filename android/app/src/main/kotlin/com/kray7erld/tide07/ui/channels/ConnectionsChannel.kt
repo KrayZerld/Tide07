@@ -7,17 +7,26 @@ import androidx.compose.animation.AnimatedVisibility
 import androidx.compose.foundation.background
 import androidx.compose.foundation.clickable
 import androidx.compose.foundation.layout.Arrangement
+import androidx.compose.foundation.layout.Box
 import androidx.compose.foundation.layout.Column
 import androidx.compose.foundation.layout.PaddingValues
 import androidx.compose.foundation.layout.Row
 import androidx.compose.foundation.layout.Spacer
 import androidx.compose.foundation.layout.fillMaxSize
 import androidx.compose.foundation.layout.fillMaxWidth
+import androidx.compose.foundation.layout.height
 import androidx.compose.foundation.layout.padding
+import androidx.compose.foundation.layout.size
 import androidx.compose.foundation.layout.width
 import androidx.compose.foundation.lazy.LazyColumn
 import androidx.compose.foundation.lazy.items
 import androidx.compose.foundation.lazy.itemsIndexed
+import androidx.compose.material.icons.Icons
+import androidx.compose.material.icons.outlined.DeleteSweep
+import androidx.compose.material.icons.outlined.Pause
+import androidx.compose.material.icons.outlined.PlayArrow
+import androidx.compose.material.icons.outlined.Search
+import androidx.compose.material3.Icon
 import androidx.compose.material3.Text
 import androidx.compose.runtime.Composable
 import androidx.compose.runtime.LaunchedEffect
@@ -28,6 +37,7 @@ import androidx.compose.runtime.saveable.rememberSaveable
 import androidx.compose.runtime.setValue
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
+import androidx.compose.ui.draw.clip
 import androidx.compose.ui.draw.drawBehind
 import androidx.compose.ui.geometry.Offset
 import androidx.compose.ui.platform.LocalContext
@@ -43,7 +53,8 @@ import com.kray7erld.tide07.ui.theme.TideColors
 import com.kray7erld.tide07.ui.theme.TideEditorialTrigger
 import com.kray7erld.tide07.ui.theme.TideEmptyState
 import com.kray7erld.tide07.ui.theme.TideHairline
-import com.kray7erld.tide07.ui.theme.TidePageHeader
+import com.kray7erld.tide07.ui.theme.TideRadii
+import com.kray7erld.tide07.ui.theme.TideSignalDot
 import com.kray7erld.tide07.ui.theme.TideText
 import com.kray7erld.tide07.ui.theme.TideUnderlineSearchField
 import com.kray7erld.tide07.ui.theme.TideUnderlineTab
@@ -63,18 +74,17 @@ fun ConnectionsChannel(viewModel: TideViewModel) {
     var subTab by rememberSaveable { mutableStateOf("connections") } // connections | logs
     var routeFilter by rememberSaveable { mutableStateOf("ALL") } // ALL | PROXY | DIRECT
     var searchQuery by rememberSaveable { mutableStateOf("") }
+    var searchExpanded by rememberSaveable { mutableStateOf(false) }
     var expandedConnId by remember { mutableStateOf<String?>(null) }
     var logLevelFilter by rememberSaveable { mutableStateOf("ALL") }
     var logPaused by rememberSaveable { mutableStateOf(false) }
 
-    // Debounced search query for connections
     LaunchedEffect(searchQuery, subTab, snapshot.phase) {
         if (subTab != "connections" || !snapshot.phase.isLive) return@LaunchedEffect
         delay(300L)
         viewModel.refreshConnections(query = searchQuery, reset = true)
     }
 
-    // Periodic refresh while active on this channel (do not clobber scrolled pagination)
     LaunchedEffect(subTab, snapshot.phase, logPaused) {
         if (!snapshot.phase.isLive) return@LaunchedEffect
         while (true) {
@@ -114,102 +124,134 @@ fun ConnectionsChannel(viewModel: TideViewModel) {
             .fillMaxSize()
             .background(TideColors.Bg),
     ) {
-        // Editorial Page Header + Global Right Actions
-        Column(
-            modifier = Modifier
-                .fillMaxWidth()
-                .padding(horizontal = 18.dp)
-                .padding(top = 18.dp),
-        ) {
-            TidePageHeader(
-                eyebrow = "04 · CONNECTIONS",
-                title = "连接",
-                trailing = {
-                    Row(
-                        verticalAlignment = Alignment.CenterVertically,
-                        horizontalArrangement = Arrangement.spacedBy(14.dp),
-                    ) {
-                        if (subTab == "connections") {
-                            TideEditorialTrigger(
-                                text = "REFRESH",
-                                onClick = { viewModel.refreshConnections(searchQuery, reset = true) },
-                                enabled = snapshot.phase.isLive,
-                            )
-                            TideEditorialTrigger(
-                                text = "CLOSE ALL",
-                                onClick = viewModel::closeAllConnections,
-                                enabled = snapshot.phase.isLive && connections.items.isNotEmpty(),
-                                danger = true,
-                            )
-                        } else {
-                            TideEditorialTrigger(
-                                text = if (logPaused) "PAUSED" else "PAUSE",
-                                onClick = { logPaused = !logPaused },
-                                active = logPaused,
-                                underlined = false,
-                            )
-                            TideEditorialTrigger(
-                                text = "CLEAR",
-                                onClick = viewModel::clearLocalLogs,
-                                enabled = logs.isNotEmpty(),
-                            )
-                        }
-                    }
-                },
-            )
-        }
-
-        // Primary Sub-Tab Underline Switch (CONNECTIONS / LOGS)
+        // Single-Row Toolbar: Tabs + Icon Actions
         Row(
             modifier = Modifier
                 .fillMaxWidth()
-                .padding(horizontal = 18.dp),
-            horizontalArrangement = Arrangement.spacedBy(20.dp),
+                .height(48.dp)
+                .padding(horizontal = 16.dp),
+            verticalAlignment = Alignment.CenterVertically,
+            horizontalArrangement = Arrangement.SpaceBetween,
         ) {
-            TideUnderlineTab(
-                text = "CONNECTIONS",
-                count = connections.totalCount,
-                selected = subTab == "connections",
-                onClick = { subTab = "connections" },
-            )
-            TideUnderlineTab(
-                text = "LOGS",
-                count = logs.size,
-                selected = subTab == "logs",
-                onClick = { subTab = "logs" },
-            )
+            Row(horizontalArrangement = Arrangement.spacedBy(18.dp)) {
+                TideUnderlineTab(
+                    text = "连接",
+                    count = connections.totalCount,
+                    selected = subTab == "connections",
+                    onClick = { subTab = "connections" },
+                )
+                TideUnderlineTab(
+                    text = "日志",
+                    count = logs.size,
+                    selected = subTab == "logs",
+                    onClick = { subTab = "logs" },
+                )
+            }
+
+            Row(
+                verticalAlignment = Alignment.CenterVertically,
+                horizontalArrangement = Arrangement.spacedBy(4.dp),
+            ) {
+                if (subTab == "connections") {
+                    Box(
+                        modifier = Modifier
+                            .size(36.dp)
+                            .clip(TideRadii.Control)
+                            .background(if (searchExpanded || searchQuery.isNotEmpty()) TideColors.SurfaceAlt else TideColors.Bg)
+                            .clickable {
+                                if (searchExpanded && searchQuery.isNotEmpty()) searchQuery = ""
+                                searchExpanded = !searchExpanded
+                            },
+                        contentAlignment = Alignment.Center,
+                    ) {
+                        Icon(
+                            imageVector = Icons.Outlined.Search,
+                            contentDescription = "搜索",
+                            tint = if (searchExpanded || searchQuery.isNotEmpty()) TideColors.Accent else TideColors.InkSecondary,
+                            modifier = Modifier.size(19.dp),
+                        )
+                    }
+                    Box(
+                        modifier = Modifier
+                            .size(36.dp)
+                            .clip(TideRadii.Control)
+                            .clickable(enabled = snapshot.phase.isLive && connections.items.isNotEmpty()) {
+                                viewModel.closeAllConnections()
+                            },
+                        contentAlignment = Alignment.Center,
+                    ) {
+                        Icon(
+                            imageVector = Icons.Outlined.DeleteSweep,
+                            contentDescription = "断开全部",
+                            tint = if (snapshot.phase.isLive && connections.items.isNotEmpty()) {
+                                TideColors.Danger
+                            } else {
+                                TideColors.InkMuted.copy(alpha = 0.4f)
+                            },
+                            modifier = Modifier.size(19.dp),
+                        )
+                    }
+                } else {
+                    Box(
+                        modifier = Modifier
+                            .size(36.dp)
+                            .clip(TideRadii.Control)
+                            .clickable { logPaused = !logPaused },
+                        contentAlignment = Alignment.Center,
+                    ) {
+                        Icon(
+                            imageVector = if (logPaused) Icons.Outlined.PlayArrow else Icons.Outlined.Pause,
+                            contentDescription = if (logPaused) "继续" else "暂停",
+                            tint = if (logPaused) TideColors.Warning else TideColors.InkSecondary,
+                            modifier = Modifier.size(19.dp),
+                        )
+                    }
+                    Box(
+                        modifier = Modifier
+                            .size(36.dp)
+                            .clip(TideRadii.Control)
+                            .clickable(enabled = logs.isNotEmpty()) { viewModel.clearLocalLogs() },
+                        contentAlignment = Alignment.Center,
+                    ) {
+                        Icon(
+                            imageVector = Icons.Outlined.DeleteSweep,
+                            contentDescription = "清空日志",
+                            tint = if (logs.isNotEmpty()) TideColors.InkSecondary else TideColors.InkMuted.copy(alpha = 0.4f),
+                            modifier = Modifier.size(19.dp),
+                        )
+                    }
+                }
+            }
         }
         TideHairline()
 
         if (subTab == "connections") {
-            // Search + Route Filter Sub-bar (ALL / PROXY / DIRECT)
-            Column(
+            AnimatedVisibility(visible = searchExpanded || searchQuery.isNotEmpty()) {
+                Column(
+                    modifier = Modifier
+                        .fillMaxWidth()
+                        .padding(horizontal = 16.dp, vertical = 4.dp),
+                ) {
+                    TideUnderlineSearchField(
+                        value = searchQuery,
+                        onValueChange = { searchQuery = it },
+                        placeholder = "搜索域名 / IP / 应用…",
+                    )
+                }
+            }
+
+            // Route Filter Strip (全部 / 代理 / 直连)
+            Row(
                 modifier = Modifier
                     .fillMaxWidth()
-                    .padding(horizontal = 18.dp),
+                    .padding(horizontal = 16.dp),
+                horizontalArrangement = Arrangement.spacedBy(16.dp),
             ) {
-                TideUnderlineSearchField(
-                    value = searchQuery,
-                    onValueChange = { searchQuery = it },
-                    placeholder = "过滤域名 / IP / 规则 / 应用…",
-                )
-                Row(
-                    modifier = Modifier.fillMaxWidth(),
-                    verticalAlignment = Alignment.CenterVertically,
-                    horizontalArrangement = Arrangement.SpaceBetween,
-                ) {
-                    Row(horizontalArrangement = Arrangement.spacedBy(16.dp)) {
-                        listOf("ALL", "PROXY", "DIRECT").forEach { filter ->
-                            TideUnderlineTab(
-                                text = filter,
-                                selected = routeFilter == filter,
-                                onClick = { routeFilter = filter },
-                            )
-                        }
-                    }
-                    Text(
-                        text = "${filteredConnections.size} / ${connections.total}",
-                        style = TideText.Caption,
+                listOf("ALL" to "全部", "PROXY" to "代理", "DIRECT" to "直连").forEach { (key, label) ->
+                    TideUnderlineTab(
+                        text = label,
+                        selected = routeFilter == key,
+                        onClick = { routeFilter = key },
                     )
                 }
             }
@@ -217,22 +259,18 @@ fun ConnectionsChannel(viewModel: TideViewModel) {
 
             if (!snapshot.phase.isLive) {
                 TideEmptyState(
-                    title = "引擎未运行",
-                    subtitle = "开启 VPN 后将实时展示活跃连接与分流命中详情",
+                    title = "未连接",
+                    subtitle = "开启代理后将实时显示连接",
                 )
             } else if (filteredConnections.isEmpty()) {
                 TideEmptyState(
                     title = "暂无活跃连接",
-                    subtitle = if (searchQuery.isNotBlank() || routeFilter != "ALL") {
-                        "当前筛选条件下没有匹配的连接"
-                    } else {
-                        "等待设备产生网络流量"
-                    },
+                    subtitle = if (searchQuery.isNotBlank() || routeFilter != "ALL") "没有匹配项" else "等待网络流量",
                 )
             } else {
                 LazyColumn(
                     modifier = Modifier.fillMaxSize(),
-                    contentPadding = PaddingValues(horizontal = 18.dp, vertical = 4.dp),
+                    contentPadding = PaddingValues(horizontal = 16.dp, vertical = 4.dp),
                 ) {
                     itemsIndexed(filteredConnections, key = { _, it -> it.id }) { index, conn ->
                         if (routeFilter == "ALL" &&
@@ -245,35 +283,28 @@ fun ConnectionsChannel(viewModel: TideViewModel) {
                             }
                         }
                         val isExpanded = expandedConnId == conn.id
-                        EditorialConnectionRow(
+                        CompactConnectionRow(
                             item = conn,
+                            direct = isDirectConnection(conn),
                             appLabel = resolveAppLabel(conn.processPath),
                             expanded = isExpanded,
-                            onToggleExpand = {
-                                expandedConnId = if (isExpanded) null else conn.id
-                            },
+                            onToggleExpand = { expandedConnId = if (isExpanded) null else conn.id },
                             onClose = {
                                 expandedConnId = null
                                 viewModel.closeConnection(conn.id)
                             },
-                            onAddDirect = {
-                                viewModel.addPersonalRule(conn.host, direct = true)
-                            },
-                            onAddProxy = {
-                                viewModel.addPersonalRule(conn.host, direct = false)
-                            },
+                            onAddDirect = { viewModel.addPersonalRule(conn.host, direct = true) },
+                            onAddProxy = { viewModel.addPersonalRule(conn.host, direct = false) },
                         )
                     }
                 }
             }
         } else {
-            // Logs Level Filter Underline Tabs
             Row(
                 modifier = Modifier
                     .fillMaxWidth()
-                    .padding(horizontal = 18.dp),
+                    .padding(horizontal = 16.dp),
                 horizontalArrangement = Arrangement.spacedBy(16.dp),
-                verticalAlignment = Alignment.CenterVertically,
             ) {
                 listOf("ALL", "INFO", "WARN", "ERROR").forEach { lvl ->
                     TideUnderlineTab(
@@ -293,15 +324,15 @@ fun ConnectionsChannel(viewModel: TideViewModel) {
             if (filteredLogs.isEmpty()) {
                 TideEmptyState(
                     title = "暂无日志",
-                    subtitle = "引擎运行后将增量拉取 Concord 核心日志（有界 300 条）",
+                    subtitle = "引擎运行后自动拉取核心日志",
                 )
             } else {
                 LazyColumn(
                     modifier = Modifier.fillMaxSize(),
-                    contentPadding = PaddingValues(horizontal = 18.dp, vertical = 4.dp),
+                    contentPadding = PaddingValues(horizontal = 16.dp, vertical = 4.dp),
                 ) {
                     items(filteredLogs, key = { it.seq }) { entry ->
-                        EditorialLogRow(
+                        CompactLogRow(
                             entry = entry,
                             onCopy = {
                                 val cm = context.getSystemService(Context.CLIPBOARD_SERVICE) as? ClipboardManager
@@ -317,8 +348,9 @@ fun ConnectionsChannel(viewModel: TideViewModel) {
 }
 
 @Composable
-private fun EditorialConnectionRow(
+private fun CompactConnectionRow(
     item: ConnectionItem,
+    direct: Boolean,
     appLabel: String,
     expanded: Boolean,
     onToggleExpand: () -> Unit,
@@ -326,11 +358,7 @@ private fun EditorialConnectionRow(
     onAddDirect: () -> Unit,
     onAddProxy: () -> Unit,
 ) {
-    val targetText = if (item.destinationPort.isNotBlank()) {
-        "${item.host}:${item.destinationPort}"
-    } else {
-        item.host
-    }
+    val totalTraffic = item.download + item.upload
     val routeLine = buildString {
         if (item.chains.isNotEmpty()) append(item.chains.reversed().joinToString(" → "))
         if (item.rule.isNotBlank()) {
@@ -356,90 +384,86 @@ private fun EditorialConnectionRow(
             .padding(vertical = 11.dp),
         verticalArrangement = Arrangement.spacedBy(4.dp),
     ) {
-        // Line 1: NET + target + / app
+        // Focused 3-Anchor Row: Route Dot + Host + Traffic
         Row(
             modifier = Modifier.fillMaxWidth(),
             verticalAlignment = Alignment.CenterVertically,
-            horizontalArrangement = Arrangement.spacedBy(7.dp),
+            horizontalArrangement = Arrangement.spacedBy(9.dp),
         ) {
-            Text(
-                text = item.network.ifBlank { "tcp" }.uppercase(),
-                style = TideText.Caption,
+            TideSignalDot(
+                color = if (direct) TideColors.InkMuted else TideColors.BrandSignal,
+                size = 6.dp,
+                hollow = direct,
             )
-            Text(
-                text = targetText,
-                style = TideText.Mono.copy(
-                    fontWeight = FontWeight.Medium,
-                    color = TideColors.Ink,
-                ),
-                maxLines = 1,
-                overflow = TextOverflow.Ellipsis,
-                modifier = Modifier.weight(1f, fill = false),
-            )
-            if (appLabel.isNotBlank()) {
+            Column(modifier = Modifier.weight(1f)) {
                 Text(
-                    text = "/ $appLabel",
-                    style = TideText.Caption.copy(color = TideColors.Accent),
+                    text = item.host,
+                    style = TideText.Mono.copy(
+                        fontWeight = FontWeight.Medium,
+                        color = TideColors.Ink,
+                    ),
                     maxLines = 1,
                     overflow = TextOverflow.Ellipsis,
                 )
-            }
-        }
-
-        // Line 2: chains · rule + traffic totals
-        Row(
-            modifier = Modifier.fillMaxWidth(),
-            verticalAlignment = Alignment.CenterVertically,
-            horizontalArrangement = Arrangement.SpaceBetween,
-        ) {
-            Text(
-                text = routeLine.ifBlank { item.destinationIp.ifBlank { "—" } },
-                style = TideText.Caption.copy(color = TideColors.InkSecondary),
-                maxLines = 1,
-                overflow = TextOverflow.Ellipsis,
-                modifier = Modifier.weight(1f),
-            )
-            Spacer(Modifier.width(10.dp))
-            Text(
-                text = "↓${TideFormat.bytes(item.download)} · ↑${TideFormat.bytes(item.upload)}",
-                style = TideText.Caption,
-                maxLines = 1,
-            )
-        }
-
-        // Expandable Frameless Action Bar (keeps list density high by default)
-        AnimatedVisibility(visible = expanded) {
-            Row(
-                modifier = Modifier
-                    .fillMaxWidth()
-                    .padding(top = 6.dp),
-                verticalAlignment = Alignment.CenterVertically,
-                horizontalArrangement = Arrangement.SpaceBetween,
-            ) {
-                Row(horizontalArrangement = Arrangement.spacedBy(16.dp)) {
-                    TideEditorialTrigger(
-                        text = "+ DIRECT",
-                        onClick = onAddDirect,
-                    )
-                    TideEditorialTrigger(
-                        text = "+ PROXY",
-                        onClick = onAddProxy,
-                        active = true,
-                        underlined = false,
+                if (appLabel.isNotBlank()) {
+                    Text(
+                        text = appLabel,
+                        style = TideText.Caption,
+                        maxLines = 1,
+                        overflow = TextOverflow.Ellipsis,
                     )
                 }
-                TideEditorialTrigger(
-                    text = "CLOSE",
-                    onClick = onClose,
-                    danger = true,
+            }
+            Text(
+                text = TideFormat.bytes(totalTraffic),
+                style = TideText.Caption.copy(color = TideColors.InkSecondary),
+                maxLines = 1,
+            )
+        }
+
+        // Expandable Details + Actions
+        AnimatedVisibility(visible = expanded) {
+            Column(
+                modifier = Modifier
+                    .fillMaxWidth()
+                    .padding(start = 15.dp, top = 6.dp),
+                verticalArrangement = Arrangement.spacedBy(6.dp),
+            ) {
+                if (routeLine.isNotBlank()) {
+                    Text(
+                        text = routeLine,
+                        style = TideText.Caption.copy(color = TideColors.InkSecondary),
+                        maxLines = 2,
+                        overflow = TextOverflow.Ellipsis,
+                    )
+                }
+                Text(
+                    text = "${item.network.ifBlank { "tcp" }.uppercase()} :${item.destinationPort.ifBlank { "-" }}  ·  ↓${TideFormat.bytes(item.download)} ↑${TideFormat.bytes(item.upload)}",
+                    style = TideText.Caption,
                 )
+                Row(
+                    modifier = Modifier.fillMaxWidth(),
+                    verticalAlignment = Alignment.CenterVertically,
+                    horizontalArrangement = Arrangement.SpaceBetween,
+                ) {
+                    Row(horizontalArrangement = Arrangement.spacedBy(16.dp)) {
+                        TideEditorialTrigger(text = "+ 直连", onClick = onAddDirect)
+                        TideEditorialTrigger(
+                            text = "+ 代理",
+                            onClick = onAddProxy,
+                            active = true,
+                            underlined = false,
+                        )
+                    }
+                    TideEditorialTrigger(text = "断开", onClick = onClose, danger = true)
+                }
             }
         }
     }
 }
 
 @Composable
-private fun EditorialLogRow(
+private fun CompactLogRow(
     entry: LogEntryItem,
     onCopy: () -> Unit,
 ) {
@@ -461,18 +485,14 @@ private fun EditorialLogRow(
                 )
             }
             .clickable(onClick = onCopy)
-            .padding(vertical = 9.dp),
-        verticalArrangement = Arrangement.spacedBy(3.dp),
+            .padding(vertical = 8.dp),
+        verticalArrangement = Arrangement.spacedBy(2.dp),
     ) {
         Row(
             modifier = Modifier.fillMaxWidth(),
             horizontalArrangement = Arrangement.SpaceBetween,
-            verticalAlignment = Alignment.CenterVertically,
         ) {
-            Text(
-                text = "#${entry.seq}  ${entry.level}",
-                style = TideText.Caption.copy(color = levelColor),
-            )
+            Text(text = entry.level, style = TideText.Caption.copy(color = levelColor))
             if (entry.time.isNotBlank()) {
                 Text(text = entry.time, style = TideText.Caption)
             }
@@ -480,7 +500,7 @@ private fun EditorialLogRow(
         Text(
             text = entry.payload,
             style = TideText.Mono.copy(color = TideColors.InkSecondary),
-            maxLines = 4,
+            maxLines = 3,
             overflow = TextOverflow.Ellipsis,
         )
     }

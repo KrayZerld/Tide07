@@ -1,12 +1,17 @@
 package com.kray7erld.tide07.ui.channels
 
+import androidx.compose.animation.core.RepeatMode
+import androidx.compose.animation.core.animateFloat
+import androidx.compose.animation.core.infiniteRepeatable
+import androidx.compose.animation.core.rememberInfiniteTransition
+import androidx.compose.animation.core.tween
 import androidx.compose.foundation.Canvas
 import androidx.compose.foundation.background
+import androidx.compose.foundation.border
 import androidx.compose.foundation.clickable
 import androidx.compose.foundation.layout.Arrangement
 import androidx.compose.foundation.layout.Box
 import androidx.compose.foundation.layout.Column
-import androidx.compose.foundation.layout.PaddingValues
 import androidx.compose.foundation.layout.Row
 import androidx.compose.foundation.layout.Spacer
 import androidx.compose.foundation.layout.defaultMinSize
@@ -16,16 +21,23 @@ import androidx.compose.foundation.layout.height
 import androidx.compose.foundation.layout.padding
 import androidx.compose.foundation.layout.size
 import androidx.compose.foundation.layout.width
-import androidx.compose.foundation.lazy.LazyColumn
+import androidx.compose.foundation.shape.CircleShape
 import androidx.compose.material.icons.Icons
 import androidx.compose.material.icons.outlined.NorthEast
-import androidx.compose.material.icons.outlined.Refresh
+import androidx.compose.material.icons.outlined.PowerSettingsNew
+import androidx.compose.material3.ExperimentalMaterial3Api
 import androidx.compose.material3.Icon
+import androidx.compose.material3.ModalBottomSheet
 import androidx.compose.material3.Text
+import androidx.compose.material3.rememberModalBottomSheetState
 import androidx.compose.runtime.Composable
 import androidx.compose.runtime.getValue
+import androidx.compose.runtime.mutableStateOf
+import androidx.compose.runtime.remember
+import androidx.compose.runtime.setValue
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
+import androidx.compose.ui.draw.clip
 import androidx.compose.ui.draw.drawBehind
 import androidx.compose.ui.geometry.Offset
 import androidx.compose.ui.graphics.Color
@@ -38,6 +50,7 @@ import androidx.compose.ui.text.font.FontWeight
 import androidx.compose.ui.text.style.TextDecoration
 import androidx.compose.ui.text.style.TextOverflow
 import androidx.compose.ui.unit.dp
+import androidx.compose.ui.unit.sp
 import androidx.lifecycle.compose.collectAsStateWithLifecycle
 import com.kray7erld.tide07.ui.model.CorePhase
 import com.kray7erld.tide07.ui.model.ExitIpInfo
@@ -50,14 +63,13 @@ import com.kray7erld.tide07.ui.model.TrafficState
 import com.kray7erld.tide07.ui.model.TunnelMode
 import com.kray7erld.tide07.ui.state.TideViewModel
 import com.kray7erld.tide07.ui.theme.TideColors
-import com.kray7erld.tide07.ui.theme.TideEditorialSectionHeader
 import com.kray7erld.tide07.ui.theme.TideEditorialTrigger
 import com.kray7erld.tide07.ui.theme.TideHairline
-import com.kray7erld.tide07.ui.theme.TidePageHeader
+import com.kray7erld.tide07.ui.theme.TideRadii
 import com.kray7erld.tide07.ui.theme.TideSignalDot
 import com.kray7erld.tide07.ui.theme.TideText
-import com.kray7erld.tide07.ui.theme.TideUnderlineTab
 
+@OptIn(ExperimentalMaterial3Api::class)
 @Composable
 fun ConsoleChannel(
     viewModel: TideViewModel,
@@ -72,417 +84,405 @@ fun ConsoleChannel(
     val probingServices by viewModel.probingServices.collectAsStateWithLifecycle()
     val busyAction by viewModel.busyAction.collectAsStateWithLifecycle()
 
+    var showDiagnosticsSheet by remember { mutableStateOf(false) }
+
     val primaryGroup = groups.firstOrNull {
         it.name.equals("PROXY", ignoreCase = true) || it.name == "节点选择"
     } ?: groups.firstOrNull()
 
     val isRunning = snapshot.phase == CorePhase.RUNNING
+    val isStandby = snapshot.phase == CorePhase.STANDBY
+    val isFaulted = snapshot.phase == CorePhase.FAULTED
     val isStarting = busyAction == "startVpn" || busyAction == "stopVpn" || snapshot.phase.isBusy
 
-    LazyColumn(
+    val activeNodeLabel = primaryGroup?.now?.ifBlank { null }
+        ?: if (snapshot.profiles.isEmpty()) "先导入订阅" else "选择节点"
+
+    val subLabel = remember(snapshot.poolMode, snapshot.profiles, snapshot.activeProfileId) {
+        if (snapshot.poolMode) {
+            val cnt = snapshot.profiles.count { it.poolEnabled }
+            if (cnt > 0) "聚合 · $cnt" else "聚合 · 空"
+        } else {
+            snapshot.profiles.firstOrNull { it.id == snapshot.activeProfileId }?.name ?: "未配置"
+        }
+    }
+
+    Column(
         modifier = Modifier
             .fillMaxSize()
-            .background(TideColors.Bg),
-        contentPadding = PaddingValues(horizontal = 18.dp, vertical = 18.dp),
+            .background(TideColors.Bg)
+            .padding(horizontal = 20.dp, vertical = 18.dp),
+        horizontalAlignment = Alignment.CenterHorizontally,
     ) {
-        // 00. Editorial Page Header + Frameless Mode Selector
-        item(key = "header") {
-            TidePageHeader(
-                eyebrow = "01 · CONSOLE",
-                title = "控制台",
+        // 01. Compact Active Node Pill (single-tap jump to Proxies)
+        Row(
+            modifier = Modifier
+                .clip(TideRadii.Control)
+                .background(TideColors.Surface)
+                .border(1.dp, TideColors.Rule, TideRadii.Control)
+                .clickable { viewModel.selectChannel(TideChannel.PROXIES) }
+                .padding(horizontal = 12.dp, vertical = 7.dp),
+            verticalAlignment = Alignment.CenterVertically,
+            horizontalArrangement = Arrangement.spacedBy(8.dp),
+        ) {
+            TideSignalDot(
+                color = if (isRunning) TideColors.BrandSignal else TideColors.InkMuted,
+                size = 6.dp,
+                hollow = !isRunning,
             )
-            ModeSelectorStrip(
-                current = snapshot.settings.proxyMode,
-                onSelect = viewModel::setMode,
+            Text(
+                text = activeNodeLabel,
+                style = TideText.Mono.copy(
+                    color = if (isRunning) TideColors.Ink else TideColors.InkSecondary,
+                ),
+                maxLines = 1,
+                overflow = TextOverflow.Ellipsis,
             )
-            TideHairline()
+            Icon(
+                imageVector = Icons.Outlined.NorthEast,
+                contentDescription = null,
+                tint = TideColors.InkMuted,
+                modifier = Modifier.size(12.dp),
+            )
         }
 
-        // 01. Hero Egress Display (IP + Engage Bar + Single-Stroke Tide Curve)
-        item(key = "hero") {
-            EditorialHeroSpread(
-                snapshot = snapshot,
-                exitIp = exitIp,
-                traffic = traffic,
-                isRunning = isRunning,
-                isStarting = isStarting,
-                probingIp = probingIp,
-                onProbeIp = viewModel::probeExitIp,
-                onEngage = {
-                    if (snapshot.profiles.isEmpty()) {
-                        viewModel.toast("请先在 03 PROFILES 导入订阅")
+        Spacer(Modifier.weight(1f, fill = true).defaultMinSize(minHeight = 20.dp))
+
+        // 02. Hero Focal Power Ring (Primary Visual Anchor)
+        HeroPowerOrb(
+            isRunning = isRunning,
+            isStarting = isStarting,
+            isFaulted = isFaulted,
+            isStandby = isStandby,
+            onClick = {
+                when {
+                    isRunning || isFaulted -> viewModel.stopVpn()
+                    snapshot.profiles.isEmpty() -> {
+                        viewModel.toast("请先导入订阅")
                         viewModel.selectChannel(TideChannel.PROFILES)
-                    } else {
-                        onRequestStartVpn()
+                    }
+                    else -> onRequestStartVpn()
+                }
+            },
+        )
+
+        Spacer(Modifier.height(24.dp))
+
+        // 03. Single Hero Metric Readout (Rate when running, IP or subtle state when idle)
+        if (isRunning) {
+            Row(
+                verticalAlignment = Alignment.Bottom,
+                horizontalArrangement = Arrangement.spacedBy(16.dp),
+            ) {
+                Text(
+                    text = "↓ ${TideFormat.rate(traffic.current.down)}",
+                    style = TideText.MonoMetric.copy(
+                        fontSize = 22.sp,
+                        fontWeight = FontWeight.SemiBold,
+                        color = TideColors.Ink,
+                    ),
+                )
+                Text(
+                    text = "↑ ${TideFormat.rate(traffic.current.up)}",
+                    style = TideText.Mono.copy(
+                        fontSize = 13.sp,
+                        color = TideColors.InkSecondary,
+                    ),
+                )
+            }
+        } else if (isStandby) {
+            Row(
+                verticalAlignment = Alignment.CenterVertically,
+                horizontalArrangement = Arrangement.spacedBy(12.dp),
+            ) {
+                Text(
+                    text = "待机内核已就绪",
+                    style = TideText.Caption.copy(color = TideColors.Success),
+                )
+                TideEditorialTrigger(
+                    text = "退出待机",
+                    onClick = viewModel::stopVpn,
+                    enabled = !isStarting,
+                )
+            }
+        } else if (isFaulted && !snapshot.lastError.isNullOrBlank()) {
+            Text(
+                text = snapshot.lastError,
+                style = TideText.Caption.copy(color = TideColors.Danger),
+                maxLines = 2,
+                overflow = TextOverflow.Ellipsis,
+            )
+        } else {
+            Text(
+                text = exitIp?.ip?.ifBlank { null } ?: "点击上方按钮开启代理",
+                style = TideText.Mono.copy(color = TideColors.InkMuted),
+                maxLines = 1,
+            )
+        }
+
+        Spacer(Modifier.weight(1f, fill = true).defaultMinSize(minHeight = 24.dp))
+
+        // 04. Compact 3-Way Segmented Mode Control (Short Chinese Labels)
+        CompactModeSegment(
+            current = snapshot.settings.proxyMode,
+            onSelect = viewModel::setMode,
+        )
+
+        Spacer(Modifier.height(18.dp))
+
+        // 05. Quiet Floating Waveform (No Grid, No Box)
+        QuietTideWaveform(
+            downHistory = traffic.downHistory,
+            upHistory = traffic.upHistory,
+            isRunning = isRunning,
+            modifier = Modifier
+                .fillMaxWidth()
+                .height(38.dp),
+        )
+
+        Spacer(Modifier.height(14.dp))
+
+        // 06. Two Quiet Footer Anchors (Diagnostics Sheet + Subscription Jump)
+        Row(
+            modifier = Modifier.fillMaxWidth(),
+            horizontalArrangement = Arrangement.spacedBy(16.dp),
+        ) {
+            val currentIp = exitIp
+            val diagSummary = when {
+                probingIp || probingServices -> "探测中…"
+                currentIp != null && currentIp.ip.isNotBlank() -> {
+                    val country = currentIp.country.takeIf { it.isNotBlank() }?.uppercase()
+                    if (country != null) "$country · ${currentIp.ip}" else currentIp.ip
+                }
+                else -> "出口与连通性"
+            }
+            FooterAnchorCell(
+                label = "诊断",
+                value = diagSummary,
+                onClick = {
+                    showDiagnosticsSheet = true
+                    if (exitIp == null && !probingIp) {
+                        viewModel.probeDiagnostics()
                     }
                 },
-                onDisengage = viewModel::stopVpn,
+                modifier = Modifier.weight(1f),
             )
-            TideHairline()
-        }
-
-        // 02. Editorial Specifications Table (Frameless Hairline Rows)
-        item(key = "specs") {
-            EditorialSpecifications(
-                snapshot = snapshot,
-                traffic = traffic,
-                primaryGroup = primaryGroup,
-                isRunning = isRunning,
-                onOpenProxies = { viewModel.selectChannel(TideChannel.PROXIES) },
-                onOpenProfiles = { viewModel.selectChannel(TideChannel.PROFILES) },
-                onOpenConfigs = { viewModel.selectChannel(TideChannel.CONFIGS) },
+            FooterAnchorCell(
+                label = "订阅",
+                value = subLabel,
+                onClick = { viewModel.selectChannel(TideChannel.PROFILES) },
+                modifier = Modifier.weight(1f),
             )
-            TideHairline()
         }
+    }
 
-        // 03. Frameless Service Connectivity Index
-        item(key = "services") {
-            EditorialServiceIndex(
+    if (showDiagnosticsSheet) {
+        val sheetState = rememberModalBottomSheetState(skipPartiallyExpanded = true)
+        ModalBottomSheet(
+            onDismissRequest = { showDiagnosticsSheet = false },
+            sheetState = sheetState,
+            containerColor = TideColors.Bg,
+            contentColor = TideColors.Ink,
+        ) {
+            DiagnosticsSheetContent(
+                exitIp = exitIp,
                 services = services,
-                probing = probingServices,
-                disabled = isStarting,
-                onProbe = viewModel::probeServices,
+                traffic = traffic,
+                snapshot = snapshot,
+                probingIp = probingIp,
+                probingServices = probingServices,
+                onProbeIp = viewModel::probeExitIp,
+                onProbeServices = viewModel::probeServices,
             )
         }
     }
 }
 
 @Composable
-private fun ModeSelectorStrip(
+private fun HeroPowerOrb(
+    isRunning: Boolean,
+    isStarting: Boolean,
+    isFaulted: Boolean,
+    isStandby: Boolean,
+    onClick: () -> Unit,
+) {
+    val infinite = rememberInfiniteTransition(label = "orbPulse")
+    val pulseAlpha by infinite.animateFloat(
+        initialValue = 0.55f,
+        targetValue = 0.14f,
+        animationSpec = infiniteRepeatable(
+            animation = tween(durationMillis = 1500),
+            repeatMode = RepeatMode.Reverse,
+        ),
+        label = "orbPulseAlpha",
+    )
+
+    val ringColor = when {
+        isFaulted -> TideColors.Danger
+        isStarting -> TideColors.Warning
+        isRunning -> TideColors.BrandSignal
+        isStandby -> TideColors.Success.copy(alpha = 0.7f)
+        else -> TideColors.RuleStrong
+    }
+    val innerBg = when {
+        isRunning -> TideColors.BrandSignal.copy(alpha = 0.09f)
+        isFaulted -> TideColors.DangerSoft
+        else -> TideColors.Surface
+    }
+    val iconTint = when {
+        isRunning -> TideColors.Accent
+        isFaulted -> TideColors.Danger
+        isStarting -> TideColors.Warning
+        else -> TideColors.Ink
+    }
+    val labelText = when {
+        isStarting -> "切换中"
+        isRunning -> "已连接"
+        isFaulted -> "重置"
+        else -> "连接"
+    }
+
+    Box(
+        modifier = Modifier.size(164.dp),
+        contentAlignment = Alignment.Center,
+    ) {
+        // Subtle breathing outer ring when active or transitioning
+        if (isRunning || isStarting) {
+            Box(
+                modifier = Modifier
+                    .size(162.dp)
+                    .border(1.dp, ringColor.copy(alpha = pulseAlpha), CircleShape),
+            )
+        }
+
+        Box(
+            modifier = Modifier
+                .size(138.dp)
+                .clip(CircleShape)
+                .background(innerBg)
+                .border(if (isRunning) 1.5.dp else 1.dp, ringColor, CircleShape)
+                .clickable(enabled = !isStarting, onClick = onClick),
+            contentAlignment = Alignment.Center,
+        ) {
+            Column(
+                horizontalAlignment = Alignment.CenterHorizontally,
+                verticalArrangement = Arrangement.spacedBy(8.dp),
+            ) {
+                Icon(
+                    imageVector = Icons.Outlined.PowerSettingsNew,
+                    contentDescription = labelText,
+                    tint = iconTint,
+                    modifier = Modifier.size(34.dp),
+                )
+                Text(
+                    text = labelText,
+                    style = TideText.Mono.copy(
+                        fontWeight = FontWeight.Medium,
+                        color = if (isRunning) TideColors.Ink else TideColors.InkSecondary,
+                    ),
+                )
+            }
+        }
+    }
+}
+
+@Composable
+private fun CompactModeSegment(
     current: TunnelMode,
     onSelect: (TunnelMode) -> Unit,
 ) {
     Row(
-        modifier = Modifier.fillMaxWidth(),
-        horizontalArrangement = Arrangement.spacedBy(20.dp),
-        verticalAlignment = Alignment.CenterVertically,
-    ) {
-        TunnelMode.entries.forEach { mode ->
-            val label = when (mode) {
-                TunnelMode.RULE -> "RULE · 规则"
-                TunnelMode.GLOBAL -> "GLOBAL · 全局"
-                TunnelMode.DIRECT -> "DIRECT · 直连"
-            }
-            TideUnderlineTab(
-                text = label,
-                selected = mode == current,
-                onClick = { onSelect(mode) },
-            )
-        }
-    }
-}
-
-@Composable
-private fun EditorialHeroSpread(
-    snapshot: TideSnapshot,
-    exitIp: ExitIpInfo?,
-    traffic: TrafficState,
-    isRunning: Boolean,
-    isStarting: Boolean,
-    probingIp: Boolean,
-    onProbeIp: () -> Unit,
-    onEngage: () -> Unit,
-    onDisengage: () -> Unit,
-) {
-    val isFaulted = snapshot.phase == CorePhase.FAULTED
-    val isStandby = snapshot.phase == CorePhase.STANDBY
-
-    Column(
         modifier = Modifier
             .fillMaxWidth()
-            .padding(vertical = 22.dp),
-        verticalArrangement = Arrangement.spacedBy(18.dp),
+            .clip(TideRadii.Card)
+            .background(TideColors.Surface)
+            .border(1.dp, TideColors.Rule, TideRadii.Card),
     ) {
-        // Eyebrow row: EGRESS status + transport mode
-        Row(
-            modifier = Modifier.fillMaxWidth(),
-            verticalAlignment = Alignment.CenterVertically,
-            horizontalArrangement = Arrangement.SpaceBetween,
-        ) {
-            Row(
-                verticalAlignment = Alignment.CenterVertically,
-                horizontalArrangement = Arrangement.spacedBy(8.dp),
-            ) {
-                TideSignalDot(
-                    color = when {
-                        isRunning -> TideColors.BrandSignal
-                        isFaulted -> TideColors.Danger
-                        isStarting -> TideColors.Warning
-                        isStandby -> TideColors.Success
-                        else -> TideColors.InkMuted
-                    },
-                    size = 6.dp,
-                    hollow = !isRunning && !isFaulted && !isStarting && !isStandby,
-                    pulsing = isRunning || isStarting,
-                )
-                Text(
-                    text = when {
-                        isRunning -> "EGRESS · ENGAGED"
-                        isStarting -> "EGRESS · TRANSITIONING"
-                        isFaulted -> "EGRESS · ERROR"
-                        isStandby -> "EGRESS · STANDBY"
-                        else -> "EGRESS · STANDBY"
-                    },
-                    style = TideText.Eyebrow.copy(
-                        color = if (isRunning) TideColors.InkSecondary else TideColors.InkMuted,
-                    ),
-                )
+        TunnelMode.entries.forEach { mode ->
+            val selected = mode == current
+            val label = when (mode) {
+                TunnelMode.RULE -> "规则"
+                TunnelMode.GLOBAL -> "全局"
+                TunnelMode.DIRECT -> "直连"
             }
-            Text(
-                text = if (isRunning) "TUN ACTIVE" else "DIRECT",
-                style = TideText.Eyebrow,
-            )
-        }
-
-        // Oversized Light-Weight Editorial IP Display (tap to probe)
-        Column(verticalArrangement = Arrangement.spacedBy(6.dp)) {
-            Row(
+            Box(
                 modifier = Modifier
-                    .fillMaxWidth()
-                    .clickable(enabled = !isStarting && !probingIp, onClick = onProbeIp),
-                verticalAlignment = Alignment.CenterVertically,
-                horizontalArrangement = Arrangement.spacedBy(10.dp),
-            ) {
-                val ipText = when {
-                    probingIp && exitIp == null -> "PROBING…"
-                    exitIp != null && exitIp.ip.isNotBlank() -> exitIp.ip
-                    else -> "TAP TO PROBE IP"
-                }
-                val ipStyle = if (ipText.length > 16) TideText.IpDisplayCompact else TideText.IpDisplay
-                val ipColor = when {
-                    exitIp != null && exitIp.ip.isNotBlank() -> TideColors.Ink
-                    probingIp -> TideColors.InkSecondary
-                    else -> TideColors.InkMuted
-                }
-                Text(
-                    text = ipText,
-                    style = ipStyle.copy(color = ipColor),
-                    maxLines = 1,
-                    overflow = TextOverflow.Ellipsis,
-                    modifier = Modifier.weight(1f, fill = false),
-                )
-                val countryCode = exitIp?.country?.takeIf { it.isNotBlank() }
-                if (countryCode != null) {
-                    Text(
-                        text = "/ ${countryCode.uppercase()}",
-                        style = TideText.EditorialAction.copy(color = TideColors.InkMuted),
-                    )
-                }
-                Icon(
-                    imageVector = Icons.Outlined.Refresh,
-                    contentDescription = "Probe Exit IP",
-                    tint = if (probingIp) TideColors.Accent else TideColors.InkMuted,
-                    modifier = Modifier.size(16.dp),
-                )
-            }
-
-            // Quiet Editorial Caption Line
-            val caption = buildString {
-                if (exitIp != null) {
-                    val loc = listOf(exitIp.country, exitIp.region, exitIp.city)
-                        .filter { it.isNotBlank() }
-                        .distinct()
-                        .joinToString(" · ")
-                    if (loc.isNotBlank()) append(loc)
-                    if (exitIp.org.isNotBlank()) {
-                        if (isNotEmpty()) append(" — ")
-                        append(exitIp.org)
-                    }
-                    exitIp.latencyMs?.let {
-                        if (isNotEmpty()) append(" · ")
-                        append("${it}ms")
-                    }
-                    if (!exitIp.viaTunnel) {
-                        if (isNotEmpty()) append(" · ")
-                        append("本机直连")
-                    }
-                } else {
-                    append(if (isRunning) "点击上方探测当前出口节点信息" else "本机直连网络 · 点击上方探测 IP")
-                }
-            }
-            Text(
-                text = caption,
-                style = TideText.BodyMuted,
-                maxLines = 2,
-                overflow = TextOverflow.Ellipsis,
-            )
-
-            if (isFaulted && !snapshot.lastError.isNullOrBlank()) {
-                Text(
-                    text = snapshot.lastError,
-                    style = TideText.Caption.copy(color = TideColors.Danger),
-                    maxLines = 2,
-                    overflow = TextOverflow.Ellipsis,
-                )
-            }
-        }
-
-        // Minimal Hairline Editorial Engage Bar (No Heavy Box, No Glow)
-        Column {
-            val ruleColor = when {
-                isRunning -> TideColors.BrandSignalRule
-                isFaulted -> TideColors.Danger.copy(alpha = 0.55f)
-                else -> TideColors.Rule
-            }
-            val bgTint = if (isRunning) TideColors.BrandSignal.copy(alpha = 0.04f) else Color.Transparent
-
-            Row(
-                modifier = Modifier
-                    .fillMaxWidth()
-                    .defaultMinSize(minHeight = 52.dp)
-                    .background(bgTint)
+                    .weight(1f)
+                    .height(40.dp)
+                    .background(if (selected) TideColors.SurfaceAlt else Color.Transparent)
                     .drawBehind {
-                        val stroke = 1.dp.toPx()
-                        drawLine(ruleColor, Offset(0f, stroke / 2f), Offset(size.width, stroke / 2f), stroke)
-                        drawLine(
-                            ruleColor,
-                            Offset(0f, size.height - stroke / 2f),
-                            Offset(size.width, size.height - stroke / 2f),
-                            stroke,
-                        )
-                    }
-                    .clickable(enabled = !isStarting) {
-                        when {
-                            isRunning || isFaulted -> onDisengage()
-                            else -> onEngage()
+                        if (selected) {
+                            val stroke = 1.5.dp.toPx()
+                            drawLine(
+                                color = TideColors.BrandSignal,
+                                start = Offset(size.width * 0.2f, size.height - stroke / 2f),
+                                end = Offset(size.width * 0.8f, size.height - stroke / 2f),
+                                strokeWidth = stroke,
+                            )
                         }
                     }
-                    .padding(horizontal = 2.dp, vertical = 14.dp),
-                verticalAlignment = Alignment.CenterVertically,
-                horizontalArrangement = Arrangement.spacedBy(14.dp),
+                    .clickable { onSelect(mode) },
+                contentAlignment = Alignment.Center,
             ) {
                 Text(
-                    text = when {
-                        isStarting -> "TRANSITIONING"
-                        isRunning -> "DISENGAGE TUNNEL"
-                        isFaulted -> "RESET ENGINE"
-                        else -> "ENGAGE TUNNEL"
-                    },
-                    style = TideText.EditorialAction.copy(
-                        fontWeight = FontWeight.Medium,
-                        color = if (isFaulted) TideColors.Danger else TideColors.Ink,
+                    text = label,
+                    style = TideText.Body.copy(
+                        fontSize = 13.sp,
+                        fontWeight = if (selected) FontWeight.Medium else FontWeight.Normal,
+                        color = if (selected) TideColors.Ink else TideColors.InkMuted,
                     ),
                 )
-                Box(
-                    modifier = Modifier
-                        .weight(1f)
-                        .height(1.dp)
-                        .background(TideColors.Rule),
-                )
-                Row(
-                    verticalAlignment = Alignment.CenterVertically,
-                    horizontalArrangement = Arrangement.spacedBy(8.dp),
-                ) {
-                    Text(
-                        text = when {
-                            isStarting -> "WAIT"
-                            isRunning -> "ON"
-                            isFaulted -> "ERR"
-                            else -> "OFF"
-                        },
-                        style = TideText.EditorialAction.copy(
-                            color = when {
-                                isRunning -> TideColors.Ink
-                                isFaulted -> TideColors.Danger
-                                else -> TideColors.InkMuted
-                            },
-                        ),
-                    )
-                    TideSignalDot(
-                        color = when {
-                            isStarting -> TideColors.Warning
-                            isRunning -> TideColors.BrandSignal
-                            isFaulted -> TideColors.Danger
-                            else -> TideColors.InkMuted
-                        },
-                        size = 8.dp,
-                        hollow = !isRunning && !isStarting && !isFaulted,
-                        pulsing = isStarting,
-                    )
-                }
             }
-
-            if (isStandby) {
-                Row(
-                    modifier = Modifier
-                        .fillMaxWidth()
-                        .padding(top = 8.dp),
-                    verticalAlignment = Alignment.CenterVertically,
-                    horizontalArrangement = Arrangement.SpaceBetween,
-                ) {
-                    Text(
-                        text = "待机内核已就绪（支持离线测速）",
-                        style = TideText.Caption.copy(color = TideColors.Success),
-                    )
-                    TideEditorialTrigger(
-                        text = "EXIT STANDBY",
-                        onClick = onDisengage,
-                        enabled = !isStarting,
-                    )
-                }
-            }
-        }
-
-        // Frameless Single-Stroke Tidal Curve in Negative Space
-        Column(verticalArrangement = Arrangement.spacedBy(8.dp)) {
-            val peakRate = maxOf(
-                traffic.downHistory.maxOrNull() ?: 0L,
-                traffic.upHistory.maxOrNull() ?: 0L,
-                1024L,
-            )
-            Row(
-                modifier = Modifier.fillMaxWidth(),
-                verticalAlignment = Alignment.Bottom,
-                horizontalArrangement = Arrangement.SpaceBetween,
-            ) {
-                Row(
-                    verticalAlignment = Alignment.Bottom,
-                    horizontalArrangement = Arrangement.spacedBy(16.dp),
-                ) {
-                    Row(verticalAlignment = Alignment.CenterVertically) {
-                        Text(
-                            text = "↓ ",
-                            style = TideText.Caption.copy(color = TideColors.Accent),
-                        )
-                        Text(
-                            text = TideFormat.rate(traffic.current.down),
-                            style = TideText.Mono.copy(
-                                fontWeight = FontWeight.Medium,
-                                color = TideColors.Ink,
-                            ),
-                        )
-                    }
-                    Row(verticalAlignment = Alignment.CenterVertically) {
-                        Text(
-                            text = "↑ ",
-                            style = TideText.Caption.copy(color = TideColors.InkMuted),
-                        )
-                        Text(
-                            text = TideFormat.rate(traffic.current.up),
-                            style = TideText.Mono.copy(color = TideColors.InkSecondary),
-                        )
-                    }
-                }
-                Text(
-                    text = if (isRunning) "PEAK ${TideFormat.rate(peakRate)}" else "TIDE IDLE",
-                    style = TideText.Eyebrow,
-                )
-            }
-
-            EditorialTideLineCanvas(
-                downHistory = traffic.downHistory,
-                upHistory = traffic.upHistory,
-                isRunning = isRunning,
-                modifier = Modifier
-                    .fillMaxWidth()
-                    .height(54.dp),
-            )
         }
     }
 }
 
 @Composable
-private fun EditorialTideLineCanvas(
+private fun FooterAnchorCell(
+    label: String,
+    value: String,
+    onClick: () -> Unit,
+    modifier: Modifier = Modifier,
+) {
+    Column(
+        modifier = modifier
+            .drawBehind {
+                val stroke = 1.dp.toPx()
+                drawLine(
+                    color = TideColors.Rule,
+                    start = Offset(0f, size.height - stroke / 2f),
+                    end = Offset(size.width, size.height - stroke / 2f),
+                    strokeWidth = stroke,
+                )
+            }
+            .clickable(onClick = onClick)
+            .padding(vertical = 8.dp),
+        verticalArrangement = Arrangement.spacedBy(3.dp),
+    ) {
+        Row(
+            modifier = Modifier.fillMaxWidth(),
+            horizontalArrangement = Arrangement.SpaceBetween,
+            verticalAlignment = Alignment.CenterVertically,
+        ) {
+            Text(text = label, style = TideText.Caption)
+            Icon(
+                imageVector = Icons.Outlined.NorthEast,
+                contentDescription = null,
+                tint = TideColors.InkMuted,
+                modifier = Modifier.size(11.dp),
+            )
+        }
+        Text(
+            text = value,
+            style = TideText.Mono.copy(color = TideColors.Ink),
+            maxLines = 1,
+            overflow = TextOverflow.Ellipsis,
+        )
+    }
+}
+
+@Composable
+private fun QuietTideWaveform(
     downHistory: List<Long>,
     upHistory: List<Long>,
     isRunning: Boolean,
@@ -491,12 +491,11 @@ private fun EditorialTideLineCanvas(
     Canvas(modifier = modifier) {
         val w = size.width
         val h = size.height
-        val padTop = 6.dp.toPx()
-        val padBottom = 4.dp.toPx()
+        val padTop = 4.dp.toPx()
+        val padBottom = 3.dp.toPx()
         val baseY = h - padBottom
         val usableH = (h - padTop - padBottom).coerceAtLeast(1f)
 
-        // Single bottom baseline only (frameless)
         drawLine(
             color = TideColors.Rule,
             start = Offset(0f, baseY),
@@ -539,181 +538,135 @@ private fun EditorialTideLineCanvas(
 
         drawPath(
             path = buildSmoothPath(upPts),
-            color = if (isRunning) TideColors.InkSecondary.copy(alpha = 0.42f) else TideColors.Rule,
+            color = if (isRunning) TideColors.InkSecondary.copy(alpha = 0.35f) else TideColors.Rule,
             style = Stroke(
                 width = 1.dp.toPx(),
                 cap = StrokeCap.Round,
                 join = StrokeJoin.Round,
-                pathEffect = PathEffect.dashPathEffect(floatArrayOf(6f, 10f), 0f),
+                pathEffect = PathEffect.dashPathEffect(floatArrayOf(5f, 9f), 0f),
             ),
         )
 
         drawPath(
             path = buildSmoothPath(downPts),
-            color = if (isRunning) TideColors.Accent else TideColors.InkMuted.copy(alpha = 0.35f),
+            color = if (isRunning) TideColors.Accent else TideColors.InkMuted.copy(alpha = 0.28f),
             style = Stroke(
-                width = 1.5.dp.toPx(),
+                width = 1.4.dp.toPx(),
                 cap = StrokeCap.Round,
                 join = StrokeJoin.Round,
             ),
         )
 
         if (isRunning && downPts.isNotEmpty()) {
-            val last = downPts.last()
             drawCircle(
                 color = TideColors.Accent,
-                radius = 2.6.dp.toPx(),
-                center = last,
+                radius = 2.4.dp.toPx(),
+                center = downPts.last(),
             )
         }
     }
 }
 
 @Composable
-private fun EditorialSpecifications(
-    snapshot: TideSnapshot,
+private fun DiagnosticsSheetContent(
+    exitIp: ExitIpInfo?,
+    services: List<ServiceProbeItem>,
     traffic: TrafficState,
-    primaryGroup: ProxyGroupInfo?,
-    isRunning: Boolean,
-    onOpenProxies: () -> Unit,
-    onOpenProfiles: () -> Unit,
-    onOpenConfigs: () -> Unit,
+    snapshot: TideSnapshot,
+    probingIp: Boolean,
+    probingServices: Boolean,
+    onProbeIp: () -> Unit,
+    onProbeServices: () -> Unit,
 ) {
-    val activeProfileName = snapshot.profiles.firstOrNull { it.id == snapshot.activeProfileId }?.name
-    val enabledPoolCount = snapshot.profiles.count { it.poolEnabled }
-
-    val routeText = when {
-        primaryGroup != null && primaryGroup.now.isNotBlank() -> "${primaryGroup.name} → ${primaryGroup.now}"
-        isRunning -> "已连接"
-        else -> "未连接"
-    }
-
-    val subText = when {
-        snapshot.poolMode -> if (enabledPoolCount > 0) "聚合池 · $enabledPoolCount 条订阅" else "聚合池 · 未启用"
-        activeProfileName != null -> activeProfileName
-        else -> "未配置"
-    }
-
-    val geoText = when {
-        snapshot.geo.mmdbPresent && snapshot.geo.geositePresent -> "MMDB · GeoSite Ready"
-        !snapshot.geo.mmdbPresent -> "缺 MMDB"
-        else -> "缺 GeoSite"
-    }
-
     Column(
         modifier = Modifier
             .fillMaxWidth()
-            .padding(vertical = 20.dp),
+            .padding(horizontal = 20.dp)
+            .padding(bottom = 28.dp),
+        verticalArrangement = Arrangement.spacedBy(16.dp),
     ) {
-        TideEditorialSectionHeader(eyebrow = "SPECIFICATIONS · 运行参数")
-        Spacer(Modifier.height(12.dp))
-        TideHairline()
-
-        SpecRow(
-            label = "ROUTE",
-            value = routeText,
-            valueColor = if (isRunning) TideColors.Ink else TideColors.InkSecondary,
-            onClick = onOpenProxies,
-        )
-        TideHairline()
-        SpecRow(
-            label = "TRAFFIC",
-            value = "↓ ${TideFormat.bytes(traffic.current.downTotal)} · ↑ ${TideFormat.bytes(traffic.current.upTotal)}",
-        )
-        TideHairline()
-        SpecRow(
-            label = "SUBSCRIPTION",
-            value = subText,
-            valueColor = TideColors.Ink,
-            onClick = onOpenProfiles,
-        )
-        TideHairline()
-        SpecRow(
-            label = "ROUTING ASSETS",
-            value = if (snapshot.geo.pendingRestart) "$geoText (待重启)" else geoText,
-            valueColor = if (snapshot.geo.mmdbPresent && snapshot.geo.geositePresent) {
-                TideColors.InkSecondary
-            } else {
-                TideColors.Warning
-            },
-            onClick = onOpenConfigs,
-        )
-    }
-}
-
-@Composable
-private fun SpecRow(
-    label: String,
-    value: String,
-    valueColor: Color = TideColors.InkSecondary,
-    onClick: (() -> Unit)? = null,
-) {
-    Row(
-        modifier = Modifier
-            .fillMaxWidth()
-            .defaultMinSize(minHeight = 44.dp)
-            .then(if (onClick != null) Modifier.clickable(onClick = onClick) else Modifier)
-            .padding(vertical = 11.dp),
-        verticalAlignment = Alignment.CenterVertically,
-        horizontalArrangement = Arrangement.SpaceBetween,
-    ) {
-        Text(
-            text = label,
-            style = TideText.SpecKey,
-        )
-        Spacer(Modifier.width(16.dp))
+        // Exit IP Block
         Row(
+            modifier = Modifier.fillMaxWidth(),
+            horizontalArrangement = Arrangement.SpaceBetween,
             verticalAlignment = Alignment.CenterVertically,
-            horizontalArrangement = Arrangement.spacedBy(4.dp),
-            modifier = Modifier.weight(1f, fill = false),
         ) {
+            Text(text = "出口网络", style = TideText.Title)
+            TideEditorialTrigger(
+                text = if (probingIp) "探测中…" else "刷新 IP",
+                onClick = onProbeIp,
+                enabled = !probingIp,
+            )
+        }
+
+        Column(verticalArrangement = Arrangement.spacedBy(4.dp)) {
+            val ipText = exitIp?.ip?.ifBlank { null } ?: if (probingIp) "探测中…" else "—"
             Text(
-                text = value,
-                style = TideText.SpecValue.copy(color = valueColor),
+                text = ipText,
+                style = if (ipText.length > 16) TideText.IpDisplayCompact else TideText.IpDisplay,
                 maxLines = 1,
                 overflow = TextOverflow.Ellipsis,
             )
-            if (onClick != null) {
-                Icon(
-                    imageVector = Icons.Outlined.NorthEast,
-                    contentDescription = null,
-                    tint = TideColors.InkMuted,
-                    modifier = Modifier.size(12.dp),
-                )
+            if (exitIp != null) {
+                val meta = listOfNotNull(
+                    listOf(exitIp.country, exitIp.region, exitIp.city)
+                        .filter { it.isNotBlank() }
+                        .distinct()
+                        .joinToString(" · ")
+                        .takeIf { it.isNotBlank() },
+                    exitIp.org.takeIf { it.isNotBlank() },
+                    exitIp.latencyMs?.let { "${it}ms" },
+                    if (exitIp.viaTunnel) "代理出口" else "本机直连",
+                ).joinToString("  ·  ")
+                if (meta.isNotBlank()) {
+                    Text(text = meta, style = TideText.BodyMuted)
+                }
             }
         }
-    }
-}
 
-@Composable
-private fun EditorialServiceIndex(
-    services: List<ServiceProbeItem>,
-    probing: Boolean,
-    disabled: Boolean,
-    onProbe: () -> Unit,
-) {
-    Column(
-        modifier = Modifier
-            .fillMaxWidth()
-            .padding(top = 20.dp, bottom = 12.dp),
-        verticalArrangement = Arrangement.spacedBy(12.dp),
-    ) {
-        TideEditorialSectionHeader(
-            eyebrow = "INDEX · SERVICE CONNECTIVITY",
-            trailing = {
-                TideEditorialTrigger(
-                    text = if (probing) "PROBING" else "PROBE ALL",
-                    onClick = onProbe,
-                    enabled = !disabled && !probing,
-                )
-            },
-        )
+        TideHairline()
+
+        // Session Totals & Geo Summary
+        Row(
+            modifier = Modifier.fillMaxWidth(),
+            horizontalArrangement = Arrangement.SpaceBetween,
+        ) {
+            Text(
+                text = "本次流量  ↓ ${TideFormat.bytes(traffic.current.downTotal)}  ↑ ${TideFormat.bytes(traffic.current.upTotal)}",
+                style = TideText.Caption,
+            )
+            Text(
+                text = if (snapshot.geo.mmdbPresent && snapshot.geo.geositePresent) "Geo 就绪" else "Geo 缺失",
+                style = TideText.Caption.copy(
+                    color = if (snapshot.geo.mmdbPresent && snapshot.geo.geositePresent) {
+                        TideColors.InkSecondary
+                    } else {
+                        TideColors.Warning
+                    },
+                ),
+            )
+        }
+
+        TideHairline()
+
+        // Service Connectivity
+        Row(
+            modifier = Modifier.fillMaxWidth(),
+            horizontalArrangement = Arrangement.SpaceBetween,
+            verticalAlignment = Alignment.CenterVertically,
+        ) {
+            Text(text = "常用服务连通性", style = TideText.Title)
+            TideEditorialTrigger(
+                text = if (probingServices) "探测中…" else "全部探测",
+                onClick = onProbeServices,
+                enabled = !probingServices,
+            )
+        }
 
         if (services.isEmpty()) {
             Text(
-                text = if (probing) "正在探测常用服务连通性…" else "点击右上角 PROBE ALL 探测常用服务连通性",
+                text = if (probingServices) "正在探测…" else "点击右上角开始探测",
                 style = TideText.Caption,
-                modifier = Modifier.padding(vertical = 6.dp),
             )
         } else {
             val rows = services.chunked(2)
@@ -724,10 +677,7 @@ private fun EditorialServiceIndex(
                         horizontalArrangement = Arrangement.spacedBy(20.dp),
                     ) {
                         pair.forEach { item ->
-                            ServiceIndexCell(
-                                item = item,
-                                modifier = Modifier.weight(1f),
-                            )
+                            ServiceSheetCell(item = item, modifier = Modifier.weight(1f))
                         }
                         if (pair.size == 1) {
                             Spacer(Modifier.weight(1f))
@@ -740,26 +690,18 @@ private fun EditorialServiceIndex(
 }
 
 @Composable
-private fun ServiceIndexCell(
+private fun ServiceSheetCell(
     item: ServiceProbeItem,
     modifier: Modifier = Modifier,
 ) {
     val isRestricted = !item.ok && (item.status == "originals-only" || item.status == "restricted")
     val isUnreachable = !item.ok && !isRestricted
-
-    val nameColor = if (isUnreachable) TideColors.InkMuted else TideColors.InkSecondary
-    val valueColor = when {
-        item.ok -> TideColors.Ink
-        isRestricted -> TideColors.Warning
-        else -> TideColors.InkMuted
-    }
     val valueText = when {
         item.ok && item.latencyMs != null -> "${item.latencyMs}ms"
         item.ok -> "可用"
         isRestricted -> "受限"
         else -> "不可达"
     }
-
     Row(
         modifier = modifier
             .drawBehind {
@@ -771,14 +713,14 @@ private fun ServiceIndexCell(
                     strokeWidth = stroke,
                 )
             }
-            .padding(vertical = 9.dp),
+            .padding(vertical = 8.dp),
         verticalAlignment = Alignment.CenterVertically,
         horizontalArrangement = Arrangement.SpaceBetween,
     ) {
         Text(
             text = item.name,
             style = TideText.Mono.copy(
-                color = nameColor,
+                color = if (isUnreachable) TideColors.InkMuted else TideColors.InkSecondary,
                 textDecoration = if (isUnreachable) TextDecoration.LineThrough else TextDecoration.None,
             ),
             maxLines = 1,
@@ -788,8 +730,13 @@ private fun ServiceIndexCell(
         Spacer(Modifier.width(8.dp))
         Text(
             text = valueText,
-            style = TideText.Caption.copy(color = valueColor),
-            maxLines = 1,
+            style = TideText.Caption.copy(
+                color = when {
+                    item.ok -> TideColors.Ink
+                    isRestricted -> TideColors.Warning
+                    else -> TideColors.InkMuted
+                },
+            ),
         )
     }
 }

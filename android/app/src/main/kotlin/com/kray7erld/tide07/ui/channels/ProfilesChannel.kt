@@ -3,6 +3,7 @@ package com.kray7erld.tide07.ui.channels
 import android.content.ClipboardManager
 import android.content.Context
 import androidx.compose.foundation.background
+import androidx.compose.foundation.border
 import androidx.compose.foundation.clickable
 import androidx.compose.foundation.layout.Arrangement
 import androidx.compose.foundation.layout.Box
@@ -16,11 +17,14 @@ import androidx.compose.foundation.layout.height
 import androidx.compose.foundation.layout.padding
 import androidx.compose.foundation.layout.size
 import androidx.compose.foundation.lazy.LazyColumn
-import androidx.compose.foundation.lazy.itemsIndexed
+import androidx.compose.foundation.lazy.items
 import androidx.compose.material.icons.Icons
-import androidx.compose.material.icons.outlined.DeleteOutline
-import androidx.compose.material.icons.outlined.Refresh
+import androidx.compose.material.icons.outlined.Add
+import androidx.compose.material.icons.outlined.MoreHoriz
+import androidx.compose.material.icons.outlined.QrCodeScanner
 import androidx.compose.material3.AlertDialog
+import androidx.compose.material3.DropdownMenu
+import androidx.compose.material3.DropdownMenuItem
 import androidx.compose.material3.Icon
 import androidx.compose.material3.Text
 import androidx.compose.runtime.Composable
@@ -31,6 +35,7 @@ import androidx.compose.runtime.setValue
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.draw.alpha
+import androidx.compose.ui.draw.clip
 import androidx.compose.ui.draw.drawBehind
 import androidx.compose.ui.geometry.Offset
 import androidx.compose.ui.platform.LocalContext
@@ -47,14 +52,10 @@ import com.kray7erld.tide07.ui.theme.TideColors
 import com.kray7erld.tide07.ui.theme.TideEditorialTrigger
 import com.kray7erld.tide07.ui.theme.TideEmptyState
 import com.kray7erld.tide07.ui.theme.TideHairline
-import com.kray7erld.tide07.ui.theme.TidePageHeader
 import com.kray7erld.tide07.ui.theme.TideRadii
 import com.kray7erld.tide07.ui.theme.TideSignalDot
 import com.kray7erld.tide07.ui.theme.TideText
 import com.kray7erld.tide07.ui.theme.TideUnderlineSearchField
-import java.text.SimpleDateFormat
-import java.util.Date
-import java.util.Locale
 import kotlin.math.ceil
 
 @Composable
@@ -76,45 +77,63 @@ fun ProfilesChannel(
             .fillMaxSize()
             .background(TideColors.Bg),
     ) {
-        // Editorial Header + Frameless Right Triggers (POOL / QR / + ADD)
-        Column(
+        // Single-Row Compact Toolbar (Pool Toggle + QR / Add Icons)
+        Row(
             modifier = Modifier
                 .fillMaxWidth()
-                .padding(horizontal = 18.dp)
-                .padding(top = 18.dp),
+                .height(48.dp)
+                .padding(horizontal = 16.dp),
+            verticalAlignment = Alignment.CenterVertically,
+            horizontalArrangement = Arrangement.SpaceBetween,
         ) {
-            TidePageHeader(
-                eyebrow = "03 · PROFILES",
-                title = "订阅配置",
-                trailing = {
-                    Row(
-                        verticalAlignment = Alignment.CenterVertically,
-                        horizontalArrangement = Arrangement.spacedBy(14.dp),
-                    ) {
-                        TideEditorialTrigger(
-                            text = "POOL",
-                            onClick = { viewModel.setPoolMode(!snapshot.poolMode) },
-                            enabled = snapshot.profiles.isNotEmpty(),
-                            active = snapshot.poolMode,
-                            underlined = false,
-                        )
-                        TideEditorialTrigger(
-                            text = "QR",
-                            onClick = {
-                                onRequestScanQr { scanned ->
-                                    urlInput = scanned.take(4096)
-                                    showImportDialog = true
-                                }
-                            },
-                        )
-                        TideEditorialTrigger(
-                            text = "+ ADD",
-                            onClick = { showImportDialog = true },
-                        )
-                    }
-                },
+            TideEditorialTrigger(
+                text = if (snapshot.poolMode) "聚合模式 · 开" else "单订阅模式",
+                onClick = { viewModel.setPoolMode(!snapshot.poolMode) },
+                enabled = snapshot.profiles.isNotEmpty(),
+                active = snapshot.poolMode,
+                underlined = false,
             )
+
+            Row(
+                verticalAlignment = Alignment.CenterVertically,
+                horizontalArrangement = Arrangement.spacedBy(4.dp),
+            ) {
+                Box(
+                    modifier = Modifier
+                        .size(36.dp)
+                        .clip(TideRadii.Control)
+                        .clickable {
+                            onRequestScanQr { scanned ->
+                                urlInput = scanned.take(4096)
+                                showImportDialog = true
+                            }
+                        },
+                    contentAlignment = Alignment.Center,
+                ) {
+                    Icon(
+                        imageVector = Icons.Outlined.QrCodeScanner,
+                        contentDescription = "扫码导入",
+                        tint = TideColors.InkSecondary,
+                        modifier = Modifier.size(19.dp),
+                    )
+                }
+                Box(
+                    modifier = Modifier
+                        .size(36.dp)
+                        .clip(TideRadii.Control)
+                        .clickable { showImportDialog = true },
+                    contentAlignment = Alignment.Center,
+                ) {
+                    Icon(
+                        imageVector = Icons.Outlined.Add,
+                        contentDescription = "添加订阅",
+                        tint = TideColors.Ink,
+                        modifier = Modifier.size(21.dp),
+                    )
+                }
+            }
         }
+        TideHairline()
 
         if (snapshot.profiles.isEmpty()) {
             Box(
@@ -125,16 +144,16 @@ fun ProfilesChannel(
             ) {
                 Column(horizontalAlignment = Alignment.CenterHorizontally) {
                     TideEmptyState(
-                        title = "暂无已保存订阅",
-                        subtitle = "添加 Clash YAML 订阅链接后，密钥将通过 Android Keystore 加密存储",
+                        title = "暂无订阅",
+                        subtitle = "点击右上角 + 或扫码添加订阅",
                     )
                     Row(horizontalArrangement = Arrangement.spacedBy(18.dp)) {
                         TideEditorialTrigger(
-                            text = "+ IMPORT URL",
+                            text = "导入链接",
                             onClick = { showImportDialog = true },
                         )
                         TideEditorialTrigger(
-                            text = "SCAN QR",
+                            text = "扫码导入",
                             onClick = {
                                 onRequestScanQr { scanned ->
                                     urlInput = scanned.take(4096)
@@ -148,13 +167,12 @@ fun ProfilesChannel(
         } else {
             LazyColumn(
                 modifier = Modifier.fillMaxSize(),
-                contentPadding = PaddingValues(horizontal = 18.dp, vertical = 4.dp),
+                contentPadding = PaddingValues(horizontal = 16.dp, vertical = 4.dp),
             ) {
-                itemsIndexed(snapshot.profiles, key = { _, item -> item.id }) { index, profile ->
+                items(snapshot.profiles, key = { it.id }) { profile ->
                     val isActive = profile.id == snapshot.activeProfileId
                     val isRefreshing = busyAction == "refresh:${profile.id}"
-                    EditorialProfileRow(
-                        index = index,
+                    CompactProfileRow(
                         profile = profile,
                         isActive = isActive,
                         poolMode = snapshot.poolMode,
@@ -218,13 +236,13 @@ fun ProfilesChannel(
             title = { Text(text = "删除订阅", style = TideText.Title) },
             text = {
                 Text(
-                    text = "确认删除「${target.name}」及其 Keystore 加密链接？运行中删除最后一个有效订阅将被保护拦截。",
+                    text = "确认删除「${target.name}」？",
                     style = TideText.BodyMuted,
                 )
             },
             confirmButton = {
                 TideEditorialTrigger(
-                    text = "DELETE",
+                    text = "删除",
                     danger = true,
                     onClick = {
                         viewModel.deleteSubscription(target.id)
@@ -234,7 +252,7 @@ fun ProfilesChannel(
             },
             dismissButton = {
                 TideEditorialTrigger(
-                    text = "CANCEL",
+                    text = "取消",
                     underlined = false,
                     onClick = { pendingDelete = null },
                 )
@@ -244,8 +262,7 @@ fun ProfilesChannel(
 }
 
 @Composable
-private fun EditorialProfileRow(
-    index: Int,
+private fun CompactProfileRow(
     profile: ProfileSummary,
     isActive: Boolean,
     poolMode: Boolean,
@@ -256,12 +273,12 @@ private fun EditorialProfileRow(
 ) {
     val highlighted = if (poolMode) profile.poolEnabled else isActive
     val bottomRuleColor = if (!poolMode && isActive) TideColors.BrandSignal else TideColors.Rule
-    val idxLabel = String.format(Locale.US, "%02d", index + 1)
+    var menuOpen by remember { mutableStateOf(false) }
 
     Column(
         modifier = Modifier
             .fillMaxWidth()
-            .alpha(if (highlighted) 1f else 0.56f)
+            .alpha(if (highlighted) 1f else 0.52f)
             .drawBehind {
                 val stroke = 1.dp.toPx()
                 drawLine(
@@ -271,10 +288,11 @@ private fun EditorialProfileRow(
                     strokeWidth = stroke,
                 )
             }
-            .padding(vertical = 18.dp),
-        verticalArrangement = Arrangement.spacedBy(12.dp),
+            .clickable(enabled = !refreshing, onClick = onTogglePrimary)
+            .padding(vertical = 16.dp),
+        verticalArrangement = Arrangement.spacedBy(10.dp),
     ) {
-        // Top Meta Row + Lightweight Icon Actions
+        // Line 1: Signal Dot + Prominent Name + Overflow Menu
         Row(
             modifier = Modifier.fillMaxWidth(),
             verticalAlignment = Alignment.CenterVertically,
@@ -282,112 +300,104 @@ private fun EditorialProfileRow(
         ) {
             Row(
                 verticalAlignment = Alignment.CenterVertically,
-                horizontalArrangement = Arrangement.spacedBy(7.dp),
+                horizontalArrangement = Arrangement.spacedBy(10.dp),
                 modifier = Modifier.weight(1f),
             ) {
                 TideSignalDot(
                     color = if (highlighted) TideColors.BrandSignal else TideColors.InkMuted,
-                    size = 6.dp,
+                    size = 7.dp,
                     hollow = !highlighted,
                 )
-                Text(text = idxLabel, style = TideText.Eyebrow)
-                Text(text = "/", style = TideText.Caption.copy(color = TideColors.RuleStrong))
-                val updatedText = profile.updatedAt?.let { formatDateTimeShort(it) }
-                    ?: if (profile.hasUrl) "KEYSTORE" else "LOCAL"
                 Text(
-                    text = updatedText,
-                    style = TideText.Caption,
+                    text = profile.name,
+                    style = TideText.Title.copy(
+                        fontSize = 16.sp,
+                        fontWeight = if (highlighted) FontWeight.Medium else FontWeight.Normal,
+                    ),
                     maxLines = 1,
                     overflow = TextOverflow.Ellipsis,
                 )
-                if (!poolMode && isActive) {
-                    Text(text = "/", style = TideText.Caption.copy(color = TideColors.RuleStrong))
-                    Text(
-                        text = "ACTIVE",
-                        style = TideText.Caption.copy(
-                            color = TideColors.Ink,
-                            fontWeight = FontWeight.Medium,
-                        ),
-                    )
-                } else if (profile.proxyCount > 0) {
-                    Text(text = "·", style = TideText.Caption.copy(color = TideColors.RuleStrong))
-                    Text(
-                        text = "${profile.proxyCount} NODES",
-                        style = TideText.Caption,
-                        maxLines = 1,
-                    )
-                }
             }
 
-            Row(
-                verticalAlignment = Alignment.CenterVertically,
-                horizontalArrangement = Arrangement.spacedBy(4.dp),
-            ) {
-                if (profile.hasUrl) {
-                    Box(
-                        modifier = Modifier
-                            .size(34.dp)
-                            .clickable(enabled = !refreshing, onClick = onRefresh),
-                        contentAlignment = Alignment.Center,
-                    ) {
-                        Icon(
-                            imageVector = Icons.Outlined.Refresh,
-                            contentDescription = "Refresh",
-                            tint = if (refreshing) TideColors.Accent else TideColors.InkMuted,
-                            modifier = Modifier.size(16.dp),
-                        )
-                    }
-                }
+            Box {
                 Box(
                     modifier = Modifier
-                        .size(34.dp)
-                        .clickable(enabled = !refreshing, onClick = onDelete),
+                        .size(32.dp)
+                        .clip(TideRadii.Control)
+                        .clickable { menuOpen = true },
                     contentAlignment = Alignment.Center,
                 ) {
                     Icon(
-                        imageVector = Icons.Outlined.DeleteOutline,
-                        contentDescription = "Delete",
+                        imageVector = Icons.Outlined.MoreHoriz,
+                        contentDescription = "更多操作",
                         tint = TideColors.InkMuted,
-                        modifier = Modifier.size(16.dp),
+                        modifier = Modifier.size(18.dp),
+                    )
+                }
+                DropdownMenu(
+                    expanded = menuOpen,
+                    onDismissRequest = { menuOpen = false },
+                    modifier = Modifier
+                        .background(TideColors.Surface)
+                        .border(1.dp, TideColors.RuleStrong, TideRadii.Control),
+                ) {
+                    if (profile.hasUrl) {
+                        DropdownMenuItem(
+                            text = {
+                                Text(
+                                    text = if (refreshing) "刷新中…" else "刷新订阅",
+                                    style = TideText.Body,
+                                )
+                            },
+                            enabled = !refreshing,
+                            onClick = {
+                                menuOpen = false
+                                onRefresh()
+                            },
+                        )
+                    }
+                    DropdownMenuItem(
+                        text = {
+                            Text(
+                                text = "删除订阅",
+                                style = TideText.Body.copy(color = TideColors.Danger),
+                            )
+                        },
+                        enabled = !refreshing,
+                        onClick = {
+                            menuOpen = false
+                            onDelete()
+                        },
                     )
                 }
             }
         }
 
-        // Clickable Title + Quota Body
-        Column(
-            modifier = Modifier
-                .fillMaxWidth()
-                .clickable(enabled = !refreshing, onClick = onTogglePrimary),
-            verticalArrangement = Arrangement.spacedBy(10.dp),
-        ) {
-            Text(
-                text = profile.name,
-                style = TideText.PageTitle.copy(fontSize = 18.sp),
-                maxLines = 1,
-                overflow = TextOverflow.Ellipsis,
-            )
-
-            val info = profile.userInfo
-            if (info != null && (info.total > 0L || info.used > 0L)) {
-                EditorialQuotaStrip(info = info)
-            } else {
-                Text(
-                    text = when {
-                        poolMode && profile.poolEnabled -> "已纳入聚合节点池 · 点击暂停"
-                        poolMode -> "已暂停 · 点击重新纳入聚合池"
-                        isActive -> "当前活跃订阅"
-                        else -> "点击切换为此订阅"
+        // Line 2: Clean Quota Bar & Two Numbers (or minimal status)
+        val info = profile.userInfo
+        if (info != null && (info.total > 0L || info.used > 0L)) {
+            CompactQuotaStrip(info = info)
+        } else {
+            val subtitle = buildString {
+                if (profile.proxyCount > 0) append("${profile.proxyCount} 节点")
+                if (isNotEmpty()) append(" · ")
+                append(
+                    when {
+                        refreshing -> "刷新中…"
+                        poolMode && profile.poolEnabled -> "已启用"
+                        poolMode -> "已暂停"
+                        isActive -> "使用中"
+                        else -> "点击切换"
                     },
-                    style = TideText.Caption,
                 )
             }
+            Text(text = subtitle, style = TideText.Caption)
         }
     }
 }
 
 @Composable
-private fun EditorialQuotaStrip(info: SubscriptionUserInfo) {
+private fun CompactQuotaStrip(info: SubscriptionUserInfo) {
     val hasTotal = info.total > 0L
     val pct = if (hasTotal) ((info.used.toDouble() / info.total.toDouble()) * 100.0).toInt().coerceIn(0, 100) else 0
     val barColor = when {
@@ -402,7 +412,7 @@ private fun EditorialQuotaStrip(info: SubscriptionUserInfo) {
             Box(
                 modifier = Modifier
                     .fillMaxWidth()
-                    .height(1.5.dp)
+                    .height(2.dp)
                     .background(TideColors.Rule),
             ) {
                 Box(
@@ -420,7 +430,7 @@ private fun EditorialQuotaStrip(info: SubscriptionUserInfo) {
         ) {
             Text(
                 text = if (hasTotal) {
-                    "${TideFormat.bytes(info.used)} / ${TideFormat.bytes(info.total)} · $pct%"
+                    "${TideFormat.bytes(info.used)} / ${TideFormat.bytes(info.total)}"
                 } else {
                     "已用 ${TideFormat.bytes(info.used)}"
                 },
@@ -456,22 +466,13 @@ private fun ImportSubscriptionDialog(
         onDismissRequest = { if (!importing) onDismiss() },
         containerColor = TideColors.Bg,
         shape = TideRadii.Modal,
-        title = {
-            Column(verticalArrangement = Arrangement.spacedBy(4.dp)) {
-                Text(text = "ADD PROFILE", style = TideText.Eyebrow)
-                Text(text = "导入订阅", style = TideText.Title)
-            }
-        },
+        title = { Text(text = "导入订阅", style = TideText.Title) },
         text = {
             Column(verticalArrangement = Arrangement.spacedBy(12.dp)) {
-                Text(
-                    text = "粘贴 Clash YAML 订阅链接（自动识别名称，聚合模式下立即汇入节点池）",
-                    style = TideText.BodyMuted,
-                )
                 TideUnderlineSearchField(
                     value = url,
                     onValueChange = onUrlChange,
-                    placeholder = "https://example.com/subscribe?token=...",
+                    placeholder = "https://...",
                 )
                 Row(
                     modifier = Modifier.fillMaxWidth(),
@@ -488,17 +489,16 @@ private fun ImportSubscriptionDialog(
                         enabled = !importing,
                     )
                 }
-                TideHairline()
                 TideUnderlineSearchField(
                     value = name,
                     onValueChange = onNameChange,
-                    placeholder = "自定义名称（可选，留空自动识别）",
+                    placeholder = "名称（可选）",
                 )
             }
         },
         confirmButton = {
             TideEditorialTrigger(
-                text = if (importing) "校验中…" else "验证并添加",
+                text = if (importing) "校验中…" else "添加",
                 enabled = !importing && url.isNotBlank(),
                 active = !importing && url.isNotBlank(),
                 onClick = onConfirm,
@@ -515,19 +515,13 @@ private fun ImportSubscriptionDialog(
     )
 }
 
-private fun formatDateTimeShort(unix: Long): String {
-    val millis = if (unix > 1_000_000_000_000L) unix else unix * 1000L
-    return SimpleDateFormat("yyyy-MM-dd HH:mm", Locale.US).format(Date(millis))
-}
-
-// Returns (label, severity: 0=normal, 1=soon, 2=expired)
 private fun formatExpireLabel(expireSec: Long?): Pair<String, Int> {
     if (expireSec == null || expireSec <= 0L) return "无限期" to 0
     val expireMs = if (expireSec > 1_000_000_000_000L) expireSec else expireSec * 1000L
     val diffDays = ceil((expireMs - System.currentTimeMillis()) / 86_400_000.0).toInt()
     return when {
         diffDays <= 0 -> "已到期" to 2
-        diffDays <= 7 -> "剩余 $diffDays 天" to 1
-        else -> "剩余 $diffDays 天" to 0
+        diffDays <= 7 -> "余 $diffDays 天" to 1
+        else -> "余 $diffDays 天" to 0
     }
 }
