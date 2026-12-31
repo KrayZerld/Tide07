@@ -6,7 +6,7 @@ interface ITideControlService {
     String getSnapshotJson();
     String dispatchCommand(String commandJson);
     String startStandby();
-    String startVpn(@nullable String tunPlanJson);
+    String startVpn(String tunPlanJson);
     String stopVpn();
     void registerCallback(ITideControlCallback callback);
     void unregisterCallback(ITideControlCallback callback);

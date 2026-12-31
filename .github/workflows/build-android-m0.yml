@@ -1,4 +1,4 @@
-name: Build Android M0 Probe
+name: Build Android Debug APK (M3)
 
 on:
   workflow_dispatch:
@@ -25,7 +25,7 @@ env:
 
 jobs:
   build-m0-apk:
-    name: Build M0 Probe APK (arm64-v8a)
+    name: Build Android Debug APK (arm64-v8a)
     runs-on: ubuntu-latest
     timeout-minutes: 45
     steps:
@@ -146,10 +146,10 @@ jobs:
         with:
           gradle-version: "8.10.2"
 
-      - name: Assemble Android M0 Debug APK
+      - name: Run Android unit tests and assemble Debug APK
         working-directory: android
         run: |
-          gradle :app:assembleDebug --no-daemon --stacktrace
+          gradle :app:testDebugUnitTest :app:assembleDebug --no-daemon --stacktrace
 
       - name: Verify APK 16 KB zipalign and package artifact
         run: |
@@ -164,18 +164,18 @@ jobs:
           "$zipalign_bin" -c -P 16 -v 4 "$apk" > /dev/null
           echo "[OK] APK passed 16 KB zipalign verification"
 
-          mkdir -p out-m0-apk
-          cp "$apk" out-m0-apk/tide07-m0-probe-arm64-debug.apk
+          mkdir -p out-android-apk
+          cp "$apk" out-android-apk/tide07-m3-arm64-debug.apk
           (
-            cd out-m0-apk
-            sha256sum tide07-m0-probe-arm64-debug.apk > SHA256SUMS.txt
+            cd out-android-apk
+            sha256sum tide07-m3-arm64-debug.apk > SHA256SUMS.txt
           )
-          cat out-m0-apk/SHA256SUMS.txt
+          cat out-android-apk/SHA256SUMS.txt
 
-      - name: Upload M0 Probe APK artifact
+      - name: Upload Android Debug APK artifact
         uses: actions/upload-artifact@v4
         with:
-          name: tide07-m0-probe-arm64-debug-apk
-          path: out-m0-apk/**
+          name: tide07-m3-arm64-debug-apk
+          path: out-android-apk/**
           retention-days: 14
           if-no-files-found: error
