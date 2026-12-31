@@ -1,0 +1,482 @@
+package com.kray7erld.tide07.ui.model
+
+import org.json.JSONArray
+import org.json.JSONObject
+import java.util.Locale
+
+enum class TideChannel(val code: String, val label: String, val shortLabel: String) {
+    CONSOLE("01", "CONSOLE", "控制台"),
+    PROXIES("02", "PROXIES", "节点"),
+    PROFILES("03", "PROFILES", "订阅"),
+    CONNECTIONS("04", "CONNECTIONS", "连接"),
+    CONFIGS("05", "CONFIGS", "配置"),
+}
+
+enum class CorePhase(val wire: String, val display: String) {
+    UNINITIALIZED("uninitialized", "INIT"),
+    CORE_READY("coreReady", "IDLE"),
+    STANDBY("standby", "STANDBY"),
+    STARTING("starting", "CONNECTING"),
+    RUNNING("running", "RUNNING"),
+    STOPPING("stopping", "STOPPING"),
+    FAULTED("faulted", "FAULTED");
+
+    val isLive: Boolean get() = this == STANDBY || this == RUNNING
+    val isBusy: Boolean get() = this == STARTING || this == STOPPING
+
+    companion object {
+        fun parse(raw: String?): CorePhase =
+            entries.firstOrNull { it.wire.equals(raw, ignoreCase = true) } ?: UNINITIALIZED
+    }
+}
+
+enum class TunnelMode(val wire: String, val label: String) {
+    RULE("rule", "RULE"),
+    GLOBAL("global", "GLOBAL"),
+    DIRECT("direct", "DIRECT");
+
+    companion object {
+        fun parse(raw: String?): TunnelMode =
+            entries.firstOrNull { it.wire.equals(raw, ignoreCase = true) } ?: RULE
+    }
+}
+
+data class SubscriptionUserInfo(
+    val upload: Long = 0L,
+    val download: Long = 0L,
+    val total: Long = 0L,
+    val expire: Long? = null,
+) {
+    val used: Long get() = (upload + download).coerceAtLeast(0L)
+    val usageFraction: Float
+        get() = if (total > 0L) (used.toDouble() / total.toDouble()).toFloat().coerceIn(0f, 1f) else 0f
+}
+
+data class ProfileSummary(
+    val id: String,
+    val name: String,
+    val hasUrl: Boolean = false,
+    val host: String? = null,
+    val updatedAt: Long? = null,
+    val warningCount: Int = 0,
+    val proxyCount: Int = 0,
+    val poolEnabled: Boolean = true,
+    val userInfo: SubscriptionUserInfo? = null,
+)
+
+data class CoreSettingsDto(
+    val proxyMode: TunnelMode = TunnelMode.RULE,
+    val ipv6Enabled: Boolean = false,
+    val serviceCheckIds: List<String> = emptyList(),
+    val directRules: List<String> = emptyList(),
+    val proxyRules: List<String> = emptyList(),
+)
+
+data class GeoStatusDto(
+    val mmdbPresent: Boolean = false,
+    val geositePresent: Boolean = false,
+    val pendingRestart: Boolean = false,
+    val lastUpdatedAt: Long? = null,
+)
+
+data class TrafficSample(
+    val up: Long = 0L,
+    val down: Long = 0L,
+    val upTotal: Long = 0L,
+    val downTotal: Long = 0L,
+)
+
+data class TrafficState(
+    val current: TrafficSample = TrafficSample(),
+    val upHistory: List<Long> = emptyList(),
+    val downHistory: List<Long> = emptyList(),
+)
+
+data class TideSnapshot(
+    val connectedToService: Boolean = false,
+    val phase: CorePhase = CorePhase.UNINITIALIZED,
+    val revision: Long = -1L,
+    val lastError: String? = null,
+    val appVersion: String = "0.1.0-m4",
+    val sdkInt: Int = 0,
+    val poolMode: Boolean = false,
+    val activeProfileId: String? = null,
+    val profiles: List<ProfileSummary> = emptyList(),
+    val settings: CoreSettingsDto = CoreSettingsDto(),
+    val geo: GeoStatusDto = GeoStatusDto(),
+    val sessionActive: Boolean = false,
+    val tunGeneration: Long = 0L,
+)
+
+data class ProxyNodeItem(
+    val name: String,
+    val type: String = "",
+)
+
+data class ProxyGroupInfo(
+    val name: String,
+    val type: String = "",
+    val now: String = "",
+    val all: List<String> = emptyList(),
+    val nodeTypes: Map<String, String> = emptyMap(),
+)
+
+data class DelayTestState(
+    val runId: Long? = null,
+    val running: Boolean = false,
+    val delays: Map<String, Int> = emptyMap(), // -1 timeout, -2 failure, >=0 ms
+    val error: String? = null,
+)
+
+data class ExitIpInfo(
+    val viaTunnel: Boolean = false,
+    val ip: String = "",
+    val country: String = "",
+    val region: String = "",
+    val city: String = "",
+    val org: String = "",
+    val latencyMs: Long? = null,
+)
+
+data class ServiceProbeItem(
+    val id: String,
+    val name: String,
+    val ok: Boolean,
+    val status: String = "",
+    val region: String = "",
+    val statusCode: Int? = null,
+    val latencyMs: Long? = null,
+    val viaTunnel: Boolean = false,
+    val error: String? = null,
+)
+
+data class ConnectionItem(
+    val id: String,
+    val host: String,
+    val destinationIp: String = "",
+    val destinationPort: String = "",
+    val network: String = "",
+    val rule: String = "",
+    val rulePayload: String = "",
+    val chains: List<String> = emptyList(),
+    val upload: Long = 0L,
+    val download: Long = 0L,
+    val processPath: String = "",
+    val uid: Int? = null,
+)
+
+data class ConnectionsPageState(
+    val items: List<ConnectionItem> = emptyList(),
+    val total: Int = 0,
+    val totalCount: Int = 0,
+    val truncated: Boolean = false,
+    val loading: Boolean = false,
+    val query: String = "",
+)
+
+data class LogEntryItem(
+    val seq: Long,
+    val level: String,
+    val payload: String,
+    val time: String = "",
+)
+
+enum class PerAppProxyMode(val wire: String, val label: String) {
+    ALL("all", "全部代理"),
+    BYPASS("bypass", "绕过所选应用"),
+    ONLY("only", "仅代理所选应用");
+
+    companion object {
+        fun parse(raw: String?): PerAppProxyMode =
+            entries.firstOrNull { it.wire == raw } ?: ALL
+    }
+}
+
+data class PerAppProxyConfig(
+    val mode: PerAppProxyMode = PerAppProxyMode.ALL,
+    val packages: Set<String> = emptySet(),
+)
+
+data class UiToast(
+    val message: String,
+    val isError: Boolean = false,
+    val id: Long = System.nanoTime(),
+)
+
+object TideParsers {
+    fun parseSnapshot(json: JSONObject): TideSnapshot {
+        val settingsObj = json.optJSONObject("settings")
+        val settings = if (settingsObj != null) {
+            CoreSettingsDto(
+                proxyMode = TunnelMode.parse(settingsObj.optString("proxyMode", "rule")),
+                ipv6Enabled = settingsObj.optBoolean("ipv6Enabled", false),
+                serviceCheckIds = settingsObj.optJSONArray("serviceCheckIds").toStringList(),
+                directRules = settingsObj.optJSONArray("directRules").toStringList(),
+                proxyRules = settingsObj.optJSONArray("proxyRules").toStringList(),
+            )
+        } else {
+            CoreSettingsDto()
+        }
+
+        val profilesArr = json.optJSONArray("profiles")
+        val profiles = buildList {
+            if (profilesArr != null) {
+                for (i in 0 until profilesArr.length()) {
+                    val p = profilesArr.optJSONObject(i) ?: continue
+                    val ui = p.optJSONObject("userInfo")?.let {
+                        SubscriptionUserInfo(
+                            upload = it.optLong("upload", 0L),
+                            download = it.optLong("download", 0L),
+                            total = it.optLong("total", 0L),
+                            expire = if (it.has("expire") && !it.isNull("expire")) it.optLong("expire") else null,
+                        )
+                    }
+                    add(
+                        ProfileSummary(
+                            id = p.optString("id"),
+                            name = p.optString("name"),
+                            hasUrl = p.optBoolean("hasUrl", false),
+                            host = p.optString("host").takeIf { it.isNotBlank() },
+                            updatedAt = if (p.has("updatedAt") && !p.isNull("updatedAt")) p.optLong("updatedAt") else null,
+                            warningCount = p.optInt("warningCount", 0),
+                            proxyCount = p.optInt("proxyCount", 0),
+                            poolEnabled = p.optBoolean("enabledInPool", p.optBoolean("poolEnabled", true)),
+                            userInfo = ui,
+                        )
+                    )
+                }
+            }
+        }
+
+        val geoObj = json.optJSONObject("geo")
+        val geo = if (geoObj != null) {
+            val mmdbObj = geoObj.optJSONObject("mmdb")
+            val geositeObj = geoObj.optJSONObject("geosite")
+            GeoStatusDto(
+                mmdbPresent = mmdbObj?.optBoolean("exists", false)
+                    ?: geoObj.optBoolean("mmdbPresent", geoObj.optBoolean("countryMmdbExists", false)),
+                geositePresent = geositeObj?.optBoolean("exists", false)
+                    ?: geoObj.optBoolean("geositePresent", geoObj.optBoolean("geoSiteExists", false)),
+                pendingRestart = geoObj.optBoolean("pendingRestart", false),
+                lastUpdatedAt = if (geoObj.has("lastUpdatedAt") && !geoObj.isNull("lastUpdatedAt")) geoObj.optLong("lastUpdatedAt") else null,
+            )
+        } else {
+            GeoStatusDto()
+        }
+
+        val statsObj = json.optJSONObject("stats")
+        val interception = json.optJSONObject("activeInterception")
+        val appInfo = json.optJSONObject("appInfo")
+
+        return TideSnapshot(
+            connectedToService = true,
+            phase = CorePhase.parse(json.optString("phase")),
+            revision = json.optLong("revision", -1L),
+            lastError = json.optString("lastError").takeIf { it.isNotBlank() && it != "null" },
+            appVersion = appInfo?.optString("version").takeIf { !it.isNullOrBlank() } ?: "0.1.0-m4",
+            sdkInt = json.optInt("sdkInt", 0),
+            poolMode = json.optBoolean("poolMode", false),
+            activeProfileId = json.optString("activeProfileId").takeIf { it.isNotBlank() && it != "null" },
+            profiles = profiles,
+            settings = settings,
+            geo = geo,
+            sessionActive = statsObj?.optBoolean("sessionActive", false) ?: false,
+            tunGeneration = interception?.optLong("generation", 0L) ?: 0L,
+        )
+    }
+
+    fun parseTraffic(json: JSONObject): TrafficSample {
+        return TrafficSample(
+            up = json.optLong("up", json.optLong("upBytesPerSec", 0L)),
+            down = json.optLong("down", json.optLong("downBytesPerSec", 0L)),
+            upTotal = json.optLong("upTotal", json.optLong("uploadTotal", 0L)),
+            downTotal = json.optLong("downTotal", json.optLong("downloadTotal", 0L)),
+        )
+    }
+
+    fun parseProxyGroups(data: JSONObject): List<ProxyGroupInfo> {
+        val groupsArr = data.optJSONArray("groups") ?: return emptyList()
+        val nodeTypes = mutableMapOf<String, String>()
+        val proxiesObj = data.optJSONObject("proxies")
+        if (proxiesObj != null) {
+            val keys = proxiesObj.keys()
+            while (keys.hasNext()) {
+                val key = keys.next()
+                val item = proxiesObj.optJSONObject(key)
+                val t = item?.optString("type").orEmpty()
+                if (t.isNotBlank()) nodeTypes[key] = t
+            }
+        }
+        return buildList {
+            for (i in 0 until groupsArr.length()) {
+                val g = groupsArr.optJSONObject(i) ?: continue
+                val name = g.optString("name")
+                if (name.isBlank()) continue
+                add(
+                    ProxyGroupInfo(
+                        name = name,
+                        type = g.optString("type"),
+                        now = g.optString("now"),
+                        all = g.optJSONArray("all").toStringList(),
+                        nodeTypes = nodeTypes,
+                    )
+                )
+            }
+        }
+    }
+
+    fun parseConnectionsPage(data: JSONObject, query: String): ConnectionsPageState {
+        val arr = data.optJSONArray("items")
+        val items = buildList {
+            if (arr != null) {
+                for (i in 0 until arr.length()) {
+                    val obj = arr.optJSONObject(i) ?: continue
+                    val meta = obj.optJSONObject("metadata") ?: obj
+                    val host = meta.optString("host").ifBlank { meta.optString("destinationIP") }
+                    add(
+                        ConnectionItem(
+                            id = obj.optString("id"),
+                            host = host.ifBlank { "unknown" },
+                            destinationIp = meta.optString("destinationIP"),
+                            destinationPort = meta.optString("destinationPort"),
+                            network = meta.optString("network"),
+                            rule = obj.optString("rule"),
+                            rulePayload = obj.optString("rulePayload"),
+                            chains = obj.optJSONArray("chains").toStringList(),
+                            upload = obj.optLong("upload", 0L),
+                            download = obj.optLong("download", 0L),
+                            processPath = meta.optString("processPath").ifBlank { meta.optString("process") },
+                            uid = if (meta.has("uid") && !meta.isNull("uid")) meta.optInt("uid") else null,
+                        )
+                    )
+                }
+            }
+        }
+        return ConnectionsPageState(
+            items = items,
+            total = data.optInt("total", items.size),
+            totalCount = data.optInt("totalCount", items.size),
+            truncated = data.optBoolean("truncated", false),
+            loading = false,
+            query = query,
+        )
+    }
+
+    fun parseLogs(data: JSONObject): Pair<List<LogEntryItem>, Long> {
+        val arr = data.optJSONArray("items")
+        val latestSeq = data.optLong("latestSeq", 0L)
+        val items = buildList {
+            if (arr != null) {
+                for (i in 0 until arr.length()) {
+                    val row = arr.optJSONObject(i) ?: continue
+                    val seq = row.optLong("seq", 0L)
+                    val entry = row.optJSONObject("entry")
+                    if (entry != null) {
+                        add(
+                            LogEntryItem(
+                                seq = seq,
+                                level = entry.optString("type", entry.optString("level", "info")).uppercase(Locale.US),
+                                payload = entry.optString("payload", entry.optString("message", entry.toString())),
+                                time = entry.optString("time"),
+                            )
+                        )
+                    } else {
+                        add(
+                            LogEntryItem(
+                                seq = seq,
+                                level = row.optString("level", "INFO").uppercase(Locale.US),
+                                payload = row.optString("entry", row.toString()),
+                            )
+                        )
+                    }
+                }
+            }
+        }
+        return items to latestSeq
+    }
+
+    fun parseExitIp(data: JSONObject): ExitIpInfo {
+        val info = data.optJSONObject("info") ?: data
+        val org = info.optString("asnOrg")
+            .ifBlank { info.optString("org") }
+            .ifBlank { info.optString("isp") }
+        return ExitIpInfo(
+            viaTunnel = data.optBoolean("viaTunnel", false),
+            ip = info.optString("ip"),
+            country = info.optString("country", info.optString("countryCode")),
+            region = info.optString("region"),
+            city = info.optString("city"),
+            org = org,
+            latencyMs = if (info.has("latencyMs") && !info.isNull("latencyMs")) info.optLong("latencyMs") else null,
+        )
+    }
+
+    fun parseServiceProbes(data: Any?): List<ServiceProbeItem> {
+        val arr = when (data) {
+            is JSONArray -> data
+            is JSONObject -> data.optJSONArray("items") ?: data.optJSONArray("results")
+            else -> null
+        } ?: return emptyList()
+        return buildList {
+            for (i in 0 until arr.length()) {
+                val obj = arr.optJSONObject(i) ?: continue
+                val status = obj.optString("status")
+                val ok = if (obj.has("ok")) {
+                    obj.optBoolean("ok", false)
+                } else if (obj.has("reachable")) {
+                    obj.optBoolean("reachable", false)
+                } else {
+                    status.equals("available", ignoreCase = true) ||
+                        status.equals("originals-only", ignoreCase = true)
+                }
+                val err = obj.optString("error")
+                    .ifBlank { obj.optString("detail") }
+                    .takeIf { it.isNotBlank() && it != "null" }
+                add(
+                    ServiceProbeItem(
+                        id = obj.optString("id"),
+                        name = obj.optString("name", obj.optString("id")),
+                        ok = ok,
+                        status = status,
+                        region = obj.optString("region"),
+                        statusCode = if (obj.has("statusCode") && !obj.isNull("statusCode")) obj.optInt("statusCode") else null,
+                        latencyMs = if (obj.has("latencyMs") && !obj.isNull("latencyMs")) obj.optLong("latencyMs") else null,
+                        viaTunnel = obj.optBoolean("viaTunnel", false),
+                        error = err,
+                    )
+                )
+            }
+        }
+    }
+
+    private fun JSONArray?.toStringList(): List<String> {
+        if (this == null) return emptyList()
+        return buildList(length()) {
+            for (i in 0 until length()) {
+                val v = optString(i)
+                if (v.isNotBlank()) add(v)
+            }
+        }
+    }
+}
+
+object TideFormat {
+    fun bytes(value: Long): String {
+        val v = value.coerceAtLeast(0L).toDouble()
+        return when {
+            v >= 1024.0 * 1024.0 * 1024.0 -> String.format(Locale.US, "%.2f GB", v / (1024.0 * 1024.0 * 1024.0))
+            v >= 1024.0 * 1024.0 -> String.format(Locale.US, "%.1f MB", v / (1024.0 * 1024.0))
+            v >= 1024.0 -> String.format(Locale.US, "%.1f KB", v / 1024.0)
+            else -> "${value.coerceAtLeast(0L)} B"
+        }
+    }
+
+    fun rate(bytesPerSec: Long): String = "${bytes(bytesPerSec)}/s"
+
+    fun delay(ms: Int?): String = when {
+        ms == null -> "--"
+        ms == -1 -> "TIMEOUT"
+        ms < 0 -> "ERR"
+        else -> "${ms}ms"
+    }
+}

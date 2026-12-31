@@ -1,0 +1,103 @@
+package com.kray7erld.tide07.ui.model
+
+import org.json.JSONArray
+import org.json.JSONObject
+import org.junit.Assert.assertEquals
+import org.junit.Assert.assertFalse
+import org.junit.Assert.assertTrue
+import org.junit.Test
+
+class TideModelsTest {
+    @Test
+    fun parseSnapshotMapsCoreFieldsAndGeoObjects() {
+        val raw = JSONObject()
+            .put("phase", "running")
+            .put("revision", 42L)
+            .put("poolMode", true)
+            .put("activeProfileId", "p-1")
+            .put(
+                "settings",
+                JSONObject()
+                    .put("proxyMode", "global")
+                    .put("ipv6Enabled", true)
+                    .put("directRules", JSONArray(listOf("example.cn")))
+                    .put("proxyRules", JSONArray(listOf("openai.com")))
+            )
+            .put(
+                "profiles",
+                JSONArray().put(
+                    JSONObject()
+                        .put("id", "p-1")
+                        .put("name", "Airport A")
+                        .put("hasUrl", true)
+                        .put("enabledInPool", false)
+                )
+            )
+            .put(
+                "geo",
+                JSONObject()
+                    .put("mmdb", JSONObject().put("exists", true))
+                    .put("geosite", JSONObject().put("exists", true))
+                    .put("pendingRestart", false)
+            )
+            .put("stats", JSONObject().put("sessionActive", true))
+
+        val snap = TideParsers.parseSnapshot(raw)
+        assertTrue(snap.connectedToService)
+        assertEquals(CorePhase.RUNNING, snap.phase)
+        assertEquals(42L, snap.revision)
+        assertEquals(TunnelMode.GLOBAL, snap.settings.proxyMode)
+        assertTrue(snap.settings.ipv6Enabled)
+        assertEquals(listOf("example.cn"), snap.settings.directRules)
+        assertEquals(1, snap.profiles.size)
+        assertFalse(snap.profiles.first().poolEnabled)
+        assertTrue(snap.geo.mmdbPresent)
+        assertTrue(snap.geo.geositePresent)
+        assertTrue(snap.sessionActive)
+    }
+
+    @Test
+    fun parseExitIpAndDirectServiceProbes() {
+        val exit = TideParsers.parseExitIp(
+            JSONObject()
+                .put("viaTunnel", false)
+                .put(
+                    "info",
+                    JSONObject()
+                        .put("ip", "1.2.3.4")
+                        .put("country", "JP")
+                        .put("asnOrg", "Example Telecom")
+                )
+        )
+        assertFalse(exit.viaTunnel)
+        assertEquals("1.2.3.4", exit.ip)
+        assertEquals("Example Telecom", exit.org)
+
+        val services = TideParsers.parseServiceProbes(
+            JSONArray().put(
+                JSONObject()
+                    .put("id", "github")
+                    .put("name", "GitHub")
+                    .put("status", "available")
+                    .put("latencyMs", 120L)
+            )
+        )
+        assertEquals(1, services.size)
+        assertTrue(services.first().ok)
+        assertEquals(120L, services.first().latencyMs)
+    }
+
+    @Test
+    fun parseTrafficAndFormatHelpers() {
+        val sample = TideParsers.parseTraffic(
+            JSONObject().put("up", 1536L).put("down", 2 * 1024 * 1024L)
+        )
+        assertEquals("1.5 KB/s", TideFormat.rate(sample.up))
+        assertEquals("2.0 MB/s", TideFormat.rate(sample.down))
+        assertEquals("TIMEOUT", TideFormat.delay(-1))
+        assertEquals("ERR", TideFormat.delay(-2))
+        assertEquals("84ms", TideFormat.delay(84))
+        assertFalse(CorePhase.CORE_READY.isLive)
+        assertTrue(CorePhase.STANDBY.isLive)
+    }
+}

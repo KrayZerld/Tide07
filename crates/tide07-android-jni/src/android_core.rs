@@ -700,9 +700,24 @@ fn dispatch_inner(raw: &str) -> AppResult<Value> {
         AndroidCommand::GetServicePresets => return Ok(json!(all_service_presets())),
         AndroidCommand::ProbeExitIp => {
             let core = require_core()?;
+            if engine().live() {
+                let proxy = resolve_probe_proxy()?;
+                let res = rpc(
+                    "probe.outboundIp",
+                    json!({
+                        "proxy": proxy,
+                        "urls": [
+                            "https://api.ip.sb/geoip",
+                            "https://ipinfo.io/json"
+                        ],
+                        "timeout": 5000
+                    }),
+                )?;
+                let info = parse_concord_outbound_ip(&res)?;
+                let via_tunnel = matches!(engine().phase, CorePhase::Running);
+                return Ok(json!({ "viaTunnel": via_tunnel, "viaProxy": true, "info": info }));
+            }
             let interception = core.current_interception();
-            // Tide07 excludes its own UID from TUN and probe_exit_ip(None, ...) uses .no_proxy(),
-            // so diagnostics currently traverse the underlying physical network.
             let identity = ProbeIdentity {
                 session_epoch: 1,
                 route_generation: match interception {
@@ -717,10 +732,34 @@ fn dispatch_inner(raw: &str) -> AppResult<Value> {
                     .await
                     .map_err(|_| AppError::Internal("出口 IP 探测超时".into()))?
             })?;
-            return Ok(json!({ "viaTunnel": false, "info": info }));
+            return Ok(json!({ "viaTunnel": false, "viaProxy": false, "info": info }));
         }
         AndroidCommand::ProbeServices => {
             let core = require_core()?;
+            if engine().live() {
+                let proxy = resolve_probe_proxy()?;
+                let names = vec![
+                    "google",
+                    "github",
+                    "youtube",
+                    "chatgpt",
+                    "claude",
+                    "gemini",
+                    "netflix",
+                    "disney-plus",
+                ];
+                let res = rpc(
+                    "probe.services",
+                    json!({
+                        "proxy": proxy,
+                        "names": names,
+                        "timeout": 5000
+                    }),
+                )?;
+                let via_tunnel = matches!(engine().phase, CorePhase::Running);
+                let items = parse_concord_services(&res, via_tunnel)?;
+                return Ok(json!(items));
+            }
             let ids = core.settings.get().service_check_ids;
             let interception = core.current_interception();
             let identity = ProbeIdentity {
@@ -884,6 +923,134 @@ fn dispatch_inner(raw: &str) -> AppResult<Value> {
         }
         _ => Err(invalid("unsupported command")),
     }
+}
+
+fn resolve_probe_proxy() -> AppResult<String> {
+    let groups_val = rpc("proxy.groups", json!({}))?;
+    let groups = groups_val
+        .get("groups")
+        .and_then(Value::as_array)
+        .ok_or_else(|| AppError::Internal("proxy.groups 返回缺少 groups 字段".into()))?;
+    let names: Vec<&str> = groups
+        .iter()
+        .filter_map(|g| g.get("name").and_then(Value::as_str))
+        .filter(|n| {
+            !n.is_empty() && !n.eq_ignore_ascii_case("DIRECT") && !n.eq_ignore_ascii_case("REJECT")
+        })
+        .collect();
+    for preferred in ["PROXY", "Proxy", "节点选择", "GLOBAL"] {
+        if let Some(found) = names.iter().find(|n| n.eq_ignore_ascii_case(preferred)) {
+            return Ok((*found).to_string());
+        }
+    }
+    names
+        .first()
+        .map(|s| (*s).to_string())
+        .ok_or_else(|| AppError::Internal("当前没有可用于代理探测的策略组".into()))
+}
+
+fn parse_concord_outbound_ip(res: &Value) -> AppResult<Value> {
+    if let Some(err) = res.get("error").and_then(Value::as_str) {
+        if !err.trim().is_empty() {
+            return Err(AppError::Internal(format!("出口 IP 探测失败: {err}")));
+        }
+    }
+    let body = res.get("body").and_then(Value::as_str).unwrap_or_default();
+    let delay = res.get("delay").and_then(Value::as_i64).unwrap_or(0);
+    let chains = res.get("chains").cloned().unwrap_or_else(|| json!([]));
+
+    let parsed: Value = serde_json::from_str(body).unwrap_or_else(|_| json!({}));
+    let candidate_ip = parsed
+        .get("ip")
+        .or_else(|| parsed.get("query"))
+        .and_then(Value::as_str)
+        .unwrap_or_else(|| body.trim())
+        .trim();
+    let ip = candidate_ip
+        .parse::<std::net::IpAddr>()
+        .map(|addr| addr.to_string())
+        .map_err(|_| AppError::Internal("出口 IP 响应不包含合法 IP 地址".into()))?;
+    let country = parsed
+        .get("country")
+        .or_else(|| parsed.get("country_code"))
+        .and_then(Value::as_str)
+        .unwrap_or_default()
+        .to_string();
+    let region = parsed
+        .get("region")
+        .or_else(|| parsed.get("regionName"))
+        .and_then(Value::as_str)
+        .unwrap_or_default()
+        .to_string();
+    let city = parsed
+        .get("city")
+        .and_then(Value::as_str)
+        .unwrap_or_default()
+        .to_string();
+    let org = parsed
+        .get("org")
+        .or_else(|| parsed.get("organization"))
+        .or_else(|| parsed.get("isp"))
+        .and_then(Value::as_str)
+        .unwrap_or_default()
+        .to_string();
+
+    Ok(json!({
+        "ip": ip,
+        "country": country,
+        "region": region,
+        "city": city,
+        "org": org,
+        "latencyMs": if delay >= 0 { Some(delay) } else { None },
+        "chains": chains
+    }))
+}
+
+fn concord_service_display_name(id: &str) -> &str {
+    match id {
+        "google" => "Google",
+        "github" => "GitHub",
+        "youtube" => "YouTube",
+        "chatgpt" => "ChatGPT",
+        "claude" => "Claude",
+        "gemini" => "Gemini",
+        "netflix" => "Netflix",
+        "disney-plus" => "Disney+",
+        other => other,
+    }
+}
+
+fn parse_concord_services(res: &Value, via_tunnel: bool) -> AppResult<Vec<Value>> {
+    let items = res
+        .get("items")
+        .and_then(Value::as_array)
+        .ok_or_else(|| AppError::Internal("probe.services 返回缺少 items 数组".into()))?;
+    Ok(items
+        .iter()
+        .filter_map(|item| {
+            let id = item.get("name").and_then(Value::as_str)?;
+            let status = item
+                .get("status")
+                .and_then(Value::as_str)
+                .unwrap_or("failed");
+            let ok = matches!(status, "available" | "originals-only");
+            let delay = item.get("delay").and_then(Value::as_i64);
+            let region = item
+                .get("region")
+                .and_then(Value::as_str)
+                .unwrap_or_default();
+            Some(json!({
+                "id": id,
+                "name": concord_service_display_name(id),
+                "ok": ok,
+                "status": status,
+                "region": region,
+                "latencyMs": delay.filter(|&d| d >= 0),
+                "viaTunnel": via_tunnel,
+                "error": if ok { Value::Null } else { json!(status) }
+            }))
+        })
+        .collect())
 }
 
 fn sanitize_profile_name(candidate: Option<&str>, source_url: &str) -> Option<String> {
