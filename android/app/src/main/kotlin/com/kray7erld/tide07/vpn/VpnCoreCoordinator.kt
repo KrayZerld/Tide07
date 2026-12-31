@@ -26,6 +26,13 @@ internal object VpnCoreCoordinator {
     private const val COMPILE = """{"cmd":"compileAndApply"}"""
     private const val DENIED = """{"ok":false,"code":"VPN_PERMISSION","error":"VPN authorization required"}"""
     private val handler = Handler(HandlerThread("TideCore").apply { start() }.looper)
+    // Offload long-running network/read-only commands so stop/revoke are never blocked on TideCore.
+    private val networkIo = java.util.concurrent.Executors.newCachedThreadPool()
+    private val OFFLOAD_CMDS = setOf(
+        "probeExitIp", "probeServices", "checkAndUpdateGeo",
+        "importSubscription", "refreshSubscription",
+        "getConnections", "getLogs", "getProxyGroups", "getGeoStatus", "getServicePresets"
+    )
     private lateinit var app: Context
     private var home: File? = null
     private var ready = false
@@ -111,9 +118,24 @@ internal object VpnCoreCoordinator {
     fun dispatch(raw: String): String {
         if (raw.bounded() == INVALID) return INVALID
         val command = runCatching { JSONObject(raw) }.getOrNull() ?: return INVALID
-        if (command.optString("cmd") in setOf("bootstrap", "networkUpdate")) return INVALID
+        val cmd = command.optString("cmd")
+        if (cmd in setOf("bootstrap", "networkUpdate")) return INVALID
+        val serialized = command.toString()
+        if (cmd in OFFLOAD_CMDS) {
+            val readyErr = call { """{"ok":true}""" }
+            if (!readyErr.ok()) return readyErr
+            val future = networkIo.submit<String> { safe { Native.nativeDispatch(serialized) } }
+            return try {
+                future.get(60, TimeUnit.SECONDS)
+            } catch (_: TimeoutException) {
+                future.cancel(true)
+                UNAVAILABLE
+            } catch (_: Exception) {
+                UNAVAILABLE
+            }
+        }
         // Serialize the validated object so duplicate fields cannot bypass the command guard.
-        return call { Native.nativeDispatch(command.toString()) }
+        return call { Native.nativeDispatch(serialized) }
     }
 
     fun standby() = call {
@@ -183,7 +205,7 @@ internal object VpnCoreCoordinator {
 
     fun revoke(run: TideVpnService.Run) {
         handler.postAtFrontOfQueue {
-            if (owner === run) cleanup() else run.service.finish(run)
+            if (owner === run) cleanup(forceFinishOnFailure = true) else run.service.finish(run)
         }
     }
 
@@ -197,16 +219,18 @@ internal object VpnCoreCoordinator {
 
     private fun state() = JSONObject(Native.nativeDispatch(SNAPSHOT)).getJSONObject("data")
 
-    private fun cleanup(): String {
+    private fun cleanup(forceFinishOnFailure: Boolean = false): String {
         cleanupRequired = true
         monitor?.stop()
         monitor = null
         val run = owner
-        owner = null
         run?.revoked = true
         val result = safe { stopWithRetry() }
-        run?.let { it.service.finish(it) }
         cleanupRequired = !result.ok()
+        if (!cleanupRequired || forceFinishOnFailure) {
+            owner = null
+            run?.let { it.service.finish(it) }
+        }
         if (cleanupRequired) CoreEventBridge.onCoreEvent("error", result)
         return result
     }

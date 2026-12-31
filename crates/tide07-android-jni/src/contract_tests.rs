@@ -134,3 +134,58 @@ fn import_refresh_and_delete_keep_secrets_out_of_index() {
     assert!(store.get_secret(&profile_key(id)).unwrap().is_none());
     assert!(!core.profiles.yaml_path(id).unwrap().exists());
 }
+
+#[test]
+fn sanitize_profile_name_rejects_urls_and_tokens() {
+    let url = "https://sub.example.com/v1?token=secret123";
+    assert_eq!(sanitize_profile_name(Some(url), url), None);
+    assert_eq!(sanitize_profile_name(Some("my-sub?token=abc"), url), None);
+    assert_eq!(
+        sanitize_profile_name(Some("https://other.example/x"), url),
+        None
+    );
+    assert_eq!(
+        sanitize_profile_name(Some("  Tokyo Node  "), url).as_deref(),
+        Some("Tokyo Node")
+    );
+}
+
+#[test]
+fn failed_delete_while_live_preserves_secret_and_yaml() {
+    let _test = TEST_ENGINE.lock().unwrap_or_else(|e| e.into_inner());
+    let tmp = tempfile::tempdir().unwrap();
+    let core = AndroidTideCore::bootstrap(tmp.path().join("data"), 35).unwrap();
+    let store = MockStore::default();
+    let id = "p_live";
+    let key = profile_key(id);
+    let url = "https://example.com/sub?token=keepme";
+    store.set_secret(&key, url).unwrap();
+    write_bytes_atomic(
+        &core.profiles.yaml_path(id).unwrap(),
+        b"proxies: []\nrules:\n  - MATCH,DIRECT\n",
+    )
+    .unwrap();
+    core.profiles
+        .update(|idx| {
+            idx.active_id = Some(id.into());
+            idx.pool_base_profile_id = Some(id.into());
+            idx.profiles.push(ProfileRecord {
+                id: id.into(),
+                name: "LiveSub".into(),
+                host: Some("example.com".into()),
+                url: Some(key.clone()),
+                updated_at: None,
+                warning_count: 0,
+                user_info: None,
+                last_refresh_error: None,
+                enabled_in_pool: true,
+            });
+        })
+        .unwrap();
+    engine().transition(CorePhase::Standby);
+    let err = core.delete(id, Some(&store));
+    engine().transition(CorePhase::CoreReady);
+    assert!(err.is_err());
+    assert_eq!(store.get_secret(&key).unwrap().as_deref(), Some(url));
+    assert!(core.profiles.yaml_path(id).unwrap().exists());
+}

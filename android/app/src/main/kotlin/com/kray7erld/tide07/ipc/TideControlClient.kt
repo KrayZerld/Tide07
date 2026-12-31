@@ -18,7 +18,7 @@ class TideControlClient(
 ) : AutoCloseable {
     private val app = context.applicationContext
     private val main = Handler(Looper.getMainLooper())
-    private val io = Executors.newSingleThreadExecutor()
+    private val io = Executors.newCachedThreadPool()
     private var binding: Binding? = null
     private var session: Session? = null
     private var closed = false
@@ -123,7 +123,16 @@ class TideControlClient(
         }
     }
 
-    fun getSnapshotJson(done: (String) -> Unit) = request({ getSnapshotJson() }, done)
+    fun getSnapshotJson(done: (String) -> Unit) {
+        val current = session ?: return done(UNAVAILABLE)
+        request({ getSnapshotJson() }) { reply ->
+            if (session === current) {
+                runCatching { JSONObject(reply).optJSONObject("data") }.getOrNull()
+                    ?.let { current.state(it.toString()) }
+            }
+            done(reply)
+        }
+    }
 
     fun dispatchCommand(commandJson: String, done: (String) -> Unit) {
         if (commandJson.bounded() == INVALID) return done(INVALID)

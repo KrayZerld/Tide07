@@ -45,7 +45,6 @@ class MainActivity : AppCompatActivity() {
     private val modeButtons = mutableMapOf<String, Button>()
     private var latestSnapshot: JSONObject? = null
     private var latestDelayRunId: Long? = null
-    private var personalRuleToggled = false
     private var pendingVpnStart = false
 
     private val vpnPermissionLauncher =
@@ -102,7 +101,7 @@ class MainActivity : AppCompatActivity() {
         val vpnCard = card()
         vpnCard.addView(sectionHeader("01  CORE & TUN LIFECYCLE"))
         vpnCard.addView(buttonRow(
-            actionButton("Snapshot") { client.getSnapshotJson { report("snapshot", it, refresh = true) } },
+            actionButton("Snapshot") { client.getSnapshotJson { report("snapshot", it) } },
             actionButton("Apply") { dispatch("compileAndApply") },
             actionButton("Standby") { client.startStandby { report("startStandby", it) } }
         ))
@@ -284,8 +283,8 @@ class MainActivity : AppCompatActivity() {
                 appendLog("[DELAY] run=$runId items=$count done=$done${if (err.isNotEmpty()) " err=$err" else ""}${if (sample.isNotEmpty()) " [$sample]" else ""}")
                 if (done && latestDelayRunId == runId) latestDelayRunId = null
             }
-            "error" -> appendLog("[ERROR] $payload")
-            else -> appendLog("[$topic] ${payload.take(220)}")
+            "error" -> appendLog("[ERROR] ${sanitizeLog(payload)}")
+            else -> appendLog("[$topic] ${sanitizeLog(payload)}")
         }
     }
 
@@ -429,7 +428,14 @@ class MainActivity : AppCompatActivity() {
         val name = nameInput.text.toString().trim()
         if (name.isNotEmpty()) payload.put("name", name)
         appendLog("[SUB] Importing subscription...")
-        dispatch("importSubscription", payload)
+        val req = JSONObject(payload.toString()).put("cmd", "importSubscription")
+        client.dispatchCommand(req.toString()) { reply ->
+            if (runCatching { JSONObject(reply).optBoolean("ok") }.getOrDefault(false)) {
+                urlInput.setText("")
+                nameInput.setText("")
+            }
+            report("importSubscription", reply)
+        }
     }
 
     private fun togglePoolMode() {
@@ -438,12 +444,27 @@ class MainActivity : AppCompatActivity() {
     }
 
     private fun toggleSamplePersonalRule() {
-        personalRuleToggled = !personalRuleToggled
-        val direct = JSONArray()
-        if (personalRuleToggled) direct.put("example.cn")
+        val settings = latestSnapshot?.optJSONObject("settings")
+        if (settings == null) {
+            appendLog("[RULE] Snapshot not ready yet")
+            return
+        }
+        val existingDirect = settings.optJSONArray("directRules") ?: JSONArray()
+        val existingProxy = settings.optJSONArray("proxyRules") ?: JSONArray()
+        val nextDirect = JSONArray()
+        var existed = false
+        for (i in 0 until existingDirect.length()) {
+            val item = existingDirect.optString(i)
+            if (item == TEST_DIRECT_RULE) {
+                existed = true
+            } else if (item.isNotEmpty()) {
+                nextDirect.put(item)
+            }
+        }
+        if (!existed) nextDirect.put(TEST_DIRECT_RULE)
         val payload = JSONObject()
-            .put("directRules", direct)
-            .put("proxyRules", JSONArray())
+            .put("directRules", nextDirect)
+            .put("proxyRules", existingProxy)
         dispatch("setPersonalRules", payload)
     }
 
@@ -483,24 +504,45 @@ class MainActivity : AppCompatActivity() {
         client.dispatchCommand(req.toString()) { report(cmd, it) }
     }
 
-    private fun report(label: String, reply: String, refresh: Boolean = false) {
+    private fun report(label: String, reply: String) {
         val json = runCatching { JSONObject(reply) }.getOrNull()
         if (json == null) {
-            appendLog("[$label] raw=${reply.take(220)}")
+            appendLog("[$label] invalid JSON reply")
             return
         }
         val ok = json.optBoolean("ok", false)
         if (ok) {
             val data = json.opt("data")
-            if (refresh && data is JSONObject) {
-                applySnapshot(data)
+            val summary = when (label) {
+                "snapshot", "importSubscription", "refreshSubscription", "deleteSubscription",
+                "selectProfile", "setPoolMode", "setProfilePoolEnabled", "setMode",
+                "setIpv6", "setPersonalRules" -> {
+                    val obj = data as? JSONObject
+                    "phase=${obj?.optString("phase")} rev=${obj?.optLong("revision")}"
+                }
+                "getConnections" -> {
+                    val obj = data as? JSONObject
+                    "items=${obj?.optJSONArray("items")?.length() ?: 0} total=${obj?.optInt("total", 0)}"
+                }
+                "getLogs" -> {
+                    val obj = data as? JSONObject
+                    "items=${obj?.optJSONArray("items")?.length() ?: 0} latestSeq=${obj?.optLong("latestSeq", 0)}"
+                }
+                "probeExitIp" -> {
+                    val obj = data as? JSONObject
+                    val info = obj?.optJSONObject("info")
+                    "viaTunnel=${obj?.optBoolean("viaTunnel")} ip=${info?.optString("ip", "-")}"
+                }
+                else -> sanitizeLog(data?.toString() ?: "ok")
             }
-            val summary = data?.toString()?.take(260) ?: "ok"
             appendLog("[$label] OK  $summary")
         } else {
-            appendLog("[$label] ERR(${json.optString("code", "ERR")}): ${json.optString("error", reply)}")
+            appendLog("[$label] ERR(${json.optString("code", "ERR")}): ${sanitizeLog(json.optString("error", "failed"))}")
         }
     }
+
+    private fun sanitizeLog(raw: String): String =
+        raw.replace(Regex("https?://[^\\s\"']+"), "[redacted-url]").take(180)
 
     private fun appendLog(msg: String) {
         val ts = SimpleDateFormat("HH:mm:ss", Locale.US).format(Date())
@@ -602,6 +644,7 @@ class MainActivity : AppCompatActivity() {
     private fun dp(value: Int): Int = (value * resources.displayMetrics.density).toInt().coerceAtLeast(1)
 
     companion object {
+        private const val TEST_DIRECT_RULE = "__tide07_m3_test.example.cn"
         private val BG_CANVAS = Color.parseColor("#0E0F12")
         private val BG_CARD = Color.parseColor("#14161B")
         private val BG_CONSOLE = Color.parseColor("#0B0C0F")

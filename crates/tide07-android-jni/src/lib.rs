@@ -113,17 +113,22 @@ mod android_jni {
         });
     }
 
-    // Daemon threads stay attached between callbacks. Pop even on a JNI error,
-    // and clear any pending exception before the next callback on this thread.
+    // Daemon threads stay attached between callbacks. Catch panic inside the frame so
+    // PopLocalFrame always runs, and clear any pending Java exception before returning.
     fn host_frame<T>(
         env: &mut JNIEnv,
         fallback: T,
         f: impl FnOnce(&mut JNIEnv) -> jni::errors::Result<T>,
     ) -> T {
-        env.with_local_frame(16, f).unwrap_or_else(|_| {
+        let result = env.with_local_frame(16, |env| {
+            std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| f(env)))
+                .unwrap_or(Err(jni::errors::Error::JavaException))
+        });
+        if result.is_err() || env.exception_check().unwrap_or(true) {
             let _ = env.exception_clear();
-            fallback
-        })
+            return fallback;
+        }
+        result.unwrap_or(fallback)
     }
 
     unsafe extern "C" fn host_protect(context: *mut c_void, fd: i32) -> bool {
@@ -448,6 +453,9 @@ mod android_jni {
                 if !standby {
                     call_rpc("engine.start", json!({}))?;
                 }
+                // Verify the RPC session is still live right before transferring FD ownership
+                // to Concord so we minimize any adopt-without-tun.start window.
+                let _ = crate::session::rpc_client()?;
                 // SAFETY: `tun_fd` was detached from Android `ParcelFileDescriptor`; ownership transfers to Concord.
                 let handle = unsafe { concord_adopt_fd(owned_fd.into_raw_fd()) };
                 if handle == 0 {

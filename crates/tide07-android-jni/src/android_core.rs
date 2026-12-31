@@ -274,6 +274,12 @@ impl AndroidTideCore {
         value
     }
     fn apply(&self, old_mode: TunnelMode) -> AppResult<Value> {
+        self.apply_with_geo_guard(old_mode, true)
+    }
+    fn apply_with_geo_guard(&self, old_mode: TunnelMode, check_geo: bool) -> AppResult<Value> {
+        if check_geo {
+            tide07_core::geo_updater::ensure_consistent(&self.paths)?;
+        }
         let path = self.compile_candidate_yaml()?;
         engine().cancel_delay(None);
         transaction(
@@ -423,12 +429,12 @@ impl AndroidTideCore {
             .map_err(|_| invalid("invalid subscription UTF-8"))?;
         let yaml =
             sanitize_and_admit_clash_yaml(raw).map_err(|_| invalid("invalid subscription YAML"))?;
+        let safe_name = sanitize_profile_name(name.as_deref(), &url)
+            .or_else(|| sanitize_profile_name(fetched.suggested_name.as_deref(), &url))
+            .unwrap_or_else(|| "Subscription".into());
         let mut rec = existing.clone().unwrap_or_else(|| ProfileRecord {
             id: new_profile_id(),
-            name: name
-                .filter(|s| !s.trim().is_empty())
-                .or(fetched.suggested_name)
-                .unwrap_or_else(|| "Subscription".into()),
+            name: safe_name,
             host: extract_host_from_url(&url),
             url: None,
             updated_at: None,
@@ -493,14 +499,14 @@ impl AndroidTideCore {
         let rec = self.record(id)?;
         let path = self.profiles.yaml_path(id)?;
         let key = profile_key(id);
-        let secret = if rec.url.as_ref() == Some(&key) {
-            let s = store.ok_or_else(|| AppError::Conflict("secret store required".into()))?;
-            let old = s.get_secret(&key)?;
-            s.delete_secret(&key)?;
-            old
+        let has_secret_ref = rec.url.as_ref() == Some(&key);
+        let secret_store = if has_secret_ref {
+            Some(store.ok_or_else(|| AppError::Conflict("secret store required".into()))?)
         } else {
             None
         };
+        // Commit index and active config transaction BEFORE deleting secret/YAML so a failed
+        // delete (e.g. removing the last active profile while running) never loses credentials.
         let result = self.change(|| {
             self.profiles.update(|idx| {
                 idx.profiles.retain(|r| r.id != id);
@@ -514,17 +520,18 @@ impl AndroidTideCore {
             })?;
             Ok(())
         });
-        if result.is_err() {
-            if let (Some(s), Some(old)) = (store, secret) {
-                s.set_secret(&key, &old)?
-            }
-        } else {
+        if result.is_ok() {
             self.volatile_urls
                 .lock()
                 .unwrap_or_else(|e| e.into_inner())
                 .remove(id);
+            if let Some(s) = secret_store {
+                if let Err(err) = s.delete_secret(&key) {
+                    bridge::error(&format!("secret cleanup deferred: {}", err.code()));
+                }
+            }
             if path.try_exists()? {
-                fs::remove_file(path)?
+                let _ = fs::remove_file(path);
             }
         }
         result
@@ -692,14 +699,15 @@ fn dispatch_inner(raw: &str) -> AppResult<Value> {
         AndroidCommand::ProbeExitIp => {
             let core = require_core()?;
             let interception = core.current_interception();
-            let via_tunnel = interception.is_some();
+            // Tide07 excludes its own UID from TUN and probe_exit_ip(None, ...) uses .no_proxy(),
+            // so diagnostics currently traverse the underlying physical network.
             let identity = ProbeIdentity {
                 session_epoch: 1,
                 route_generation: match interception {
                     Some(ActiveInterception::AndroidTun { generation }) => generation,
                     _ => 0,
                 },
-                via_proxy: via_tunnel,
+                via_proxy: false,
                 run_id: unix_now_secs(),
             };
             let info = runtime().block_on(async {
@@ -707,20 +715,19 @@ fn dispatch_inner(raw: &str) -> AppResult<Value> {
                     .await
                     .map_err(|_| AppError::Internal("出口 IP 探测超时".into()))?
             })?;
-            return Ok(json!({ "viaTunnel": via_tunnel, "info": info }));
+            return Ok(json!({ "viaTunnel": false, "info": info }));
         }
         AndroidCommand::ProbeServices => {
             let core = require_core()?;
             let ids = core.settings.get().service_check_ids;
             let interception = core.current_interception();
-            let via_tunnel = interception.is_some();
             let identity = ProbeIdentity {
                 session_epoch: 1,
                 route_generation: match interception {
                     Some(ActiveInterception::AndroidTun { generation }) => generation,
                     _ => 0,
                 },
-                via_proxy: via_tunnel,
+                via_proxy: false,
                 run_id: unix_now_secs(),
             };
             let results = runtime().block_on(async {
@@ -877,41 +884,69 @@ fn dispatch_inner(raw: &str) -> AppResult<Value> {
     }
 }
 
+fn sanitize_profile_name(candidate: Option<&str>, source_url: &str) -> Option<String> {
+    let trimmed = candidate?.trim();
+    if trimmed.is_empty() {
+        return None;
+    }
+    let lower = trimmed.to_ascii_lowercase();
+    let url_trimmed = source_url.trim();
+    if trimmed == url_trimmed
+        || (!url_trimmed.is_empty() && trimmed.contains(url_trimmed))
+        || lower.contains("://")
+        || trimmed.contains('?')
+        || ["token=", "key=", "secret=", "password=", "auth=", "bearer "]
+            .iter()
+            .any(|needle| lower.contains(needle))
+    {
+        return None;
+    }
+    let clean: String = trimmed
+        .chars()
+        .filter(|c| !c.is_control())
+        .take(64)
+        .collect();
+    let clean = clean.trim();
+    (!clean.is_empty()).then(|| clean.to_string())
+}
+
 fn update_geo(
     core: &Arc<AndroidTideCore>,
     tx: &mut GeoTransaction,
     download: &tide07_core::geo_updater::Download,
 ) -> AppResult<()> {
-    if !tx.replace(&core.paths, download)? {
-        return Ok(());
-    }
-    let live = engine().live();
-    // confirm() restores the previous Geo files before requesting a rollback reload.
-    // Run synchronous RPCs outside the async context used by confirm().
-    let result = runtime().block_on(tx.confirm(&core.paths, |kind| {
-        let core = core.clone();
-        async move {
-            if !live {
-                return Ok(());
-            }
-            tokio::task::spawn_blocking(move || {
-                let mode = core.settings.get().proxy_mode;
-                if kind == Reload::Update {
-                    core.apply(mode)?;
-                } else {
-                    let params = json!({"source":{"whole":{
-                        "path":core.paths.active_effective_file,
-                        "selection":core.profiles.snapshot().selections
-                    }}});
-                    rpc("config.apply", params)?;
-                    rpc("config.patch", json!({"mode":mode,"mixedPort":0}))?;
-                }
-                Ok(())
-            })
-            .await
-            .map_err(|_| AppError::Internal("Geo reload panic".into()))?
+    let result = (|| -> AppResult<()> {
+        if !tx.replace(&core.paths, download)? {
+            return Ok(());
         }
-    }));
+        let live = engine().live();
+        // confirm() restores the previous Geo files before requesting a rollback reload.
+        // Run synchronous RPCs outside the async context used by confirm().
+        runtime().block_on(tx.confirm(&core.paths, |kind| {
+            let core = core.clone();
+            async move {
+                if !live {
+                    return Ok(());
+                }
+                tokio::task::spawn_blocking(move || {
+                    let mode = core.settings.get().proxy_mode;
+                    if kind == Reload::Update {
+                        core.apply_with_geo_guard(mode, false)?;
+                    } else {
+                        let params = json!({"source":{"whole":{
+                            "path":core.paths.active_effective_file,
+                            "selection":core.profiles.snapshot().selections
+                        }}});
+                        rpc("config.apply", params)?;
+                        rpc("config.patch", json!({"mode":mode,"mixedPort":0}))?;
+                    }
+                    Ok(())
+                })
+                .await
+                .map_err(|_| AppError::Internal("Geo reload panic".into()))?
+            }
+        }))
+    })();
     if result.is_err() && get_geo_assets_status(&core.paths).pending_restart {
         engine().fault("Geo recovery required")
     }
