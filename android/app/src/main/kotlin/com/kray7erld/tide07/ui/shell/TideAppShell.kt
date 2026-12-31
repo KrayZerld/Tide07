@@ -5,6 +5,7 @@ import android.content.ClipboardManager
 import android.content.Context
 import android.os.Build
 import androidx.compose.animation.AnimatedVisibility
+import androidx.compose.animation.Crossfade
 import androidx.compose.animation.core.tween
 import androidx.compose.animation.fadeIn
 import androidx.compose.animation.fadeOut
@@ -53,6 +54,7 @@ import androidx.compose.ui.geometry.Offset
 import androidx.compose.ui.graphics.Color
 import androidx.compose.ui.graphics.vector.ImageVector
 import androidx.compose.ui.platform.LocalContext
+import androidx.compose.ui.text.font.FontWeight
 import androidx.compose.ui.text.style.TextOverflow
 import androidx.compose.ui.unit.dp
 import androidx.compose.ui.window.Dialog
@@ -119,18 +121,24 @@ fun TideAppShell(
                 .fillMaxSize()
                 .padding(innerPadding),
         ) {
-            when (channel) {
-                TideChannel.CONSOLE -> ConsoleChannel(
-                    viewModel = viewModel,
-                    onRequestStartVpn = onRequestStartVpn,
-                )
-                TideChannel.PROXIES -> ProxiesChannel(viewModel = viewModel)
-                TideChannel.PROFILES -> ProfilesChannel(
-                    viewModel = viewModel,
-                    onRequestScanQr = onRequestScanQr,
-                )
-                TideChannel.CONNECTIONS -> ConnectionsChannel(viewModel = viewModel)
-                TideChannel.CONFIGS -> ConfigsChannel(viewModel = viewModel)
+            Crossfade(
+                targetState = channel,
+                animationSpec = tween(durationMillis = 140),
+                label = "channelFade",
+            ) { current ->
+                when (current) {
+                    TideChannel.CONSOLE -> ConsoleChannel(
+                        viewModel = viewModel,
+                        onRequestStartVpn = onRequestStartVpn,
+                    )
+                    TideChannel.PROXIES -> ProxiesChannel(viewModel = viewModel)
+                    TideChannel.PROFILES -> ProfilesChannel(
+                        viewModel = viewModel,
+                        onRequestScanQr = onRequestScanQr,
+                    )
+                    TideChannel.CONNECTIONS -> ConnectionsChannel(viewModel = viewModel)
+                    TideChannel.CONFIGS -> ConfigsChannel(viewModel = viewModel)
+                }
             }
 
             AnimatedVisibility(
@@ -270,13 +278,13 @@ private fun TideBottomNavigation(
         Row(
             modifier = Modifier
                 .fillMaxWidth()
-                .height(54.dp),
+                .height(58.dp),
             verticalAlignment = Alignment.CenterVertically,
         ) {
             TideChannel.entries.forEach { item ->
                 val isSelected = item == selected
                 val tint = if (isSelected) TideColors.Ink else TideColors.InkMuted
-                Box(
+                Column(
                     modifier = Modifier
                         .weight(1f)
                         .fillMaxHeight()
@@ -294,13 +302,23 @@ private fun TideBottomNavigation(
                                 )
                             }
                         },
-                    contentAlignment = Alignment.Center,
+                    horizontalAlignment = Alignment.CenterHorizontally,
+                    verticalArrangement = Arrangement.Center,
                 ) {
                     Icon(
                         imageVector = channelIcon(item),
                         contentDescription = item.shortLabel,
                         tint = tint,
-                        modifier = Modifier.size(21.dp),
+                        modifier = Modifier.size(19.dp),
+                    )
+                    Spacer(Modifier.height(3.dp))
+                    Text(
+                        text = item.shortLabel,
+                        style = TideText.NavLabel.copy(
+                            color = tint,
+                            fontWeight = if (isSelected) FontWeight.Medium else FontWeight.Normal,
+                        ),
+                        maxLines = 1,
                     )
                 }
             }
@@ -366,7 +384,7 @@ private fun TideColophonDialog(
                 )
                 Box(
                     modifier = Modifier
-                        .size(28.dp)
+                        .size(36.dp)
                         .clip(TideRadii.Control)
                         .clickable(onClick = onDismiss),
                     contentAlignment = Alignment.Center,

@@ -7,19 +7,27 @@ import androidx.compose.material3.Typography
 import androidx.compose.material3.darkColorScheme
 import androidx.compose.runtime.Composable
 import androidx.compose.ui.text.TextStyle
+import androidx.compose.ui.text.font.Font
 import androidx.compose.ui.text.font.FontFamily
 import androidx.compose.ui.text.font.FontWeight
 import androidx.compose.ui.unit.dp
 import androidx.compose.ui.unit.sp
+import com.kray7erld.tide07.R
 
-// Offline font hook: drop inter_*.ttf / jetbrains_mono_*.ttf into res/font/ to bind custom FontFamily.
+// Offline sans hook: drop inter_*.ttf into res/font/ to bind custom Sans FontFamily.
 val TideSansFamily: FontFamily = FontFamily.SansSerif
-val TideMonoFamily: FontFamily = FontFamily.Monospace
+val TideMonoFamily: FontFamily = FontFamily(
+    Font(R.font.jetbrains_mono_regular, FontWeight.Normal),
+    Font(R.font.jetbrains_mono_medium, FontWeight.Medium),
+    Font(R.font.jetbrains_mono_semibold, FontWeight.SemiBold),
+    Font(R.font.jetbrains_mono_semibold, FontWeight.Bold),
+)
 
 object TideRadii {
     val Control = RoundedCornerShape(3.dp)
     val Card = RoundedCornerShape(4.dp)
     val Modal = RoundedCornerShape(6.dp)
+    val SheetTop = RoundedCornerShape(topStart = 6.dp, topEnd = 6.dp)
 }
 
 private val TideColorScheme = darkColorScheme(
@@ -187,6 +195,14 @@ object TideText {
         fontSize = 10.5.sp,
         letterSpacing = 0.4.sp,
         fontFeatureSettings = "tnum",
+        color = TideColors.InkMuted,
+    )
+    val NavLabel = TextStyle(
+        fontFamily = TideSansFamily,
+        fontWeight = FontWeight.Normal,
+        fontSize = 10.sp,
+        lineHeight = 12.sp,
+        letterSpacing = 0.2.sp,
         color = TideColors.InkMuted,
     )
 }

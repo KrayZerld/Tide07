@@ -22,7 +22,6 @@ import androidx.compose.material.icons.Icons
 import androidx.compose.material.icons.outlined.Add
 import androidx.compose.material.icons.outlined.MoreHoriz
 import androidx.compose.material.icons.outlined.QrCodeScanner
-import androidx.compose.material3.AlertDialog
 import androidx.compose.material3.DropdownMenu
 import androidx.compose.material3.DropdownMenuItem
 import androidx.compose.material3.Icon
@@ -49,6 +48,7 @@ import com.kray7erld.tide07.ui.model.SubscriptionUserInfo
 import com.kray7erld.tide07.ui.model.TideFormat
 import com.kray7erld.tide07.ui.state.TideViewModel
 import com.kray7erld.tide07.ui.theme.TideColors
+import com.kray7erld.tide07.ui.theme.TideDialogShell
 import com.kray7erld.tide07.ui.theme.TideEditorialTrigger
 import com.kray7erld.tide07.ui.theme.TideEmptyState
 import com.kray7erld.tide07.ui.theme.TideHairline
@@ -229,18 +229,15 @@ fun ProfilesChannel(
     }
 
     pendingDelete?.let { target ->
-        AlertDialog(
-            onDismissRequest = { pendingDelete = null },
-            containerColor = TideColors.Bg,
-            shape = TideRadii.Modal,
-            title = { Text(text = "删除订阅", style = TideText.Title) },
-            text = {
-                Text(
-                    text = "确认删除「${target.name}」？",
-                    style = TideText.BodyMuted,
+        TideDialogShell(
+            title = "删除订阅",
+            onDismiss = { pendingDelete = null },
+            actions = {
+                TideEditorialTrigger(
+                    text = "取消",
+                    underlined = false,
+                    onClick = { pendingDelete = null },
                 )
-            },
-            confirmButton = {
                 TideEditorialTrigger(
                     text = "删除",
                     danger = true,
@@ -250,14 +247,12 @@ fun ProfilesChannel(
                     },
                 )
             },
-            dismissButton = {
-                TideEditorialTrigger(
-                    text = "取消",
-                    underlined = false,
-                    onClick = { pendingDelete = null },
-                )
-            },
-        )
+        ) {
+            Text(
+                text = "确认删除「${target.name}」？",
+                style = TideText.BodyMuted,
+            )
+        }
     }
 }
 
@@ -322,7 +317,7 @@ private fun CompactProfileRow(
             Box {
                 Box(
                     modifier = Modifier
-                        .size(32.dp)
+                        .size(38.dp)
                         .clip(TideRadii.Control)
                         .clickable { menuOpen = true },
                     contentAlignment = Alignment.Center,
@@ -462,41 +457,17 @@ private fun ImportSubscriptionDialog(
     onDismiss: () -> Unit,
     onConfirm: () -> Unit,
 ) {
-    AlertDialog(
-        onDismissRequest = { if (!importing) onDismiss() },
-        containerColor = TideColors.Bg,
-        shape = TideRadii.Modal,
-        title = { Text(text = "导入订阅", style = TideText.Title) },
-        text = {
-            Column(verticalArrangement = Arrangement.spacedBy(12.dp)) {
-                TideUnderlineSearchField(
-                    value = url,
-                    onValueChange = onUrlChange,
-                    placeholder = "https://...",
-                )
-                Row(
-                    modifier = Modifier.fillMaxWidth(),
-                    horizontalArrangement = Arrangement.spacedBy(16.dp),
-                ) {
-                    TideEditorialTrigger(
-                        text = "粘贴剪贴板",
-                        onClick = onPasteClipboard,
-                        enabled = !importing,
-                    )
-                    TideEditorialTrigger(
-                        text = "扫码填入",
-                        onClick = onScanQr,
-                        enabled = !importing,
-                    )
-                }
-                TideUnderlineSearchField(
-                    value = name,
-                    onValueChange = onNameChange,
-                    placeholder = "名称（可选）",
-                )
-            }
-        },
-        confirmButton = {
+    TideDialogShell(
+        title = "导入订阅",
+        onDismiss = onDismiss,
+        dismissEnabled = !importing,
+        actions = {
+            TideEditorialTrigger(
+                text = "取消",
+                enabled = !importing,
+                underlined = false,
+                onClick = onDismiss,
+            )
             TideEditorialTrigger(
                 text = if (importing) "校验中…" else "添加",
                 enabled = !importing && url.isNotBlank(),
@@ -504,15 +475,37 @@ private fun ImportSubscriptionDialog(
                 onClick = onConfirm,
             )
         },
-        dismissButton = {
-            TideEditorialTrigger(
-                text = "取消",
-                enabled = !importing,
-                underlined = false,
-                onClick = onDismiss,
+    ) {
+        Column(verticalArrangement = Arrangement.spacedBy(12.dp)) {
+            TideUnderlineSearchField(
+                value = url,
+                onValueChange = onUrlChange,
+                placeholder = "订阅链接 https://...",
+                leadingIcon = null,
             )
-        },
-    )
+            Row(
+                modifier = Modifier.fillMaxWidth(),
+                horizontalArrangement = Arrangement.spacedBy(16.dp),
+            ) {
+                TideEditorialTrigger(
+                    text = "粘贴剪贴板",
+                    onClick = onPasteClipboard,
+                    enabled = !importing,
+                )
+                TideEditorialTrigger(
+                    text = "扫码填入",
+                    onClick = onScanQr,
+                    enabled = !importing,
+                )
+            }
+            TideUnderlineSearchField(
+                value = name,
+                onValueChange = onNameChange,
+                placeholder = "名称（可选）",
+                leadingIcon = null,
+            )
+        }
+    }
 }
 
 private fun formatExpireLabel(expireSec: Long?): Pair<String, Int> {

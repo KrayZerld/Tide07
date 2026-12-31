@@ -26,7 +26,6 @@ import androidx.compose.foundation.lazy.LazyColumn
 import androidx.compose.foundation.lazy.items
 import androidx.compose.material.icons.Icons
 import androidx.compose.material.icons.outlined.NorthEast
-import androidx.compose.material3.AlertDialog
 import androidx.compose.material3.Checkbox
 import androidx.compose.material3.CheckboxDefaults
 import androidx.compose.material3.Icon
@@ -51,6 +50,7 @@ import com.kray7erld.tide07.ui.model.PerAppProxyMode
 import com.kray7erld.tide07.ui.model.TideFormat
 import com.kray7erld.tide07.ui.state.TideViewModel
 import com.kray7erld.tide07.ui.theme.TideColors
+import com.kray7erld.tide07.ui.theme.TideDialogShell
 import com.kray7erld.tide07.ui.theme.TideEditorialTrigger
 import com.kray7erld.tide07.ui.theme.TideHairline
 import com.kray7erld.tide07.ui.theme.TideInlineSwitch
@@ -339,32 +339,11 @@ private fun PersonalRulesDialog(
     var directText by rememberSaveable { mutableStateOf(initialDirect.joinToString("\n")) }
     var proxyText by rememberSaveable { mutableStateOf(initialProxy.joinToString("\n")) }
 
-    AlertDialog(
-        onDismissRequest = onDismiss,
-        containerColor = TideColors.Bg,
-        shape = TideRadii.Modal,
-        title = { Text(text = "个人分流规则", style = TideText.Title) },
-        text = {
-            Column(verticalArrangement = Arrangement.spacedBy(10.dp)) {
-                Text(text = "始终直连（每行一条）", style = TideText.Caption)
-                TideTextField(
-                    value = directText,
-                    onValueChange = { directText = it },
-                    placeholder = "company.internal\n192.168.50.0/24",
-                    singleLine = false,
-                    modifier = Modifier.height(92.dp),
-                )
-                Text(text = "始终代理（每行一条）", style = TideText.Caption)
-                TideTextField(
-                    value = proxyText,
-                    onValueChange = { proxyText = it },
-                    placeholder = "example.org\nopenai.com",
-                    singleLine = false,
-                    modifier = Modifier.height(92.dp),
-                )
-            }
-        },
-        confirmButton = {
+    TideDialogShell(
+        title = "个人分流规则",
+        onDismiss = onDismiss,
+        actions = {
+            TideEditorialTrigger(text = "取消", underlined = false, onClick = onDismiss)
             TideEditorialTrigger(
                 text = "保存",
                 active = true,
@@ -376,10 +355,26 @@ private fun PersonalRulesDialog(
                 },
             )
         },
-        dismissButton = {
-            TideEditorialTrigger(text = "取消", underlined = false, onClick = onDismiss)
-        },
-    )
+    ) {
+        Column(verticalArrangement = Arrangement.spacedBy(10.dp)) {
+            Text(text = "始终直连（每行一条）", style = TideText.Caption)
+            TideTextField(
+                value = directText,
+                onValueChange = { directText = it },
+                placeholder = "company.internal\n192.168.50.0/24",
+                singleLine = false,
+                modifier = Modifier.height(92.dp),
+            )
+            Text(text = "始终代理（每行一条）", style = TideText.Caption)
+            TideTextField(
+                value = proxyText,
+                onValueChange = { proxyText = it },
+                placeholder = "example.org\nopenai.com",
+                singleLine = false,
+                modifier = Modifier.height(92.dp),
+            )
+        }
+    }
 }
 
 private data class InstalledAppEntry(
@@ -438,86 +433,12 @@ private fun PerAppSelectorDialog(
         )
     }
 
-    AlertDialog(
-        onDismissRequest = onDismiss,
-        containerColor = TideColors.Bg,
-        shape = TideRadii.Modal,
-        title = { Text(text = "${config.mode.label}（${selected.size}）", style = TideText.Title) },
-        text = {
-            Column(verticalArrangement = Arrangement.spacedBy(8.dp)) {
-                TideUnderlineSearchField(
-                    value = search,
-                    onValueChange = { search = it },
-                    placeholder = "搜索应用…",
-                )
-                Row(
-                    modifier = Modifier.fillMaxWidth(),
-                    horizontalArrangement = Arrangement.SpaceBetween,
-                    verticalAlignment = Alignment.CenterVertically,
-                ) {
-                    TideEditorialTrigger(
-                        text = if (showSystem) "隐藏系统" else "显示系统",
-                        active = showSystem,
-                        underlined = false,
-                        onClick = { showSystem = !showSystem },
-                    )
-                    TideEditorialTrigger(
-                        text = "清空",
-                        onClick = { selected = emptySet() },
-                        enabled = selected.isNotEmpty(),
-                    )
-                }
-                LazyColumn(
-                    modifier = Modifier
-                        .fillMaxWidth()
-                        .height(300.dp)
-                        .clip(TideRadii.Control)
-                        .background(TideColors.Darkroom)
-                        .border(1.dp, TideColors.Rule, TideRadii.Control),
-                ) {
-                    items(visible, key = { it.packageName }) { app ->
-                        val checked = selected.contains(app.packageName)
-                        Row(
-                            modifier = Modifier
-                                .fillMaxWidth()
-                                .clickable {
-                                    selected = if (checked) selected - app.packageName else selected + app.packageName
-                                }
-                                .padding(horizontal = 10.dp, vertical = 6.dp),
-                            verticalAlignment = Alignment.CenterVertically,
-                        ) {
-                            Checkbox(
-                                checked = checked,
-                                onCheckedChange = {
-                                    selected = if (it) selected + app.packageName else selected - app.packageName
-                                },
-                                colors = CheckboxDefaults.colors(
-                                    checkedColor = TideColors.BrandSignal,
-                                    checkmarkColor = TideColors.Ink,
-                                    uncheckedColor = TideColors.InkMuted,
-                                ),
-                            )
-                            Column(modifier = Modifier.weight(1f)) {
-                                Text(
-                                    text = app.label,
-                                    style = TideText.Body,
-                                    maxLines = 1,
-                                    overflow = TextOverflow.Ellipsis,
-                                )
-                                Text(
-                                    text = app.packageName,
-                                    style = TideText.Caption,
-                                    maxLines = 1,
-                                    overflow = TextOverflow.Ellipsis,
-                                )
-                            }
-                        }
-                    }
-                }
-            }
-        },
-        confirmButton = {
-            val allowSave = config.mode != PerAppProxyMode.ONLY || selected.isNotEmpty()
+    val allowSave = config.mode != PerAppProxyMode.ONLY || selected.isNotEmpty()
+    TideDialogShell(
+        title = "${config.mode.label}（${selected.size}）",
+        onDismiss = onDismiss,
+        actions = {
+            TideEditorialTrigger(text = "取消", underlined = false, onClick = onDismiss)
             TideEditorialTrigger(
                 text = "保存",
                 enabled = allowSave,
@@ -526,10 +447,79 @@ private fun PerAppSelectorDialog(
                 onClick = { onSave(config.copy(packages = selected)) },
             )
         },
-        dismissButton = {
-            TideEditorialTrigger(text = "取消", underlined = false, onClick = onDismiss)
-        },
-    )
+    ) {
+        Column(verticalArrangement = Arrangement.spacedBy(8.dp)) {
+            TideUnderlineSearchField(
+                value = search,
+                onValueChange = { search = it },
+                placeholder = "搜索应用…",
+            )
+            Row(
+                modifier = Modifier.fillMaxWidth(),
+                horizontalArrangement = Arrangement.SpaceBetween,
+                verticalAlignment = Alignment.CenterVertically,
+            ) {
+                TideEditorialTrigger(
+                    text = if (showSystem) "隐藏系统" else "显示系统",
+                    active = showSystem,
+                    underlined = false,
+                    onClick = { showSystem = !showSystem },
+                )
+                TideEditorialTrigger(
+                    text = "清空",
+                    onClick = { selected = emptySet() },
+                    enabled = selected.isNotEmpty(),
+                )
+            }
+            LazyColumn(
+                modifier = Modifier
+                    .fillMaxWidth()
+                    .height(300.dp)
+                    .clip(TideRadii.Control)
+                    .background(TideColors.Darkroom)
+                    .border(1.dp, TideColors.Rule, TideRadii.Control),
+            ) {
+                items(visible, key = { it.packageName }) { app ->
+                    val checked = selected.contains(app.packageName)
+                    Row(
+                        modifier = Modifier
+                            .fillMaxWidth()
+                            .clickable {
+                                selected = if (checked) selected - app.packageName else selected + app.packageName
+                            }
+                            .padding(horizontal = 10.dp, vertical = 6.dp),
+                        verticalAlignment = Alignment.CenterVertically,
+                    ) {
+                        Checkbox(
+                            checked = checked,
+                            onCheckedChange = {
+                                selected = if (it) selected + app.packageName else selected - app.packageName
+                            },
+                            colors = CheckboxDefaults.colors(
+                                checkedColor = TideColors.BrandSignal,
+                                checkmarkColor = TideColors.Ink,
+                                uncheckedColor = TideColors.InkMuted,
+                            ),
+                        )
+                        Column(modifier = Modifier.weight(1f)) {
+                            Text(
+                                text = app.label,
+                                style = TideText.Body,
+                                maxLines = 1,
+                                overflow = TextOverflow.Ellipsis,
+                            )
+                            Text(
+                                text = app.packageName,
+                                style = TideText.Caption,
+                                maxLines = 1,
+                                overflow = TextOverflow.Ellipsis,
+                            )
+                        }
+                    }
+                }
+            }
+        }
+    }
 }
 
 private fun formatGeoTime(unix: Long): String {

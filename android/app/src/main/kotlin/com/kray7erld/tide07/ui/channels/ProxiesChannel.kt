@@ -58,7 +58,9 @@ import com.kray7erld.tide07.ui.theme.TideColors
 import com.kray7erld.tide07.ui.theme.TideEditorialTrigger
 import com.kray7erld.tide07.ui.theme.TideEmptyState
 import com.kray7erld.tide07.ui.theme.TideHairline
+import com.kray7erld.tide07.ui.theme.TideIndeterminateRule
 import com.kray7erld.tide07.ui.theme.TideRadii
+import com.kray7erld.tide07.ui.theme.TideSheetDragHandle
 import com.kray7erld.tide07.ui.theme.TideSignalDot
 import com.kray7erld.tide07.ui.theme.TideText
 import com.kray7erld.tide07.ui.theme.TideUnderlineSearchField
@@ -363,7 +365,13 @@ fun ProxiesChannel(viewModel: TideViewModel) {
                     )
                 }
             }
-            TideHairline()
+            if (delayState.running) {
+                TideIndeterminateRule()
+            } else {
+                TideHairline()
+            }
+        } else if (delayState.running) {
+            TideIndeterminateRule()
         }
 
         // Body: 2-Column Swiss Precision Node Grid
@@ -417,6 +425,7 @@ fun ProxiesChannel(viewModel: TideViewModel) {
                         rawType = rawType,
                         isSubGroup = isSubGroup,
                         isBuiltinDirect = isBuiltinDirect,
+                        showSubSource = snapshot.poolMode,
                         delayMs = delayMs,
                         selected = isSelected,
                         favorite = isFav,
@@ -435,6 +444,8 @@ fun ProxiesChannel(viewModel: TideViewModel) {
         ModalBottomSheet(
             onDismissRequest = { showGroupSheet = false },
             sheetState = sheetState,
+            shape = TideRadii.SheetTop,
+            dragHandle = { TideSheetDragHandle() },
             containerColor = TideColors.Bg,
             contentColor = TideColors.Ink,
         ) {
@@ -527,6 +538,7 @@ private fun PrecisionNodeTile(
     rawType: String?,
     isSubGroup: Boolean,
     isBuiltinDirect: Boolean,
+    showSubSource: Boolean,
     delayMs: Int?,
     selected: Boolean,
     favorite: Boolean,
@@ -537,6 +549,11 @@ private fun PrecisionNodeTile(
         if (isSubGroup) null else parseNormalizedNode(name)
     }
     val protoLabel = if (isSubGroup) "GROUP" else shortProtocolLabel(rawType)
+    val metaLabel = if (showSubSource && parsed != null && parsed.subName.isNotBlank()) {
+        "$protoLabel · ${parsed.subName}"
+    } else {
+        protoLabel
+    }
     val isTimeoutOrFail = delayMs != null && delayMs <= 0
     val delayColor = when {
         delayMs == null -> TideColors.InkMuted
@@ -617,14 +634,14 @@ private fun PrecisionNodeTile(
             )
         }
 
-        // Bottom Row: Protocol + Compact Star
+        // Bottom Row: Protocol (+ Source in Pool Mode) + Compact Star
         Row(
             modifier = Modifier.fillMaxWidth(),
             verticalAlignment = Alignment.CenterVertically,
             horizontalArrangement = Arrangement.SpaceBetween,
         ) {
             Text(
-                text = protoLabel,
+                text = metaLabel,
                 style = TideText.Caption,
                 maxLines = 1,
                 overflow = TextOverflow.Ellipsis,
@@ -634,13 +651,14 @@ private fun PrecisionNodeTile(
             if (!isSubGroup && !isBuiltinDirect) {
                 Box(
                     modifier = Modifier
-                        .size(24.dp)
+                        .size(32.dp)
+                        .clip(TideRadii.Control)
                         .clickable(onClick = onToggleFavorite),
                     contentAlignment = Alignment.CenterEnd,
                 ) {
                     Icon(
                         imageVector = if (favorite) Icons.Filled.Star else Icons.Outlined.StarBorder,
-                        contentDescription = "Favorite",
+                        contentDescription = "收藏",
                         tint = if (favorite) TideColors.BrandSignal else TideColors.InkMuted.copy(alpha = 0.55f),
                         modifier = Modifier.size(14.dp),
                     )

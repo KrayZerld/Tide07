@@ -1,11 +1,13 @@
 package com.kray7erld.tide07.ui.theme
 
+import androidx.compose.animation.core.LinearEasing
 import androidx.compose.animation.core.RepeatMode
 import androidx.compose.animation.core.animateFloat
 import androidx.compose.animation.core.infiniteRepeatable
 import androidx.compose.animation.core.rememberInfiniteTransition
 import androidx.compose.animation.core.tween
 import androidx.compose.foundation.BorderStroke
+import androidx.compose.foundation.Canvas
 import androidx.compose.foundation.background
 import androidx.compose.foundation.border
 import androidx.compose.foundation.clickable
@@ -15,6 +17,7 @@ import androidx.compose.foundation.layout.Column
 import androidx.compose.foundation.layout.ColumnScope
 import androidx.compose.foundation.layout.PaddingValues
 import androidx.compose.foundation.layout.Row
+import androidx.compose.foundation.layout.RowScope
 import androidx.compose.foundation.layout.Spacer
 import androidx.compose.foundation.layout.defaultMinSize
 import androidx.compose.foundation.layout.fillMaxWidth
@@ -50,11 +53,13 @@ import androidx.compose.ui.focus.onFocusChanged
 import androidx.compose.ui.geometry.Offset
 import androidx.compose.ui.graphics.Color
 import androidx.compose.ui.graphics.SolidColor
+import androidx.compose.ui.graphics.vector.ImageVector
 import androidx.compose.ui.text.font.FontWeight
 import androidx.compose.ui.text.style.TextDecoration
 import androidx.compose.ui.text.style.TextOverflow
 import androidx.compose.ui.unit.Dp
 import androidx.compose.ui.unit.dp
+import androidx.compose.ui.window.Dialog
 
 @Composable
 fun TideCard(
@@ -570,6 +575,7 @@ fun TideUnderlineSearchField(
     onValueChange: (String) -> Unit,
     placeholder: String,
     modifier: Modifier = Modifier,
+    leadingIcon: ImageVector? = Icons.Outlined.Search,
 ) {
     var focused by remember { mutableStateOf(false) }
     val ruleColor = if (focused) TideColors.Ink else TideColors.Rule
@@ -589,13 +595,15 @@ fun TideUnderlineSearchField(
             .padding(vertical = 8.dp),
         verticalAlignment = Alignment.CenterVertically,
     ) {
-        Icon(
-            imageVector = Icons.Outlined.Search,
-            contentDescription = null,
-            tint = TideColors.InkMuted,
-            modifier = Modifier.size(15.dp),
-        )
-        Spacer(Modifier.width(8.dp))
+        if (leadingIcon != null) {
+            Icon(
+                imageVector = leadingIcon,
+                contentDescription = null,
+                tint = TideColors.InkMuted,
+                modifier = Modifier.size(15.dp),
+            )
+            Spacer(Modifier.width(8.dp))
+        }
         Box(modifier = Modifier.weight(1f)) {
             if (value.isEmpty()) {
                 Text(
@@ -617,20 +625,159 @@ fun TideUnderlineSearchField(
             )
         }
         if (value.isNotEmpty()) {
-            Spacer(Modifier.width(6.dp))
+            Spacer(Modifier.width(4.dp))
             Box(
                 modifier = Modifier
-                    .size(24.dp)
+                    .size(34.dp)
+                    .clip(TideRadii.Control)
                     .clickable { onValueChange("") },
                 contentAlignment = Alignment.Center,
             ) {
                 Icon(
                     imageVector = Icons.Outlined.Close,
-                    contentDescription = "Clear",
+                    contentDescription = "清空",
                     tint = TideColors.InkMuted,
                     modifier = Modifier.size(14.dp),
                 )
             }
+        }
+    }
+}
+
+@Composable
+fun TideDialogShell(
+    title: String,
+    onDismiss: () -> Unit,
+    modifier: Modifier = Modifier,
+    eyebrow: String? = null,
+    dismissEnabled: Boolean = true,
+    actions: @Composable RowScope.() -> Unit,
+    content: @Composable ColumnScope.() -> Unit,
+) {
+    Dialog(onDismissRequest = { if (dismissEnabled) onDismiss() }) {
+        Column(
+            modifier = modifier
+                .fillMaxWidth()
+                .clip(TideRadii.Modal)
+                .background(TideColors.Bg)
+                .border(1.dp, TideColors.RuleStrong, TideRadii.Modal),
+        ) {
+            Row(
+                modifier = Modifier
+                    .fillMaxWidth()
+                    .padding(start = 16.dp, end = 10.dp, top = 12.dp, bottom = 12.dp),
+                verticalAlignment = Alignment.CenterVertically,
+                horizontalArrangement = Arrangement.SpaceBetween,
+            ) {
+                Column(modifier = Modifier.weight(1f)) {
+                    if (!eyebrow.isNullOrBlank()) {
+                        Text(text = eyebrow, style = TideText.Eyebrow)
+                        Spacer(Modifier.height(2.dp))
+                    }
+                    Text(
+                        text = title,
+                        style = TideText.Title,
+                        maxLines = 1,
+                        overflow = TextOverflow.Ellipsis,
+                    )
+                }
+                Box(
+                    modifier = Modifier
+                        .size(36.dp)
+                        .clip(TideRadii.Control)
+                        .clickable(enabled = dismissEnabled, onClick = onDismiss),
+                    contentAlignment = Alignment.Center,
+                ) {
+                    Icon(
+                        imageVector = Icons.Outlined.Close,
+                        contentDescription = "关闭",
+                        tint = TideColors.InkSecondary,
+                        modifier = Modifier.size(16.dp),
+                    )
+                }
+            }
+            TideHairline()
+
+            Column(
+                modifier = Modifier
+                    .fillMaxWidth()
+                    .padding(horizontal = 16.dp, vertical = 16.dp),
+                content = content,
+            )
+
+            TideHairline()
+            Row(
+                modifier = Modifier
+                    .fillMaxWidth()
+                    .padding(horizontal = 14.dp, vertical = 8.dp),
+                horizontalArrangement = Arrangement.spacedBy(16.dp, Alignment.End),
+                verticalAlignment = Alignment.CenterVertically,
+                content = actions,
+            )
+        }
+    }
+}
+
+@Composable
+fun TideSheetDragHandle(modifier: Modifier = Modifier) {
+    Column(
+        modifier = modifier.fillMaxWidth(),
+        horizontalAlignment = Alignment.CenterHorizontally,
+    ) {
+        Box(
+            modifier = Modifier
+                .fillMaxWidth()
+                .height(1.dp)
+                .background(TideColors.RuleStrong),
+        )
+        Box(
+            modifier = Modifier
+                .padding(top = 10.dp, bottom = 12.dp)
+                .width(28.dp)
+                .height(2.dp)
+                .background(TideColors.RuleStrong),
+        )
+    }
+}
+
+@Composable
+fun TideIndeterminateRule(
+    modifier: Modifier = Modifier,
+    color: Color = TideColors.BrandSignal,
+    trackColor: Color = TideColors.Rule,
+) {
+    val transition = rememberInfiniteTransition(label = "tideIndeterminateRule")
+    val progress by transition.animateFloat(
+        initialValue = -0.35f,
+        targetValue = 1.35f,
+        animationSpec = infiniteRepeatable(
+            animation = tween(durationMillis = 1250, easing = LinearEasing),
+            repeatMode = RepeatMode.Restart,
+        ),
+        label = "tideIndeterminateRulePos",
+    )
+    Canvas(
+        modifier = modifier
+            .fillMaxWidth()
+            .height(1.5.dp),
+    ) {
+        val y = size.height / 2f
+        drawLine(
+            color = trackColor,
+            start = Offset(0f, y),
+            end = Offset(size.width, y),
+            strokeWidth = 1.dp.toPx(),
+        )
+        val segWidth = size.width * 0.32f
+        val startX = (progress * size.width).coerceIn(0f, size.width)
+        val endX = (progress * size.width + segWidth).coerceIn(0f, size.width)
+        if (endX > startX) {
+            drawLine(
+                color = color,
+                start = Offset(startX, y),
+                end = Offset(endX, y),
+                strokeWidth = size.height,
+            )
         }
     }
 }
