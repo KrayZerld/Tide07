@@ -94,6 +94,7 @@ fun ConsoleChannel(
     val isStandby = snapshot.phase == CorePhase.STANDBY
     val isFaulted = snapshot.phase == CorePhase.FAULTED
     val isStarting = busyAction == "startVpn" || busyAction == "stopVpn" || snapshot.phase.isBusy
+    val faultError = snapshot.lastError?.takeIf { it.isNotBlank() }
 
     val activeNodeLabel = primaryGroup?.now?.ifBlank { null }
         ?: if (snapshot.profiles.isEmpty()) "先导入订阅" else "选择节点"
@@ -205,9 +206,9 @@ fun ConsoleChannel(
                     enabled = !isStarting,
                 )
             }
-        } else if (isFaulted && !snapshot.lastError.isNullOrBlank()) {
+        } else if (isFaulted && faultError != null) {
             Text(
-                text = snapshot.lastError,
+                text = faultError,
                 style = TideText.Caption.copy(color = TideColors.Danger),
                 maxLines = 2,
                 overflow = TextOverflow.Ellipsis,
