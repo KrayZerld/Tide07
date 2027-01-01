@@ -2,7 +2,7 @@
 # Single source of truth: embedded as offline fallback at compile time and
 # hot-updatable via Routing Resources (UPDATE ALL).
 version: 1
-revision: 1
+revision: 2
 rules:
   # 1. Local / private networks, virtual LAN (Tailscale/CGNAT), and Windows NCSI probes
   - "GEOSITE,private,DIRECT"
@@ -34,6 +34,9 @@ rules:
   - "DOMAIN-SUFFIX,gemini.google.com,AI"
   - "DOMAIN-SUFFIX,aistudio.google.com,AI"
   - "DOMAIN-SUFFIX,generativelanguage.googleapis.com,AI"
+  - "DOMAIN,jetski-webchannel.googleapis.com,AI"
+  - "DOMAIN-KEYWORD,antigravity-,AI"
+  - "DOMAIN-SUFFIX,githubcopilot.com,AI"
 
   # 3. Steam: keep desktop client API & game download CDNs DIRECT; route store/community/external API to STEAM
   - "AND,((PROCESS-NAME,steam.exe),(DOMAIN,api.steampowered.com)),DIRECT"
@@ -57,6 +60,8 @@ rules:
   - "DOMAIN-SUFFIX,steamusercontent-a.akamaihd.net,STEAM"
   - "DOMAIN-SUFFIX,steamuserimages-a.akamaihd.net,STEAM"
   - "DOMAIN-SUFFIX,steamvideo-a.akamaihd.net,STEAM"
+  - "DOMAIN-KEYWORD,steamcloud,STEAM"
+  - "DOMAIN-SUFFIX,steamdb.info,STEAM"
 
   # 4. Explicit overseas / proxy-required traffic (matched before CN to prevent DNS-poisoning misroutes)
   - "IP-CIDR,91.108.0.0/16,PROXY,no-resolve"
@@ -79,16 +84,34 @@ rules:
   # 5. Mainland China, domestic CDN mirrors (Apple/Microsoft CN), Windows/Edge updates, telemetry, and OCSP
   #    (placed before `geolocation-!cn` so domestic Microsoft/Bing/CN endpoints are not hijacked into PROXY)
   - "DOMAIN,cn.bing.com,DIRECT"
+  - "DOMAIN-SUFFIX,mm.bing.net,DIRECT"
+  - "DOMAIN,th.bing.com,DIRECT"
+  - "DOMAIN,c.bing.com,DIRECT"
+  - "DOMAIN,vcf.bing.com,DIRECT"
+  - "DOMAIN,r.bing.com,DIRECT"
   - "DOMAIN-SUFFIX,delivery.mp.microsoft.com,DIRECT"
-  - "DOMAIN-SUFFIX,do.dsp.mp.microsoft.com,DIRECT"
+  - "DOMAIN-SUFFIX,dsp.mp.microsoft.com,DIRECT"
+  - "DOMAIN-SUFFIX,dsx.mp.microsoft.com,DIRECT"
   - "DOMAIN-SUFFIX,update.microsoft.com,DIRECT"
   - "DOMAIN-SUFFIX,windowsupdate.com,DIRECT"
   - "DOMAIN-SUFFIX,smartscreen.microsoft.com,DIRECT"
   - "DOMAIN-SUFFIX,events.data.microsoft.com,DIRECT"
   - "DOMAIN,settings-win.data.microsoft.com,DIRECT"
   - "DOMAIN,telemetry.visualstudio.microsoft.com,DIRECT"
+  - "DOMAIN-SUFFIX,activity.windows.com,DIRECT"
+  - "DOMAIN,inputsuggestions.msdxcdn.microsoft.com,DIRECT"
+  - "DOMAIN,fd.api.iris.microsoft.com,DIRECT"
+  - "DOMAIN,checkappexec.microsoft.com,DIRECT"
+  - "DOMAIN-SUFFIX,storequality.microsoft.com,DIRECT"
+  - "DOMAIN,storeedge.microsoft.com,DIRECT"
+  - "DOMAIN,licensing.mp.microsoft.com,DIRECT"
+  - "DOMAIN,cs.dds.microsoft.com,DIRECT"
+  - "DOMAIN,aps.prod.windows.com,DIRECT"
   - "DOMAIN-SUFFIX,lencr.org,DIRECT"
   - "DOMAIN,ocsp.digicert.com,DIRECT"
+  - "DOMAIN,oneocsp.microsoft.com,DIRECT"
+  - "DOMAIN-SUFFIX,amazontrust.com,DIRECT"
+  - "DOMAIN,status.rapidssl.com,DIRECT"
   - "GEOSITE,apple-cn,DIRECT"
   - "GEOSITE,microsoft@cn,DIRECT"
   - "GEOSITE,cn,DIRECT"
