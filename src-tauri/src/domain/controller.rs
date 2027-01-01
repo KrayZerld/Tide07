@@ -32,8 +32,8 @@ use crate::domain::subscription::{
     fetch_subscription, sanitize_and_admit_clash_yaml, write_bytes_atomic,
 };
 use crate::domain::win_proxy::{
-    apply_system_proxy_before_write, has_external_system_proxy, restore_system_proxy,
-    verify_loopback_port_owner, RestoreOutcome,
+    apply_system_proxy_before_write, restore_system_proxy, silent_boot_guard,
+    verify_loopback_port_owner, ProxyGuard, RestoreOutcome,
 };
 use crate::shell::config::ConfigStore;
 use crate::shell::error::{AppError, AppResult};
@@ -534,8 +534,11 @@ impl TideController {
         if !self.snapshot().has_profile {
             return None;
         }
-        match has_external_system_proxy() {
-            Ok(true) => {
+        let guard = match silent_boot_guard(
+            &self.paths.proxy_backup_file,
+            PORT_CANDIDATE_START..=PORT_CANDIDATE_END,
+        ) {
+            Ok(None) => {
                 tracing::warn!(
                     "skipping silent auto-connect: external system proxy or PAC is already active"
                 );
@@ -545,10 +548,10 @@ impl TideController {
                 tracing::warn!(%err, "skipping silent auto-connect: failed to inspect system proxy");
                 return None;
             }
-            Ok(false) => {}
-        }
+            Ok(Some(guard)) => guard,
+        };
 
-        match self.connect_with_guard(true).await {
+        match self.connect_with_guard(guard).await {
             Ok(snap) => Some(snap),
             Err(err) => {
                 tracing::warn!(%err, "silent boot auto-connect failed; staying in standby");
@@ -1660,13 +1663,10 @@ impl TideController {
     /// Starts Concord, verifies Mixed Port ownership via `engine.state` +
     /// `GetExtendedTcpTable`, and then takes over Windows system proxy.
     pub async fn connect(&self) -> AppResult<ControllerSnapshot> {
-        self.connect_with_guard(false).await
+        self.connect_with_guard(ProxyGuard::Manual).await
     }
 
-    async fn connect_with_guard(
-        &self,
-        reject_external_manual_proxy: bool,
-    ) -> AppResult<ControllerSnapshot> {
+    async fn connect_with_guard(&self, proxy_guard: ProxyGuard) -> AppResult<ControllerSnapshot> {
         self.ensure_not_shutting_down()?;
         let cancel = self.replace_active_cancel();
         let _guard = self.op_lock.lock().await;
@@ -1708,7 +1708,7 @@ impl TideController {
         });
 
         let outcome = self
-            .connect_inner(&current_index, &cancel, reject_external_manual_proxy)
+            .connect_inner(&current_index, &cancel, &proxy_guard)
             .await;
         match outcome {
             Ok(port) => {
@@ -2820,7 +2820,7 @@ impl TideController {
         &self,
         index: &ProfilesIndex,
         cancel: &CancellationToken,
-        reject_external_manual_proxy: bool,
+        proxy_guard: &ProxyGuard,
     ) -> AppResult<u16> {
         let is_pool = index.pool_mode;
         self.ensure_geo_assets_for_mode(is_pool)?;
@@ -2863,7 +2863,11 @@ impl TideController {
             .ok_or_else(|| AppError::Internal("Concord Sidecar 未运行".to_string()))?;
         let mode = self.snapshot().mode;
 
-        for port in PORT_CANDIDATE_START..=PORT_CANDIDATE_END {
+        let ports = match proxy_guard {
+            ProxyGuard::Resume(_, port) => *port..=*port,
+            _ => PORT_CANDIDATE_START..=PORT_CANDIDATE_END,
+        };
+        for port in ports {
             if self.is_shutting_down() || cancel.is_cancelled() {
                 return Err(AppError::Conflict("连接已取消".to_string()));
             }
@@ -2896,7 +2900,7 @@ impl TideController {
                     &self.paths.proxy_backup_file,
                     port,
                     &session_id,
-                    reject_external_manual_proxy,
+                    proxy_guard,
                     || self.update_snapshot(|s| s.proxy_state = ProxyOwnershipState::Applying),
                 )?;
                 {

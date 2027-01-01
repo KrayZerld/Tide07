@@ -100,6 +100,9 @@ fn evaluate_recovery_decision(
 /// Verifies via Win32 `GetExtendedTcpTable` that `127.0.0.1:<port>` (or
 /// `0.0.0.0:<port>`) is actively in `LISTEN` state and owned by `expected_pid`.
 pub fn verify_loopback_port_owner(port: u16, expected_pid: u32) -> AppResult<bool> {
+    loopback_listener_matches(port, Some(expected_pid))
+}
+fn loopback_listener_matches(port: u16, expected_pid: Option<u32>) -> AppResult<bool> {
     #[cfg(windows)]
     {
         use windows_sys::Win32::Foundation::{ERROR_INSUFFICIENT_BUFFER, NO_ERROR};
@@ -169,7 +172,7 @@ pub fn verify_loopback_port_owner(port: u16, expected_pid: u32) -> AppResult<boo
             if row.dwState == MIB_TCP_STATE_LISTEN as u32
                 && is_loopback_or_any
                 && local_port == port
-                && row.dwOwningPid == expected_pid
+                && expected_pid.is_none_or(|pid| row.dwOwningPid == pid)
             {
                 return Ok(true);
             }
@@ -184,21 +187,97 @@ pub fn verify_loopback_port_owner(port: u16, expected_pid: u32) -> AppResult<boo
     }
 }
 
-/// Returns `true` when Windows currently has an active manual system proxy or
-/// PAC script configured (used by silent autostart to avoid hijacking external
-/// proxy clients such as FlClash).
-pub fn has_external_system_proxy() -> AppResult<bool> {
+pub(crate) enum ProxyGuard {
+    Manual,
+    Strict,
+    Silent(ProxySnapshot),
+    Resume(Box<ProxyRecoveryRecord>, u16),
+}
+
+fn manual_server(snapshot: &ProxySnapshot) -> Option<&str> {
+    snapshot
+        .proxy_server
+        .as_deref()
+        .filter(|s| snapshot.proxy_enable != 0 && !s.trim().is_empty())
+}
+
+pub(crate) fn silent_boot_guard(
+    backup_path: &Path,
+    ports: std::ops::RangeInclusive<u16>,
+) -> AppResult<Option<ProxyGuard>> {
     let current = read_current_proxy()?;
-    let has_manual = current.proxy_enable != 0
-        && current
-            .proxy_server
-            .as_deref()
-            .is_some_and(|s| !s.trim().is_empty());
-    let has_pac = current
+    let record = if manual_server(&current).is_some() {
+        fs::read(backup_path)
+            .ok()
+            .and_then(|raw| serde_json::from_slice(&raw).ok())
+    } else {
+        None
+    };
+    silent_candidate(
+        current,
+        ports,
+        record,
+        || Ok((current_user_sid()?, current_machine_id()?)),
+        |port| loopback_listener_matches(port, None),
+    )
+}
+
+fn silent_candidate(
+    current: ProxySnapshot,
+    ports: std::ops::RangeInclusive<u16>,
+    record: Option<ProxyRecoveryRecord>,
+    identity: impl FnOnce() -> AppResult<(String, String)>,
+    listening: impl FnOnce(u16) -> AppResult<bool>,
+) -> AppResult<Option<ProxyGuard>> {
+    if current
         .auto_config_url
         .as_deref()
-        .is_some_and(|s| !s.trim().is_empty());
-    Ok(has_manual || has_pac)
+        .is_some_and(|s| !s.trim().is_empty())
+    {
+        return Ok(None);
+    }
+    if let Some(server) = manual_server(&current) {
+        let Some(record) = record else {
+            return Ok(None);
+        };
+        let (sid, machine) = identity()?;
+        if record.version != 1
+            || record.session_id.trim().is_empty()
+            || record.owner_sid != sid
+            || record.machine_id != machine
+            || !matches!(
+                record.phase,
+                RecoveryPhase::Applying | RecoveryPhase::Applied
+            )
+            || record.applied != current
+            || evaluate_recovery_decision(&record, &current) != RecoveryDecision::RestoreToBefore
+        {
+            return Ok(None);
+        }
+        let Some(port) = ports
+            .into_iter()
+            .find(|p| server == format!("127.0.0.1:{p}"))
+        else {
+            return Ok(None);
+        };
+        if listening(port)? {
+            return Ok(None);
+        }
+        return Ok(Some(ProxyGuard::Resume(Box::new(record), port)));
+    }
+    Ok(Some(ProxyGuard::Silent(current)))
+}
+
+impl ProxyGuard {
+    // The caller has verified the sidecar PID for this exact port.
+    fn allows(&self, current: &ProxySnapshot, port: u16) -> bool {
+        match self {
+            Self::Manual => true,
+            Self::Strict => manual_server(current).is_none(),
+            Self::Silent(initial) => current == initial,
+            Self::Resume(record, required) => current == &record.applied && *required == port,
+        }
+    }
 }
 
 /// Applies the Windows system proxy for `127.0.0.1:<port>` with full recovery
@@ -224,7 +303,11 @@ pub fn apply_system_proxy_with_guard(
         backup_path,
         port,
         session_id,
-        reject_external_manual_proxy,
+        &if reject_external_manual_proxy {
+            ProxyGuard::Strict
+        } else {
+            ProxyGuard::Manual
+        },
         || {},
     )
 }
@@ -233,11 +316,29 @@ pub(crate) fn apply_system_proxy_before_write(
     backup_path: &Path,
     port: u16,
     session_id: &str,
-    reject_external_manual_proxy: bool,
+    guard: &ProxyGuard,
     before_write: impl FnOnce(),
 ) -> AppResult<ProxyRecoveryRecord> {
     let owner_sid = current_user_sid()?;
     let machine_id = current_machine_id()?;
+
+    // Resume only the exact record inspected before starting the sidecar. Preserve
+    // its original rollback snapshot, since the proxy is already applied.
+    if let ProxyGuard::Resume(expected, _) = guard {
+        let mut existing: ProxyRecoveryRecord = serde_json::from_slice(&fs::read(backup_path)?)?;
+        if &existing != expected.as_ref()
+            || existing.owner_sid != owner_sid
+            || existing.machine_id != machine_id
+            || !guard.allows(&read_current_proxy()?, port)
+        {
+            return Err(AppError::Conflict("系统代理恢复记录或配置已变化".into()));
+        }
+        existing.session_id = session_id.to_string();
+        existing.phase = RecoveryPhase::Applied;
+        before_write();
+        write_bytes_atomic(backup_path, &serde_json::to_vec_pretty(&existing)?)?;
+        return Ok(existing);
+    }
 
     // Never overwrite an unresolved recovery record belonging to this user/machine.
     if backup_path.is_file() {
@@ -263,13 +364,7 @@ pub(crate) fn apply_system_proxy_before_write(
                 .to_string(),
         ));
     }
-    if reject_external_manual_proxy
-        && before.proxy_enable != 0
-        && before
-            .proxy_server
-            .as_deref()
-            .is_some_and(|s| !s.trim().is_empty())
-    {
+    if !guard.allows(&before, port) {
         return Err(AppError::Conflict(
             "检测到外部系统代理已启用，已取消开机静默自动连接。".to_string(),
         ));
@@ -298,7 +393,7 @@ pub(crate) fn apply_system_proxy_before_write(
 
     // Narrow cross-process TOCTOU window (e.g. concurrent FlClash startup): re-check
     // current proxy snapshot immediately before writing the registry.
-    if reject_external_manual_proxy {
+    if !matches!(guard, ProxyGuard::Manual) {
         let recheck = read_current_proxy()?;
         if recheck != record.before {
             let _ = fs::remove_file(backup_path);
@@ -632,6 +727,79 @@ fn write_system_proxy(_snapshot: &ProxySnapshot) -> AppResult<()> {
 
 #[cfg(test)]
 mod tests {
+    #[test]
+    fn silent_boot_requires_unused_unchanged_local_endpoint() {
+        let mut s = ProxySnapshot {
+            proxy_enable: 1,
+            proxy_server: Some("127.0.0.1:7890".into()),
+            proxy_override: None,
+            auto_config_url: None,
+        };
+        let record = sample_record(RecoveryPhase::Applied);
+        let candidate = |s: &ProxySnapshot, history, busy| {
+            silent_candidate(
+                s.clone(),
+                7890..=7910,
+                history,
+                || Ok((record.owner_sid.clone(), record.machine_id.clone())),
+                |_| Ok(busy),
+            )
+            .unwrap()
+        };
+        assert!(candidate(&s, None, false).is_none());
+        s = record.applied.clone();
+        assert!(candidate(&s, None, false).is_none());
+        for bad in [
+            ProxyRecoveryRecord {
+                owner_sid: "foreign".into(),
+                ..record.clone()
+            },
+            ProxyRecoveryRecord {
+                machine_id: "other".into(),
+                ..record.clone()
+            },
+            ProxyRecoveryRecord {
+                applied: ProxySnapshot {
+                    proxy_server: Some("127.0.0.1:7891".into()),
+                    ..s.clone()
+                },
+                ..record.clone()
+            },
+            ProxyRecoveryRecord {
+                applied: ProxySnapshot {
+                    proxy_override: None,
+                    ..s.clone()
+                },
+                ..record.clone()
+            },
+            ProxyRecoveryRecord {
+                before: s.clone(),
+                ..record.clone()
+            },
+            ProxyRecoveryRecord {
+                version: 0,
+                ..record.clone()
+            },
+        ] {
+            assert!(candidate(&s, Some(bad), false).is_none());
+        }
+        let check = |s: &ProxySnapshot, busy| candidate(s, Some(record.clone()), busy);
+        assert!(check(&s, true).is_none());
+        let guard = check(&s, false).unwrap();
+        assert!(guard.allows(&s, 7890));
+        assert!(!guard.allows(&s, 7891));
+        assert!(!ProxyGuard::Strict.allows(&s, 7890));
+        s.proxy_override = Some("changed".into());
+        assert!(!guard.allows(&s, 7890));
+        for server in ["127.0.0.1:8888", "192.168.0.1:7890", "http=127.0.0.1:7890"] {
+            s.proxy_server = Some(server.into());
+            assert!(check(&s, false).is_none());
+        }
+        s.proxy_enable = 0;
+        assert!(check(&s, false).is_some());
+        s.auto_config_url = Some("http://localhost/test.pac".into());
+        assert!(check(&s, false).is_none());
+    }
     use super::*;
 
     fn sample_record(phase: RecoveryPhase) -> ProxyRecoveryRecord {
@@ -710,6 +878,7 @@ mod tests {
         let port = listener.local_addr().unwrap().port();
         let pid = std::process::id();
 
+        assert!(loopback_listener_matches(port, None).unwrap());
         assert!(verify_loopback_port_owner(port, pid).unwrap());
         assert!(!verify_loopback_port_owner(port, pid.wrapping_add(9999)).unwrap());
     }

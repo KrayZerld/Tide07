@@ -4,13 +4,21 @@ import android.app.Application
 import androidx.lifecycle.AndroidViewModel
 import com.kray7erld.tide07.ipc.TideControlClient
 import com.kray7erld.tide07.ui.model.ConnectionsPageState
-import com.kray7erld.tide07.ui.model.CorePhase
+import com.kray7erld.tide07.ui.model.DelayEnd
 import com.kray7erld.tide07.ui.model.DelayTestState
 import com.kray7erld.tide07.ui.model.ExitIpInfo
 import com.kray7erld.tide07.ui.model.LogEntryItem
 import com.kray7erld.tide07.ui.model.PerAppProxyConfig
 import com.kray7erld.tide07.ui.model.ProxyGroupInfo
-import com.kray7erld.tide07.ui.model.ServiceProbeItem
+import com.kray7erld.tide07.ui.model.ServiceProbeState
+import com.kray7erld.tide07.ui.model.ProxyGroupsResult
+import com.kray7erld.tide07.ui.model.CorePhase
+import com.kray7erld.tide07.ui.model.CoreSettingsDto
+import androidx.lifecycle.viewModelScope
+import kotlinx.coroutines.Job
+import kotlinx.coroutines.delay
+import kotlinx.coroutines.launch
+import java.util.UUID
 import com.kray7erld.tide07.ui.model.TideChannel
 import com.kray7erld.tide07.ui.model.TideParsers
 import com.kray7erld.tide07.ui.model.TideSnapshot
@@ -56,17 +64,13 @@ class TideViewModel(application: Application) : AndroidViewModel(application) {
     private val _exitIp = MutableStateFlow<ExitIpInfo?>(null)
     val exitIp: StateFlow<ExitIpInfo?> = _exitIp.asStateFlow()
 
-    private val _serviceProbes = MutableStateFlow<List<ServiceProbeItem>>(emptyList())
-    val serviceProbes: StateFlow<List<ServiceProbeItem>> = _serviceProbes.asStateFlow()
+    private val _serviceProbes = MutableStateFlow(ServiceProbeState())
+    val serviceProbes = _serviceProbes.asStateFlow()
 
-    private val _probingDiagnostics = MutableStateFlow(false)
-    val probingDiagnostics: StateFlow<Boolean> = _probingDiagnostics.asStateFlow()
-
+    private val _exitStale = MutableStateFlow(false)
+    val exitStale = _exitStale.asStateFlow()
     private val _probingExitIp = MutableStateFlow(false)
     val probingExitIp: StateFlow<Boolean> = _probingExitIp.asStateFlow()
-
-    private val _probingServices = MutableStateFlow(false)
-    val probingServices: StateFlow<Boolean> = _probingServices.asStateFlow()
 
     private val _connections = MutableStateFlow(ConnectionsPageState())
     val connections: StateFlow<ConnectionsPageState> = _connections.asStateFlow()
@@ -77,8 +81,48 @@ class TideViewModel(application: Application) : AndroidViewModel(application) {
     private var logsInFlight: Boolean = false
     private var connRequestGen: Long = 0L
 
-    private val _busyAction = MutableStateFlow<String?>(null)
-    val busyAction: StateFlow<String?> = _busyAction.asStateFlow()
+    private val _tunnelBusy = MutableStateFlow(false)
+    val tunnelBusy = _tunnelBusy.asStateFlow()
+    private val _importingProfile = MutableStateFlow(false)
+    val importingProfile = _importingProfile.asStateFlow()
+    private val _updatingGeo = MutableStateFlow(false)
+    val updatingGeo = _updatingGeo.asStateFlow()
+    private val _profileActions = MutableStateFlow<Map<String, String>>(emptyMap())
+    val profileActions = _profileActions.asStateFlow()
+    private val pendingCommands = mutableSetOf<String>()
+    private val probes = ProbeVersion()
+    private var groupGeneration = 0L
+    private var liveSession = 0L
+
+    private val _lastKnownGroups = MutableStateFlow<List<ProxyGroupInfo>>(emptyList())
+    val lastKnownGroups = _lastKnownGroups.asStateFlow()
+    private val _primaryGroupName = MutableStateFlow<String?>(null)
+    val primaryGroupName = _primaryGroupName.asStateFlow()
+    private val _standbyStarting = MutableStateFlow(false)
+    val standbyStarting = _standbyStarting.asStateFlow()
+    private val intents = LifecycleIntents()
+    private var afterStandby: (() -> Unit)? = null
+    private var awaitingBaseline = false
+    private var selecting = false
+    private var pendingSelection: Pair<String, String>? = null
+    private var diagnosticsJob: Job? = null
+    private var delayTimeout: Job? = null
+    private var route: DiagnosticRoute? = null
+
+    private fun invalidateRoute() {
+        route = null
+        probes.invalidate()
+        diagnosticsJob?.cancel()
+        val old = _serviceProbes.value
+        if (old.running && old.runId != null) cancelServices(old.runId)
+        _serviceProbes.value = ServiceProbeState()
+        _probingExitIp.value = false
+        _exitStale.value = _exitIp.value != null
+    }
+
+    private fun cancelServices(runId: Long) {
+        client.dispatchCommand(JSONObject().put("cmd", "cancelServiceProbe").put("runId", runId)) {}
+    }
 
     private val _toasts = MutableSharedFlow<UiToast>(extraBufferCapacity = 16)
     val toasts: SharedFlow<UiToast> = _toasts.asSharedFlow()
@@ -89,11 +133,7 @@ class TideViewModel(application: Application) : AndroidViewModel(application) {
 
     fun selectChannel(next: TideChannel) {
         _channel.value = next
-        when (next) {
-            TideChannel.PROXIES -> if (_snapshot.value.phase.isLive) refreshProxyGroups()
-            TideChannel.CONNECTIONS -> if (_snapshot.value.phase.isLive) refreshConnections(reset = true)
-            else -> Unit
-        }
+        if (next == TideChannel.PROXIES) refreshProxyGroups()
     }
 
     fun refreshSnapshot() {
@@ -101,39 +141,79 @@ class TideViewModel(application: Application) : AndroidViewModel(application) {
     }
 
     fun startVpn() {
-        val ipv6 = _snapshot.value.settings.ipv6Enabled
-        val tunPlanJson = prefs.buildTunPlanJson(enableIpv6 = ipv6)
-        if (tunPlanJson == null) {
+        if (!intents.requestVpn(_standbyStarting.value)) return
+        if (_tunnelBusy.value || _snapshot.value.phase == CorePhase.RUNNING) return
+        val plan = prefs.buildTunPlanJson(enableIpv6 = _snapshot.value.settings.ipv6Enabled)
+        if (plan == null) {
             toast("「仅代理所选应用」模式至少需要选择 1 个应用", isError = true)
             return
         }
-        _busyAction.value = "startVpn"
-        client.startVpn(tunPlanJson) { reply ->
-            _busyAction.value = null
-            if (handleReply("startVpn", reply)) {
-                toast("VPN 隧道已启动")
-                refreshProxyGroups()
-            }
+        beginLifecycle()
+        client.startVpn(plan) { reply ->
+            if (handleReply("startVpn", reply)) toast("VPN 隧道已启动")
+            finishLifecycle()
         }
     }
 
     fun stopVpn() {
-        _busyAction.value = "stopVpn"
+        pendingSelection = null
+        afterStandby = null
+        if (!intents.requestStop(_tunnelBusy.value)) return
+        beginLifecycle()
         client.stopVpn { reply ->
-            _busyAction.value = null
             if (handleReply("stopVpn", reply)) {
                 toast("VPN 已断开")
             }
+            finishLifecycle(stopping = true)
         }
     }
 
     fun startStandby(onReady: (() -> Unit)? = null) {
-        _busyAction.value = "startStandby"
+        if (intents.pendingStop) return
+        if (_standbyStarting.value) {
+            if (onReady != null) afterStandby = onReady
+            return
+        }
+        if (_tunnelBusy.value || _snapshot.value.phase != CorePhase.CORE_READY) return
+        intents.consumeStandby()
+        afterStandby = onReady
+        _standbyStarting.value = true
+        beginLifecycle()
         client.startStandby { reply ->
-            _busyAction.value = null
-            if (handleReply("startStandby", reply)) {
-                refreshProxyGroups()
-                onReady?.invoke()
+            if (!handleReply("startStandby", reply)) afterStandby = null
+            finishLifecycle()
+        }
+    }
+
+    private fun beginLifecycle() {
+        _tunnelBusy.value = true
+        invalidateRoute()
+    }
+
+    // Binder 回复和 state 分属两个队列，先通过同一 revision gate 补读快照。
+    private fun finishLifecycle(stopping: Boolean = false) {
+        client.getSnapshotJson { reply ->
+            _tunnelBusy.value = false
+            _standbyStarting.value = false
+            val action = afterStandby
+            afterStandby = null
+            if (!handleReply("snapshot", reply)) {
+                intents.snapshotFailed()
+                awaitingBaseline = true
+                ++groupGeneration
+                invalidateRoute()
+                client.retryBaseline()
+                return@getSnapshotJson
+            }
+            // A failed stop with a successful readback is no longer in flight.
+            if (stopping) intents.stopCompleted()
+            when (intents.takeNext()) {
+                LifecycleIntents.Next.STOP -> stopVpn()
+                LifecycleIntents.Next.VPN -> startVpn()
+                LifecycleIntents.Next.IDLE -> if (_snapshot.value.phase.isLive) {
+                    refreshProxyGroups()
+                    action?.invoke()
+                } else scheduleDiagnostics()
             }
         }
     }
@@ -157,18 +237,16 @@ class TideViewModel(application: Application) : AndroidViewModel(application) {
         }
         val payload = JSONObject().put("url", trimmedUrl)
         name?.trim()?.takeIf { it.isNotEmpty() }?.let { payload.put("name", it) }
-        _busyAction.value = "importSubscription"
+        if (!_importingProfile.compareAndSet(false, true)) return
         dispatch("importSubscription", payload) { _, ok ->
-            _busyAction.value = null
+            _importingProfile.value = false
             if (ok) toast("订阅已导入并加密保存")
             onDone(ok)
         }
     }
 
     fun refreshSubscription(id: String) {
-        _busyAction.value = "refresh:$id"
         dispatch("refreshSubscription", JSONObject().put("id", id)) { _, ok ->
-            _busyAction.value = null
             if (ok) toast("订阅已刷新")
         }
     }
@@ -183,7 +261,6 @@ class TideViewModel(application: Application) : AndroidViewModel(application) {
         dispatch("selectProfile", JSONObject().put("id", id)) { _, ok ->
             if (ok) {
                 toast("已切换活跃订阅")
-                if (_snapshot.value.phase.isLive) refreshProxyGroups()
             }
         }
     }
@@ -192,7 +269,6 @@ class TideViewModel(application: Application) : AndroidViewModel(application) {
         dispatch("setPoolMode", JSONObject().put("enabled", enabled)) { _, ok ->
             if (ok) {
                 toast(if (enabled) "已开启聚合节点池" else "已关闭聚合节点池")
-                if (_snapshot.value.phase.isLive) refreshProxyGroups()
             }
         }
     }
@@ -201,21 +277,62 @@ class TideViewModel(application: Application) : AndroidViewModel(application) {
         dispatch("setProfilePoolEnabled", JSONObject().put("id", id).put("enabled", enabled))
     }
 
-    fun refreshProxyGroups() {
+    fun refreshProxyGroups() = loadGroups(1)
+
+    private fun loadGroups(retries: Int) {
+        if (awaitingBaseline || !_snapshot.value.phase.isLive || _tunnelBusy.value) return
+        val generation = ++groupGeneration
         dispatch("getProxyGroups") { data, ok ->
-            if (ok && data is JSONObject) {
-                _proxyGroups.value = TideParsers.parseProxyGroups(data)
+            if (generation != groupGeneration || !_snapshot.value.phase.isLive) return@dispatch
+            val parsed = if (ok && data is JSONObject) TideParsers.proxyGroupsResult(data) else null
+            if (parsed != null && parsed.groups.isNotEmpty()) {
+                _primaryGroupName.value = parsed.primaryGroupName
+                _proxyGroups.value = parsed.groups
+                _lastKnownGroups.value = parsed.groups
+                if (!selecting) scheduleDiagnostics()
+            } else if (retries > 0 && _proxyGroups.value.isEmpty()) {
+                viewModelScope.launch {
+                    delay(800)
+                    if (generation == groupGeneration) loadGroups(retries - 1)
+                }
             }
         }
     }
 
     fun selectProxyNode(group: String, node: String) {
+        if (!_snapshot.value.phase.isLive || _standbyStarting.value) {
+            startStandby { selectProxyNode(group, node) }
+            return
+        }
+        pendingSelection = group to node
+        drainSelection()
+    }
+
+    private fun drainSelection() {
+        if (selecting || _tunnelBusy.value) return
+        val (group, node) = pendingSelection ?: return
+        pendingSelection = null
+        selecting = true
+        // 选择 RPC 和批次回调可能交错，先撤销旧出口的结果接收权。
+        if (route?.selection?.contains(group) == true && _proxyGroups.value.any { it.name == group && it.now != node }) {
+            invalidateRoute()
+        }
+        val session = liveSession
         dispatch("selectProxyNode", JSONObject().put("group", group).put("node", node)) { _, ok ->
-            if (ok) {
-                _proxyGroups.update { list ->
-                    list.map { if (it.name == group) it.copy(now = node) else it }
+            if (session != liveSession) return@dispatch
+            selecting = false
+            if (ok && _snapshot.value.phase.isLive) {
+                if (_proxyGroups.value.isEmpty()) refreshProxyGroups()
+                else {
+                    ++groupGeneration
+                    _proxyGroups.update { list ->
+                        list.map { if (it.name == group) it.copy(now = node) else it }
+                    }
+                    _lastKnownGroups.value = _proxyGroups.value
                 }
             }
+            if (pendingSelection == null) scheduleDiagnostics(debounce = true)
+            drainSelection()
         }
     }
 
@@ -224,95 +341,194 @@ class TideViewModel(application: Application) : AndroidViewModel(application) {
     }
 
     fun startDelayTest(group: String? = null) {
-        val invokeTest = {
-            val payload = JSONObject().put("timeoutMs", 2500)
-            group?.takeIf { it.isNotBlank() }?.let { payload.put("group", it) }
-            // Reset runId before dispatch so early batches from the new run are not rejected.
-            _delayState.update { it.copy(runId = null, running = true, error = null) }
-            dispatch("startDelayTest", payload) { data, ok ->
-                if (ok && data is JSONObject) {
-                    val runId = data.optLong("runId", -1L).takeIf { it > 0 }
-                    _delayState.update { st ->
-                        if (runId != null && st.runId == runId && !st.running) st
-                        else st.copy(runId = runId ?: st.runId, running = true, error = null)
-                    }
-                } else {
-                    _delayState.update { it.copy(running = false) }
+        if (_delayState.value.running) return
+        if (!_snapshot.value.phase.isLive || _standbyStarting.value) {
+            startStandby { startDelayTest(group) }
+            return
+        }
+        val request = UUID.randomUUID().toString()
+        val history = _delayState.value.delays
+        _delayState.value = DelayTestState(
+            requestId = request, running = true, group = group, delays = history, sortSnapshot = history,
+        )
+        val payload = delayRequest(request, group, android.os.SystemClock.elapsedRealtimeNanos())
+        watchDelay(request, 20_000L)
+        dispatch("startDelayTest", payload) { data, ok ->
+            val st = _delayState.value
+            val reply = data as? JSONObject
+            val id = reply?.optLong("runId") ?: 0L
+            if (request != st.requestId || !st.running) {
+                if (id > 0 && id != st.runId) cancelDelay(id)
+                return@dispatch
+            }
+            if (!ok || id <= 0 || reply?.optString("requestId") != request || (st.runId != null && st.runId != id)) {
+                endDelay(DelayEnd.Failed)
+                return@dispatch
+            }
+            if (st.repairing) return@dispatch
+            val total = reply.optInt("total")
+            _delayState.value = st.copy(runId = id, total = total)
+            watchDelay(request, 10_000L + ((total + 2L) / 3) * 6000L)
+        }
+    }
+
+    private fun watchDelay(request: String, budget: Long) {
+        delayTimeout?.cancel()
+        delayTimeout = viewModelScope.launch {
+            delay(budget)
+            if (_delayState.value.requestId == request && _delayState.value.running) endDelay(DelayEnd.Incomplete)
+        }
+    }
+
+    private fun cancelDelay(id: Long) {
+        dispatch("cancelDelayTest", JSONObject().put("runId", id))
+    }
+
+    fun cancelDelayTest() = endDelay(DelayEnd.Cancelled)
+
+    private fun endDelay(reason: DelayEnd) {
+        val st = _delayState.value
+        if (!st.running) return
+        delayTimeout?.cancel()
+        _delayState.value = st.finish(reason)
+        st.runId?.let(::cancelDelay)
+    }
+
+    private fun recoverDelays(run: DelayTestState) {
+        val id = run.runId ?: return
+        val results = mutableMapOf<String, Int>()
+        fun fetch() {
+            val payload = JSONObject().put("runId", id).put("offset", results.size)
+            dispatch("getDelayResults", payload) { data, ok ->
+                val current = _delayState.value
+                if (!current.repairing || current.requestId != run.requestId || current.runId != id) return@dispatch
+                val page = if (ok && data is JSONObject) TideParsers.delayPage(data, id, results.size, run.completed) else null
+                if (page == null || page.keys.any { it in results }) {
+                    endDelay(DelayEnd.Incomplete)
+                    toast("测速结果不完整，请重新测速", isError = true)
+                    return@dispatch
+                }
+                results.putAll(page)
+                if (results.size < run.completed) fetch()
+                else {
+                    delayTimeout?.cancel()
+                    val end = if (results.size == current.total) DelayEnd.Completed else DelayEnd.Incomplete
+                    _delayState.value = current.finish(end).copy(
+                        delays = current.delays + results, received = results.keys.toSet(),
+                    )
                 }
             }
         }
-        if (_snapshot.value.phase.isLive) {
-            invokeTest()
-        } else {
-            startStandby { invokeTest() }
-        }
-    }
-
-    fun cancelDelayTest() {
-        val payload = JSONObject()
-        _delayState.value.runId?.let { payload.put("runId", it) }
-        dispatch("cancelDelayTest", payload) { _, ok ->
-            if (ok) _delayState.update { it.copy(running = false) }
-        }
-    }
-
-    fun probeExitIp() {
-        if (_probingExitIp.value) return
-        _probingExitIp.value = true
-        _probingDiagnostics.value = true
-        dispatch("probeExitIp") { data, ok ->
-            if (ok && data is JSONObject) {
-                _exitIp.value = TideParsers.parseExitIp(data)
-            }
-            _probingExitIp.value = false
-            _probingDiagnostics.value = _probingServices.value
-        }
-    }
-
-    fun probeServices() {
-        if (_probingServices.value) return
-        _probingServices.value = true
-        _probingDiagnostics.value = true
-        dispatch("probeServices") { data, ok ->
-            if (ok) {
-                _serviceProbes.value = TideParsers.parseServiceProbes(data)
-            }
-            _probingServices.value = false
-            _probingDiagnostics.value = _probingExitIp.value
-        }
+        fetch()
     }
 
     fun probeDiagnostics() {
-        probeExitIp()
-        probeServices()
+        if (_snapshot.value.phase.isLive && _proxyGroups.value.isEmpty()) refreshProxyGroups()
+        else scheduleDiagnostics(force = true)
     }
 
-    fun refreshConnections(query: String = _connections.value.query, reset: Boolean = true) {
-        val offset = if (reset) 0 else _connections.value.items.size
-        val gen = ++connRequestGen
-        _connections.update { it.copy(loading = true, query = query) }
-        val payload = JSONObject()
-            .put("offset", offset)
-            .put("limit", 50)
-            .put("query", query)
-        dispatch("getConnections", payload) { data, ok ->
-            if (gen != connRequestGen) return@dispatch
-            if (ok && data is JSONObject) {
-                val page = TideParsers.parseConnectionsPage(data, query)
-                _connections.update { current ->
-                    if (reset) page
-                    else page.copy(items = (current.items + page.items).distinctBy { it.id })
+    private fun scheduleDiagnostics(force: Boolean = false, debounce: Boolean = false) {
+        val snap = _snapshot.value
+        if (awaitingBaseline || selecting || _tunnelBusy.value || (snap.phase != CorePhase.CORE_READY && !snap.phase.isLive)) return
+        val groups = ProxyGroupsResult(_primaryGroupName.value, _proxyGroups.value)
+        if (snap.phase.isLive && groups.groups.isEmpty()) return
+        val next = DiagnosticRoute(snap.phase, snap.tunGeneration, snap.activeProfileId, snap.poolMode,
+            snap.settings.proxyMode, groups.primaryGroupName, groups.selectionPath())
+        if (!force && next == route) return
+        invalidateRoute()
+        route = next
+        val version = probes.current
+        val request = UUID.randomUUID().toString()
+        _probingExitIp.value = true
+        _serviceProbes.value = ServiceProbeState(requestId = request, running = true)
+        diagnosticsJob = viewModelScope.launch {
+            if (debounce) {
+                delay(350)
+                if (selecting) {
+                    invalidateRoute()
+                    return@launch
                 }
-            } else {
-                _connections.update { it.copy(loading = false) }
+            }
+            if (!probes.accepts(version)) return@launch
+            dispatch("probeExitIp") { data, ok ->
+                if (!probes.accepts(version)) return@dispatch
+                if (ok && data is JSONObject) {
+                    val info = TideParsers.parseExitIp(data)
+                    if (info.viaProxy == snap.phase.isLive && info.viaTunnel == (snap.phase == CorePhase.RUNNING)) {
+                        _exitIp.value = info
+                        _exitStale.value = false
+                    }
+                }
+                _probingExitIp.value = false
+            }
+            val probe = JSONObject().put("requestId", request)
+                .put("issuedAtNanos", android.os.SystemClock.elapsedRealtimeNanos())
+            dispatch("startServiceProbe", probe) { data, ok ->
+                val reply = data as? JSONObject
+                val id = reply?.optLong("runId") ?: 0L
+                val st = _serviceProbes.value
+                if (!probes.accepts(version) || request != st.requestId || !st.running) {
+                    if (id > 0 && id != st.runId) cancelServices(id)
+                    return@dispatch
+                }
+                if (!ok || id <= 0 || reply?.optString("requestId") != request || (st.runId != null && st.runId != id)) {
+                    _serviceProbes.value = st.copy(running = false)
+                    return@dispatch
+                }
+                val targets = with(TideParsers) { reply.optJSONArray("targets").toStringList() }
+                _serviceProbes.value = st.copy(runId = id, targets = targets, total = reply.optInt("total"))
+            }
+            delay(30_000)
+            if (probes.accepts(version)) {
+                probes.invalidate()
+                _probingExitIp.value = false
+                val st = _serviceProbes.value
+                if (st.running) st.runId?.let(::cancelServices)
+                _serviceProbes.value = st.copy(running = false)
             }
         }
+    }
+
+    fun refreshConnections(query: String, append: Boolean = false) {
+        if (!_snapshot.value.phase.isLive) return
+        val current = _connections.value
+        if (append && (current.query != query || !current.hasMore)) return
+        if (current.query == query && current.loading) return
+        val base = if (current.query == query) current else ConnectionsPageState(query = query)
+        val gen = ++connRequestGen
+        _connections.value = base.copy(loading = true)
+        val target = if (append) base.loaded + 50 else maxOf(50, base.loaded)
+
+        // Publish a complete refreshed window atomically. Omit IDs that disappeared.
+        fun fetch(window: ConnectionsPageState) {
+            val limit = minOf(200, target - window.loaded)
+            val payload = JSONObject().put("offset", window.loaded).put("limit", limit).put("query", query)
+            dispatch("getConnections", payload) { data, ok ->
+                if (gen != connRequestGen) return@dispatch
+                if (!ok || data !is JSONObject) {
+                    _connections.update { it.copy(loading = false) }
+                    return@dispatch
+                }
+                val page = TideParsers.parseConnectionsPage(data, query)
+                val merged = window.mergePage(page)
+                if (page.items.isNotEmpty() && merged.loaded < target && merged.hasMore) {
+                    fetch(merged)
+                } else {
+                    _connections.value = if (append) merged else merged.orderedLike(base)
+                }
+            }
+        }
+        fetch(if (append) base else ConnectionsPageState(query = query))
     }
 
     fun closeConnection(id: String) {
         dispatch("closeConnection", JSONObject().put("id", id)) { _, ok ->
             if (ok) {
-                _connections.update { st -> st.copy(items = st.items.filterNot { it.id == id }) }
+                ++connRequestGen
+                _connections.update { st ->
+                    st.copy(items = st.items.filterNot { it.id == id }, loading = false)
+                }
+                refreshConnections(_connections.value.query)
             }
         }
     }
@@ -320,7 +536,8 @@ class TideViewModel(application: Application) : AndroidViewModel(application) {
     fun closeAllConnections() {
         dispatch("closeAllConnections") { _, ok ->
             if (ok) {
-                _connections.update { it.copy(items = emptyList(), total = 0, totalCount = 0) }
+                ++connRequestGen
+                _connections.value = ConnectionsPageState(query = _connections.value.query)
                 toast("已断开全部活跃连接")
             }
         }
@@ -351,28 +568,44 @@ class TideViewModel(application: Application) : AndroidViewModel(application) {
         _logs.value = emptyList()
     }
 
-    fun setPersonalRules(directRules: List<String>, proxyRules: List<String>) {
+    private val _savingRules = MutableStateFlow(false)
+    val savingRules = _savingRules.asStateFlow()
+    private val queuedRules = RuleAdditions()
+
+    fun setPersonalRules(directRules: List<String>, proxyRules: List<String>, onDone: (Boolean) -> Unit) {
+        if (!_savingRules.compareAndSet(false, true)) {
+            toast("规则正在保存，请稍后重试", isError = true)
+            onDone(false)
+            return
+        }
         val payload = JSONObject()
             .put("directRules", JSONArray(directRules))
             .put("proxyRules", JSONArray(proxyRules))
         dispatch("setPersonalRules", payload) { _, ok ->
+            _savingRules.value = false
             if (ok) toast("个人分流规则已更新")
+            onDone(ok)
+            drainRules()
         }
     }
 
     fun addPersonalRule(domainOrRule: String, direct: Boolean) {
         val cleaned = domainOrRule.trim()
         if (cleaned.isEmpty()) return
-        val current = _snapshot.value.settings
-        val nextDirect = if (direct) (current.directRules + cleaned).distinct() else current.directRules
-        val nextProxy = if (!direct) (current.proxyRules + cleaned).distinct() else current.proxyRules
-        setPersonalRules(nextDirect, nextProxy)
+        queuedRules.add(cleaned, direct)
+        drainRules()
+    }
+
+    private fun drainRules() {
+        if (_savingRules.value) return
+        val next = queuedRules.next(_snapshot.value.settings) ?: return
+        setPersonalRules(next.directRules, next.proxyRules) {}
     }
 
     fun checkAndUpdateGeo() {
-        _busyAction.value = "checkAndUpdateGeo"
+        if (!_updatingGeo.compareAndSet(false, true)) return
         dispatch("checkAndUpdateGeo") { _, ok ->
-            _busyAction.value = null
+            _updatingGeo.value = false
             if (ok) toast("Geo 路由数据库检查更新完成")
         }
     }
@@ -391,13 +624,32 @@ class TideViewModel(application: Application) : AndroidViewModel(application) {
         params: JSONObject = JSONObject(),
         onResult: (data: Any?, ok: Boolean) -> Unit = { _, _ -> },
     ) {
+        // UI calls and TideControlClient callbacks are serialized on the main looper.
+        val profileId = when (cmd) {
+            "refreshSubscription", "deleteSubscription", "selectProfile", "setProfilePoolEnabled" ->
+                params.getString("id")
+            else -> null
+        }
+        val exclusive = cmd in EXCLUSIVE_COMMANDS
+        if (profileId != null && profileId in _profileActions.value) return
+        if (exclusive && !pendingCommands.add(cmd)) return
+        if (profileId != null) _profileActions.update { it + (profileId to cmd) }
         val req = JSONObject(params.toString()).put("cmd", cmd)
-        client.dispatchCommand(req.toString()) { reply ->
+        client.dispatchCommand(
+            req, publishSnapshot = cmd == "setPersonalRules",
+        ) { reply ->
             val parsed = runCatching { JSONObject(reply) }.getOrNull()
             val ok = parsed?.optBoolean("ok", false) == true
-            if (!ok) {
+            if (!ok && cmd !in setOf("probeExitIp", "startServiceProbe")) {
                 val err = parsed?.optString("error").orEmpty().ifBlank { "命令 $cmd 执行失败" }
                 toast(err, isError = true)
+            }
+            if (exclusive) pendingCommands.remove(cmd)
+            if (profileId != null) _profileActions.update { it - profileId }
+            // 只让客户端的 revision gate 发布配置，避免晚到的状态倒退。
+            if (ok && cmd in CONFIG_CHANGES) {
+                val revision = parsed?.optJSONObject("data")?.optLong("revision", -1) ?: -1L
+                if (revision > _snapshot.value.revision) refreshSnapshot()
             }
             onResult(parsed?.opt("data"), ok)
         }
@@ -417,15 +669,35 @@ class TideViewModel(application: Application) : AndroidViewModel(application) {
         when (topic) {
             "state" -> {
                 val json = runCatching { JSONObject(payloadJson) }.getOrNull() ?: return
-                val prevPhase = _snapshot.value.phase
+                val previous = _snapshot.value
                 val next = TideParsers.parseSnapshot(json)
+                val resumed = awaitingBaseline
+                awaitingBaseline = false
+                if (!resumed && previous == next) return
                 _snapshot.value = next
-                if (!prevPhase.isLive && next.phase.isLive) {
-                    refreshProxyGroups()
-                } else if (prevPhase.isLive && !next.phase.isLive) {
-                    _delayState.update { it.copy(running = false, runId = null) }
+                val profileChanged = previous.activeProfileId != next.activeProfileId ||
+                    previous.poolMode != next.poolMode || previous.profiles != next.profiles
+                val transition = previous.phase != next.phase || previous.tunGeneration != next.tunGeneration ||
+                    previous.sessionActive != next.sessionActive
+                val reloaded = next.phase.isLive && (next.settings != previous.settings || next.geo != previous.geo)
+                if (transition || profileChanged || reloaded) {
+                    invalidateRoute()
+                    clearGroups(clearCache = profileChanged)
+                    ++connRequestGen
+                    _connections.value = ConnectionsPageState()
                     latestLogSeq = 0L
                 }
+                if (intents.pendingStop && !_tunnelBusy.value) {
+                    if (next.phase == CorePhase.CORE_READY) intents.stopCompleted()
+                    else stopVpn()
+                    return
+                }
+                if (intents.shouldAutoStart(next)) {
+                    startStandby()
+                    return
+                }
+                if (next.phase.isLive && (resumed || transition || profileChanged || reloaded)) refreshProxyGroups()
+                else scheduleDiagnostics()
             }
             "traffic" -> {
                 val json = runCatching { JSONObject(payloadJson) }.getOrNull() ?: return
@@ -439,35 +711,23 @@ class TideViewModel(application: Application) : AndroidViewModel(application) {
                 }
             }
             "delay_batch" -> {
+                if (!_snapshot.value.phase.isLive) return
                 val json = runCatching { JSONObject(payloadJson) }.getOrNull() ?: return
-                val runId = json.optLong("runId", -1L)
-                val done = json.optBoolean("done", false)
-                val error = json.optString("error").takeIf { it.isNotBlank() && it != "null" }
-                val items = json.optJSONArray("items")
-                _delayState.update { st ->
-                    if (st.runId != null && runId > 0L && runId != st.runId) return@update st
-                    val nextMap = st.delays.toMutableMap()
-                    if (items != null) {
-                        for (i in 0 until items.length()) {
-                            val item = items.optJSONObject(i) ?: continue
-                            val name = item.optString("name")
-                            if (name.isNotBlank()) {
-                                val delayVal = if (item.has("delayMs")) {
-                                    item.optInt("delayMs", -2)
-                                } else {
-                                    item.optInt("value", -2)
-                                }
-                                nextMap[name] = delayVal
-                            }
-                        }
-                    }
-                    st.copy(
-                        runId = if (runId > 0L) runId else st.runId,
-                        running = !done,
-                        delays = nextMap,
-                        error = error,
-                    )
+                val previous = _delayState.value
+                val next = TideParsers.mergeDelay(previous, json)
+                _delayState.value = next
+                if (!next.running) delayTimeout?.cancel()
+                if (next.repairing && !previous.repairing) {
+                    watchDelay(next.requestId, 20_000L)
+                    recoverDelays(next)
                 }
+            }
+            "service_probe_batch" -> {
+                val json = runCatching { JSONObject(payloadJson) }.getOrNull() ?: return
+                val current = route ?: return
+                if (json.optBoolean("viaProxy") != current.phase.isLive ||
+                    json.optBoolean("viaTunnel") != (current.phase == CorePhase.RUNNING)) return
+                _serviceProbes.update { TideParsers.mergeService(it, json) }
             }
             "error" -> {
                 val msg = runCatching { JSONObject(payloadJson).optString("error") }
@@ -479,12 +739,122 @@ class TideViewModel(application: Application) : AndroidViewModel(application) {
         }
     }
 
+    private fun clearGroups(clearCache: Boolean) {
+        ++liveSession
+        ++groupGeneration
+        selecting = false
+        pendingSelection = null
+        delayTimeout?.cancel()
+        _delayState.value = DelayTestState()
+        _primaryGroupName.value = null
+        _proxyGroups.value = emptyList()
+        if (clearCache) {
+            _lastKnownGroups.value = emptyList()
+            afterStandby = null
+        }
+    }
+
     override fun onCleared() {
+        invalidateRoute()
+        if (_delayState.value.running) cancelDelayTest()
         super.onCleared()
         client.close()
     }
 
     companion object {
+        private val CONFIG_CHANGES = setOf(
+            "importSubscription", "refreshSubscription", "deleteSubscription", "selectProfile",
+            "setPoolMode", "setProfilePoolEnabled", "setMode", "setPersonalRules", "setIpv6",
+        )
+        private val EXCLUSIVE_COMMANDS = setOf(
+            "setMode", "setPoolMode", "selectProfile",
+            "setIpv6", "closeAllConnections",
+        )
         private const val MAX_TRAFFIC_POINTS = 60
     }
+}
+
+// Keep intentions, not full snapshots: every edit builds on the last acknowledged write.
+internal class RuleAdditions {
+    private val pending = ArrayDeque<Pair<String, Boolean>>()
+
+    fun add(rule: String, direct: Boolean) = pending.addLast(rule to direct)
+
+    fun next(confirmed: CoreSettingsDto): CoreSettingsDto? {
+        val (rule, direct) = pending.removeFirstOrNull() ?: return null
+        return if (direct) confirmed.copy(directRules = (confirmed.directRules + rule).distinct())
+        else confirmed.copy(proxyRules = (confirmed.proxyRules + rule).distinct())
+    }
+}
+
+internal fun delayRequest(request: String, group: String?, issuedAtNanos: Long): JSONObject =
+    JSONObject().put("timeoutMs", 2500).put("requestId", request).put("group", group)
+        .put("issuedAtNanos", issuedAtNanos)
+
+internal class LifecycleIntents {
+    private var autoStandbyConsumed = false
+    private var pendingVpnStart = false
+    var pendingStop = false
+        private set
+
+    enum class Next { STOP, VPN, IDLE }
+
+    fun consumeStandby() { autoStandbyConsumed = true }
+
+    fun shouldAutoStart(snapshot: TideSnapshot): Boolean {
+        if (autoStandbyConsumed || snapshot.phase == CorePhase.UNINITIALIZED) return false
+        consumeStandby()
+        return snapshot.phase == CorePhase.CORE_READY && snapshot.canStandby()
+    }
+
+    fun requestVpn(standbyStarting: Boolean): Boolean {
+        if (pendingStop) return false
+        consumeStandby()
+        pendingVpnStart = standbyStarting
+        return !standbyStarting
+    }
+
+    fun requestStop(busy: Boolean): Boolean {
+        consumeStandby()
+        pendingVpnStart = false
+        pendingStop = true
+        return !busy
+    }
+
+    fun stopCompleted() { pendingStop = false }
+
+    // A queued stop survives reconnect. Starting VPN requires a fresh user intent.
+    fun snapshotFailed() { pendingVpnStart = false }
+
+    fun takeNext(): Next {
+        val next = when {
+            pendingStop -> Next.STOP
+            pendingVpnStart -> Next.VPN
+            else -> Next.IDLE
+        }
+        pendingStop = false
+        pendingVpnStart = false
+        return next
+    }
+}
+
+internal fun TideSnapshot.canStandby(): Boolean =
+    profiles.any { it.id.isNotBlank() && if (poolMode) it.poolEnabled else it.id == activeProfileId }
+
+private data class DiagnosticRoute(
+    val phase: CorePhase,
+    val generation: Long,
+    val profile: String?,
+    val pool: Boolean,
+    val mode: TunnelMode,
+    val primary: String?,
+    val selection: List<String>,
+)
+
+internal class ProbeVersion {
+    var current = 0L
+        private set
+
+    fun invalidate() { current++ }
+    fun accepts(version: Long) = current == version
 }

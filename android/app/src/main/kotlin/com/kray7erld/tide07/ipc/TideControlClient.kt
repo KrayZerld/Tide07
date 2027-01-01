@@ -11,6 +11,17 @@ import android.os.RemoteException
 import java.util.concurrent.Executors
 import org.json.JSONObject
 
+internal fun orderedProbe(cmd: String) = when (cmd) {
+    "startDelayTest", "cancelDelayTest", "startServiceProbe", "cancelServiceProbe" -> true
+    else -> false
+}
+
+internal fun snapshotData(reply: String): JSONObject? = runCatching {
+    val envelope = JSONObject(reply)
+    if (!envelope.optBoolean("ok")) return null
+    envelope.getJSONObject("data").takeIf { it.getLong("revision") >= 0 && it.getString("phase").isNotBlank() }
+}.getOrNull()
+
 /** Call from the main thread. Events and command completions also arrive there. */
 class TideControlClient(
     context: Context,
@@ -21,6 +32,7 @@ class TideControlClient(
     // Serialize lifecycle operations (start/stop/standby/snapshot) to prevent reordering,
     // while keeping a bounded pool for read/network commands so stopVpn is never blocked.
     private val lifecycleIo = Executors.newSingleThreadExecutor()
+    private val probeIo = Executors.newSingleThreadExecutor()
     private val commandIo = Executors.newFixedThreadPool(4)
     private var binding: Binding? = null
     private var session: Session? = null
@@ -59,9 +71,15 @@ class TideControlClient(
 
         fun initial(reply: String) {
             if (session !== this) return
+            val snapshot = snapshotData(reply)
+            if (snapshot == null) {
+                onEvent("error", reply)
+                binding?.let { reconnect(it) }
+                return
+            }
+            delay = 250L
             waitingForSnapshot = false
-            val snapshot = runCatching { JSONObject(reply).getJSONObject("data") }.getOrNull()
-            if (snapshot == null) onEvent("error", reply) else state(snapshot.toString())
+            state(snapshot.toString())
             if (session === this) pendingState?.let(::state)
             pendingState = null
         }
@@ -70,7 +88,6 @@ class TideControlClient(
     private inner class Binding : ServiceConnection {
         override fun onServiceConnected(name: ComponentName, binder: IBinder) {
             if (binding !== this) return
-            delay = 250L
             val connected = Session(ITideControlService.Stub.asInterface(binder))
             session = connected
             // Register first to close the gap between snapshot and event subscription.
@@ -133,17 +150,29 @@ class TideControlClient(
     fun getSnapshotJson(done: (String) -> Unit) {
         val current = session ?: return done(UNAVAILABLE)
         request({ getSnapshotJson() }, { reply ->
-            if (session === current) {
+            val snapshot = snapshotData(reply)
+            if (session === current && snapshot != null) current.state(snapshot.toString())
+            done(if (snapshot == null && runCatching { JSONObject(reply).optBoolean("ok") }.getOrDefault(false)) INVALID else reply)
+        })
+    }
+
+    fun retryBaseline() {
+        binding?.let { reconnect(it) }
+    }
+
+    fun dispatchCommand(command: JSONObject, publishSnapshot: Boolean = false, done: (String) -> Unit) {
+        val commandJson = command.toString()
+        val orderedProbe = orderedProbe(command.getString("cmd"))
+        if (commandJson.bounded() == INVALID) return done(INVALID)
+        val current = session
+        request({ dispatchCommand(commandJson) }, { reply ->
+            // Apply the acknowledged rule set before the next queued edit reads it.
+            if (publishSnapshot && current != null && session === current) {
                 runCatching { JSONObject(reply).optJSONObject("data") }.getOrNull()
                     ?.let { current.state(it.toString()) }
             }
             done(reply)
-        })
-    }
-
-    fun dispatchCommand(commandJson: String, done: (String) -> Unit) {
-        if (commandJson.bounded() == INVALID) return done(INVALID)
-        request({ dispatchCommand(commandJson) }, done, commandIo)
+        }, if (orderedProbe) probeIo else commandIo)
     }
 
     fun startStandby(done: (String) -> Unit) = request({ startStandby() }, done)
@@ -160,6 +189,7 @@ class TideControlClient(
         main.removeCallbacks(retry)
         disconnect()
         lifecycleIo.shutdown()
+        probeIo.shutdown()
         commandIo.shutdown()
     }
 }

@@ -9,7 +9,6 @@ import androidx.camera.lifecycle.ProcessCameraProvider
 import androidx.camera.view.PreviewView
 import androidx.compose.foundation.Canvas
 import androidx.compose.foundation.background
-import androidx.compose.foundation.border
 import androidx.compose.foundation.clickable
 import androidx.compose.foundation.layout.Arrangement
 import androidx.compose.foundation.layout.Box
@@ -212,7 +211,6 @@ fun QrScannerDialog(
                             .size(38.dp)
                             .clip(TideRadii.Control)
                             .background(TideColors.FloatBg)
-                            .border(1.dp, TideColors.RuleStrong, TideRadii.Control)
                             .clickable(onClick = onDismiss),
                         contentAlignment = Alignment.Center,
                     ) {
@@ -230,7 +228,6 @@ fun QrScannerDialog(
                     style = TideText.Caption.copy(color = TideColors.Ink),
                     modifier = Modifier
                         .background(TideColors.FloatBg, TideRadii.Control)
-                        .border(1.dp, TideColors.RuleStrong, TideRadii.Control)
                         .padding(horizontal = 12.dp, vertical = 8.dp),
                 )
             }

@@ -104,23 +104,27 @@ pub async fn set_ui_scale(
 }
 
 #[tauri::command]
-pub fn get_runtime_summary(
+pub async fn get_runtime_summary(
     app: AppHandle,
     state: State<'_, AppState>,
 ) -> AppResult<RuntimeSummary> {
-    let pkg = app.package_info();
-    Ok(RuntimeSummary {
+    let pkg = app.package_info().clone();
+    let config = state.config.clone();
+    let paths = state.paths.clone();
+    tauri::async_runtime::spawn_blocking(move || RuntimeSummary {
         app_name: pkg.name.clone(),
         version: pkg.version.to_string(),
-        config_path: state.config.path().to_string_lossy().to_string(),
-        data_dir: state.paths.data_dir.to_string_lossy().to_string(),
-        log_file: state.paths.log_file.to_string_lossy().to_string(),
-        concord_home: state.paths.concord_home.to_string_lossy().to_string(),
-        concord_bin_exists: state.paths.concord_bin.is_file(),
-        mmdb_exists: state.paths.has_valid_mmdb(),
-        geosite_exists: state.paths.has_valid_geosite(),
+        config_path: config.path().to_string_lossy().to_string(),
+        data_dir: paths.data_dir.to_string_lossy().to_string(),
+        log_file: paths.log_file.to_string_lossy().to_string(),
+        concord_home: paths.concord_home.to_string_lossy().to_string(),
+        concord_bin_exists: paths.concord_bin.is_file(),
+        mmdb_exists: paths.has_valid_mmdb(),
+        geosite_exists: paths.has_valid_geosite(),
         platform: std::env::consts::OS.to_string(),
     })
+    .await
+    .map_err(|err| AppError::Internal(format!("读取运行环境失败: {err}")))
 }
 
 #[tauri::command]

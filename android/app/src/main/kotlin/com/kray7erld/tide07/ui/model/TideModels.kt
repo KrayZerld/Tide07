@@ -79,6 +79,11 @@ data class GeoStatusDto(
     val geositePresent: Boolean = false,
     val geositeSizeBytes: Long = 0L,
     val geositeUpdatedAtMs: Long? = null,
+    val rulesetPresent: Boolean = false,
+    val rulesetSizeBytes: Long = 0L,
+    val rulesetUpdatedAtMs: Long? = null,
+    val rulesetRevision: Long? = null,
+    val rulesetRuleCount: Int? = null,
     val pendingRestart: Boolean = false,
     val lastUpdatedAt: Long? = null,
 )
@@ -125,12 +130,50 @@ data class ProxyGroupInfo(
     val nodeTypes: Map<String, String> = emptyMap(),
 )
 
+data class ProxyGroupsResult(val primaryGroupName: String?, val groups: List<ProxyGroupInfo>) {
+    fun selectionPath(): List<String> {
+        val byName = groups.associateBy { it.name }
+        val path = linkedSetOf<String>()
+        var name = primaryGroupName
+        while (!name.isNullOrBlank() && path.add(name)) name = byName[name]?.now
+        return path.toList()
+    }
+}
+
+enum class DelayEnd { Completed, Cancelled, Failed, Incomplete }
+
 data class DelayTestState(
+    val end: DelayEnd? = null,
+    val repairing: Boolean = false,
+    val requestId: String = "",
+    val seq: Long = 0,
+    val total: Int = 0,
+    val completed: Int = 0,
+    val group: String? = null,
+    val activeNodes: Set<String> = emptySet(),
+    val received: Set<String> = emptySet(),
+    val sortSnapshot: Map<String, Int> = emptyMap(),
     val runId: Long? = null,
     val running: Boolean = false,
     val delays: Map<String, Int> = emptyMap(), // -1 timeout, -2 failure, >=0 ms
     val error: String? = null,
-)
+) {
+    fun finish(reason: DelayEnd) = copy(
+        running = false, repairing = false, activeNodes = emptySet(), end = reason,
+    )
+
+    fun currentDelay(node: String): Int? = delays[node].takeIf { node in received }
+
+    fun historyLabel(node: String): String? {
+        if (node in received) return null
+        val ms = sortSnapshot[node] ?: return null
+        return when (ms) {
+            -1 -> "上次超时"
+            -2 -> "上次失败"
+            else -> "上次 $ms ms"
+        }
+    }
+}
 
 data class ExitIpInfo(
     val viaTunnel: Boolean = false,
@@ -140,6 +183,7 @@ data class ExitIpInfo(
     val city: String = "",
     val org: String = "",
     val latencyMs: Long? = null,
+    val viaProxy: Boolean = false,
 )
 
 data class ServiceProbeItem(
@@ -152,6 +196,18 @@ data class ServiceProbeItem(
     val latencyMs: Long? = null,
     val viaTunnel: Boolean = false,
     val error: String? = null,
+)
+
+data class ServiceProbeState(
+    val requestId: String = "",
+    val runId: Long? = null,
+    val seq: Long = 0,
+    val targets: List<String> = emptyList(),
+    val completed: Int = 0,
+    val total: Int = 0,
+    val running: Boolean = false,
+    val items: Map<String, ServiceProbeItem> = emptyMap(),
+    val received: Set<String> = emptySet(),
 )
 
 data class ConnectionItem(
@@ -176,7 +232,43 @@ data class ConnectionsPageState(
     val truncated: Boolean = false,
     val loading: Boolean = false,
     val query: String = "",
-)
+    // Offset counts raw rows, including duplicate IDs across moving pages.
+    val loaded: Int = items.size,
+) {
+    val hasMore: Boolean get() = loaded in 1 until total
+
+    fun shouldAutoPage(attempts: Int, previousOffset: Int): Boolean =
+        hasMore && !loading && attempts < 4 && previousOffset != loaded
+
+    fun orderedLike(previous: ConnectionsPageState): ConnectionsPageState {
+        if (previous.items.isEmpty()) return this
+        val latest = items.associateByTo(linkedMapOf<String, ConnectionItem>()) { it.id }
+        val ordered = previous.items.mapNotNull { latest.remove(it.id) } + latest.values
+        return copy(items = ordered)
+    }
+
+    fun mergePage(page: ConnectionsPageState): ConnectionsPageState {
+        val byId = items.associateByTo(linkedMapOf<String, ConnectionItem>()) { it.id }
+        page.items.associateByTo(byId) { it.id }
+        return page.copy(items = byId.values.toList(), loaded = loaded + page.items.size)
+    }
+}
+
+internal fun ConnectionItem.matchesRoute(filter: String): Boolean {
+    val direct = chains.any { it.trim().equals("DIRECT", ignoreCase = true) }
+    return when (filter) {
+        "DIRECT" -> direct
+        "PROXY" -> !direct
+        else -> true
+    }
+}
+
+internal fun String.isRuleHost(): Boolean {
+    val host = trim().lowercase()
+    return host !in setOf("unknown", "null", "undefined", "none", "n/a", "0.0.0.0", "::", "[::]") &&
+        host.any { it.isLetterOrDigit() } &&
+        host.all { it.isLetterOrDigit() || it in ".-_:[]" }
+}
 
 data class LogEntryItem(
     val seq: Long,
@@ -256,6 +348,7 @@ object TideParsers {
         val geo = if (geoObj != null) {
             val mmdbObj = geoObj.optJSONObject("mmdb")
             val geositeObj = geoObj.optJSONObject("geosite")
+            val rules = geoObj.optJSONObject("ruleset")
             GeoStatusDto(
                 mmdbPresent = mmdbObj?.optBoolean("exists", false)
                     ?: geoObj.optBoolean("mmdbPresent", geoObj.optBoolean("countryMmdbExists", false)),
@@ -267,6 +360,11 @@ object TideParsers {
                 geositeSizeBytes = geositeObj?.optLong("sizeBytes", 0L) ?: 0L,
                 geositeUpdatedAtMs = geositeObj?.takeIf { it.has("updatedAtMs") && !it.isNull("updatedAtMs") }
                     ?.optLong("updatedAtMs"),
+                rulesetPresent = rules?.optBoolean("exists") == true,
+                rulesetSizeBytes = rules?.optLong("sizeBytes") ?: 0L,
+                rulesetUpdatedAtMs = rules?.optLong("updatedAtMs", -1)?.takeIf { it >= 0 },
+                rulesetRevision = geoObj.optLong("rulesetRevision", -1).takeIf { it >= 0 },
+                rulesetRuleCount = geoObj.optInt("rulesetRuleCount", -1).takeIf { it >= 0 },
                 pendingRestart = geoObj.optBoolean("pendingRestart", false),
                 lastUpdatedAt = if (geoObj.has("lastUpdatedAt") && !geoObj.isNull("lastUpdatedAt")) geoObj.optLong("lastUpdatedAt") else null,
             )
@@ -303,6 +401,11 @@ object TideParsers {
             downTotal = json.optLong("downTotal", json.optLong("downloadTotal", 0L)),
         )
     }
+
+    fun proxyGroupsResult(data: JSONObject) = ProxyGroupsResult(
+        data.optString("primaryGroupName").takeUnless { it.isBlank() || it == "null" },
+        parseProxyGroups(data),
+    )
 
     fun parseProxyGroups(data: JSONObject): List<ProxyGroupInfo> {
         val groupsArr = data.optJSONArray("groups") ?: return emptyList()
@@ -411,6 +514,7 @@ object TideParsers {
             .ifBlank { info.optString("org") }
             .ifBlank { info.optString("isp") }
         return ExitIpInfo(
+            viaProxy = data.optBoolean("viaProxy", false),
             viaTunnel = data.optBoolean("viaTunnel", false),
             ip = info.optString("ip"),
             country = info.optString("country", info.optString("countryCode")),
@@ -459,7 +563,67 @@ object TideParsers {
         }
     }
 
-    private fun JSONArray?.toStringList(): List<String> {
+    private fun JSONObject.matchesBatch(request: String, run: Long?, seq: Long, completed: Int): Boolean =
+        request.isNotBlank() && optString("requestId") == request &&
+            optLong("runId") > 0 && (run == null || optLong("runId") == run) &&
+            optLong("seq") > seq && optInt("completed") in completed..optInt("total")
+
+    fun mergeDelay(st: DelayTestState, batch: JSONObject): DelayTestState {
+        if (!st.running || st.repairing || !batch.matchesBatch(st.requestId, st.runId, st.seq, st.completed)) return st
+        val changes = mutableMapOf<String, Int>()
+        val rows = batch.optJSONArray("items")
+        if (rows != null) for (i in 0 until rows.length()) {
+            val item = rows.optJSONObject(i) ?: continue
+            val name = item.optString("name")
+            if (name.isNotBlank()) changes[name] = item.optInt("delayMs", -2)
+        }
+        val done = batch.optBoolean("done") || batch.optBoolean("cancelled")
+        val received = st.received + changes.keys
+        val repair = done && !batch.optBoolean("cancelled") && received.size < batch.optInt("completed")
+        return st.copy(
+            runId = batch.optLong("runId"), seq = batch.optLong("seq"),
+            total = batch.optInt("total"), completed = batch.optInt("completed"),
+            activeNodes = if (done) emptySet() else batch.optJSONArray("active").toStringList().toSet(),
+            delays = st.delays + changes, received = received,
+            running = !done || repair, repairing = repair,
+            end = when {
+                !done || repair -> null
+                batch.optBoolean("cancelled") -> DelayEnd.Cancelled
+                received.size < batch.optInt("total") -> DelayEnd.Incomplete
+                else -> DelayEnd.Completed
+            },
+        )
+    }
+
+    fun delayPage(page: JSONObject, run: Long, offset: Int, total: Int): Map<String, Int>? {
+        if (page.optLong("runId") != run || page.optInt("offset", -1) != offset ||
+            page.optInt("total") != total) return null
+        val rows = page.optJSONArray("items") ?: return null
+        if (rows.length() !in 1..(total - offset)) return null
+        val result = mutableMapOf<String, Int>()
+        for (i in 0 until rows.length()) {
+            val row = rows.optJSONObject(i) ?: return null
+            val name = row.optString("name")
+            if (name.isBlank() || name in result) return null
+            result[name] = row.optInt("delayMs", -2)
+        }
+        return result
+    }
+
+    fun mergeService(st: ServiceProbeState, batch: JSONObject): ServiceProbeState {
+        if (!st.running || !batch.matchesBatch(st.requestId, st.runId, st.seq, st.completed)) return st
+        val targets = batch.optJSONArray("targets").toStringList().ifEmpty { st.targets }
+        val rows = parseServiceProbes(batch).associateBy { it.id }
+        val done = batch.optBoolean("done") || batch.optBoolean("cancelled")
+        return st.copy(
+            runId = batch.optLong("runId"), seq = batch.optLong("seq"),
+            targets = targets, completed = batch.optInt("completed"), total = batch.optInt("total"),
+            items = (st.items + rows).filterKeys { it in targets }, received = st.received + rows.keys,
+            running = !done,
+        )
+    }
+
+    fun JSONArray?.toStringList(): List<String> {
         if (this == null) return emptyList()
         return buildList(length()) {
             for (i in 0 until length()) {

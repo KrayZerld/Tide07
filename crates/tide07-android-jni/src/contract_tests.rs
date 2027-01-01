@@ -1,6 +1,42 @@
 use super::*;
 
 #[test]
+fn delay_issue_time_survives_command_decoding() {
+    let cmd: AndroidCommand = serde_json::from_value(json!({
+        "cmd":"startDelayTest", "requestId":"new", "issuedAtNanos":9_876_543_210u64
+    }))
+    .unwrap();
+    assert!(matches!(
+        cmd,
+        AndroidCommand::StartDelayTest {
+            issued_at_nanos: Some(9_876_543_210),
+            ..
+        }
+    ));
+}
+
+#[test]
+fn primary_group_matches_probe_priority() {
+    for (names, expected) in [
+        (vec!["Proxy", "PROXY"], Some("PROXY")),
+        (vec!["other", "proxy"], Some("proxy")),
+        (vec!["global", "pRoXy"], Some("pRoXy")),
+        (vec!["other", "global"], Some("global")),
+        (vec!["proxy", "GLOBAL"], Some("GLOBAL")),
+        (vec!["pRoXy", "Proxy"], Some("Proxy")),
+        (vec!["GLOBAL", "节点选择"], Some("节点选择")),
+        (vec!["DIRECT", "REJECT", "custom"], Some("custom")),
+        (vec!["DIRECT"], None),
+    ] {
+        let groups: Vec<_> = names.iter().map(|n| json!({"name":n})).collect();
+        assert_eq!(
+            primary_group(&json!({"groups":groups})).ok().as_deref(),
+            expected
+        );
+    }
+}
+
+#[test]
 fn candidate_validation_promotion_and_rollback() {
     let tmp = tempfile::tempdir().unwrap();
     let active = tmp.path().join("active.yaml");

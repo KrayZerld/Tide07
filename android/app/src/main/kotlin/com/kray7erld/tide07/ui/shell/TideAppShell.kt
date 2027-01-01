@@ -6,54 +6,72 @@ import android.content.Context
 import android.os.Build
 import androidx.compose.animation.AnimatedVisibility
 import androidx.compose.animation.Crossfade
+import androidx.compose.animation.animateColorAsState
 import androidx.compose.animation.core.tween
 import androidx.compose.animation.fadeIn
 import androidx.compose.animation.fadeOut
 import androidx.compose.animation.slideInVertically
 import androidx.compose.animation.slideOutVertically
 import androidx.compose.foundation.background
-import androidx.compose.foundation.border
 import androidx.compose.foundation.clickable
+import androidx.compose.foundation.interaction.MutableInteractionSource
 import androidx.compose.foundation.layout.Arrangement
 import androidx.compose.foundation.layout.Box
 import androidx.compose.foundation.layout.Column
 import androidx.compose.foundation.layout.Row
 import androidx.compose.foundation.layout.Spacer
 import androidx.compose.foundation.layout.WindowInsets
+import androidx.compose.foundation.layout.defaultMinSize
 import androidx.compose.foundation.layout.fillMaxHeight
 import androidx.compose.foundation.layout.fillMaxSize
 import androidx.compose.foundation.layout.fillMaxWidth
 import androidx.compose.foundation.layout.height
+import androidx.compose.foundation.layout.imePadding
 import androidx.compose.foundation.layout.navigationBars
+import androidx.compose.foundation.layout.navigationBarsPadding
 import androidx.compose.foundation.layout.padding
 import androidx.compose.foundation.layout.size
 import androidx.compose.foundation.layout.statusBars
 import androidx.compose.foundation.layout.width
 import androidx.compose.foundation.layout.windowInsetsPadding
+import androidx.compose.foundation.rememberScrollState
+import androidx.compose.foundation.selection.selectable
+import androidx.compose.foundation.verticalScroll
 import androidx.compose.material.icons.Icons
+import androidx.compose.material.icons.automirrored.filled.ReceiptLong
+import androidx.compose.material.icons.automirrored.outlined.ReceiptLong
+import androidx.compose.material.icons.filled.Dns
+import androidx.compose.material.icons.filled.Link
+import androidx.compose.material.icons.filled.PowerSettingsNew
+import androidx.compose.material.icons.filled.Tune
 import androidx.compose.material.icons.outlined.Close
+import androidx.compose.material.icons.outlined.ContentCopy
 import androidx.compose.material.icons.outlined.Dns
 import androidx.compose.material.icons.outlined.Link
 import androidx.compose.material.icons.outlined.PowerSettingsNew
-import androidx.compose.material.icons.outlined.ReceiptLong
 import androidx.compose.material.icons.outlined.Tune
+import androidx.compose.material3.CircularProgressIndicator
 import androidx.compose.material3.Icon
-import androidx.compose.material3.Scaffold
+import androidx.compose.material3.IconButton
+import androidx.compose.material3.MaterialTheme
+import androidx.compose.material3.Surface
 import androidx.compose.material3.Text
 import androidx.compose.runtime.Composable
 import androidx.compose.runtime.LaunchedEffect
 import androidx.compose.runtime.getValue
+import androidx.compose.runtime.mutableStateMapOf
 import androidx.compose.runtime.mutableStateOf
 import androidx.compose.runtime.remember
 import androidx.compose.runtime.setValue
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.draw.clip
-import androidx.compose.ui.draw.drawBehind
-import androidx.compose.ui.geometry.Offset
 import androidx.compose.ui.graphics.Color
 import androidx.compose.ui.graphics.vector.ImageVector
+import androidx.compose.ui.hapticfeedback.HapticFeedbackType
 import androidx.compose.ui.platform.LocalContext
+import androidx.compose.ui.platform.LocalHapticFeedback
+import androidx.compose.ui.semantics.Role
 import androidx.compose.ui.text.font.FontWeight
 import androidx.compose.ui.text.style.TextOverflow
 import androidx.compose.ui.unit.dp
@@ -69,12 +87,14 @@ import com.kray7erld.tide07.ui.model.TideChannel
 import com.kray7erld.tide07.ui.model.TideSnapshot
 import com.kray7erld.tide07.ui.model.UiToast
 import com.kray7erld.tide07.ui.state.TideViewModel
-import com.kray7erld.tide07.ui.theme.TideColors
-import com.kray7erld.tide07.ui.theme.TideHairline
+import com.kray7erld.tide07.ui.theme.TideMotion
 import com.kray7erld.tide07.ui.theme.TideRadii
 import com.kray7erld.tide07.ui.theme.TideSignalDot
 import com.kray7erld.tide07.ui.theme.TideText
 import kotlinx.coroutines.delay
+
+/** Clearance needed at the bottom of scrollable screens to clear the 64dp floating pill nav + 16dp gap. */
+val FloatingNavClearance = 96.dp
 
 @Composable
 fun TideAppShell(
@@ -82,10 +102,15 @@ fun TideAppShell(
     onRequestStartVpn: () -> Unit,
     onRequestScanQr: ((String) -> Unit) -> Unit = {},
 ) {
+    val cs = MaterialTheme.colorScheme
+    val haptic = LocalHapticFeedback.current
     val channel by viewModel.channel.collectAsStateWithLifecycle()
     val snapshot by viewModel.snapshot.collectAsStateWithLifecycle()
+    val tunnelBusy by viewModel.tunnelBusy.collectAsStateWithLifecycle()
+
     var activeToast by remember { mutableStateOf<UiToast?>(null) }
     var colophonOpen by remember { mutableStateOf(false) }
+    val scrolledByChannel = remember { mutableStateMapOf<TideChannel, Boolean>() }
 
     LaunchedEffect(viewModel) {
         viewModel.toasts.collect { toast ->
@@ -99,61 +124,124 @@ fun TideAppShell(
         }
     }
 
-    Scaffold(
-        containerColor = TideColors.Bg,
-        contentColor = TideColors.Ink,
-        topBar = {
-            TideMasthead(
-                snapshot = snapshot,
-                colophonOpen = colophonOpen,
+    val isRunning = snapshot.phase == CorePhase.RUNNING
+    val isFaulted = snapshot.phase == CorePhase.FAULTED
+    val standbyStarting by viewModel.standbyStarting.collectAsStateWithLifecycle()
+    val isStarting = (tunnelBusy || snapshot.phase.isBusy) && !standbyStarting
+
+    Box(
+        modifier = Modifier
+            .fillMaxSize()
+            .background(cs.surface),
+    ) {
+        Column(modifier = Modifier.fillMaxSize()) {
+            TideTopAppBar(
+                scrolled = scrolledByChannel[channel] == true,
                 onBrandClick = { colophonOpen = true },
             )
-        },
-        bottomBar = {
-            TideBottomNavigation(
-                selected = channel,
-                onSelect = viewModel::selectChannel,
-            )
-        },
-    ) { innerPadding ->
-        Box(
-            modifier = Modifier
-                .fillMaxSize()
-                .padding(innerPadding),
-        ) {
-            Crossfade(
-                targetState = channel,
-                animationSpec = tween(durationMillis = 140),
-                label = "channelFade",
-            ) { current ->
-                when (current) {
-                    TideChannel.CONSOLE -> ConsoleChannel(
-                        viewModel = viewModel,
-                        onRequestStartVpn = onRequestStartVpn,
-                    )
-                    TideChannel.PROXIES -> ProxiesChannel(viewModel = viewModel)
-                    TideChannel.PROFILES -> ProfilesChannel(
-                        viewModel = viewModel,
-                        onRequestScanQr = onRequestScanQr,
-                    )
-                    TideChannel.CONNECTIONS -> ConnectionsChannel(viewModel = viewModel)
-                    TideChannel.CONFIGS -> ConfigsChannel(viewModel = viewModel)
-                }
-            }
 
-            AnimatedVisibility(
-                visible = activeToast != null,
-                enter = fadeIn(tween(180)) + slideInVertically(tween(200)) { it / 3 },
-                exit = fadeOut(tween(140)) + slideOutVertically(tween(160)) { it / 3 },
+            Box(
                 modifier = Modifier
-                    .align(Alignment.BottomCenter)
-                    .padding(horizontal = 16.dp, vertical = 12.dp),
+                    .weight(1f)
+                    .fillMaxWidth(),
             ) {
-                activeToast?.let { toast ->
-                    TideToastBar(toast = toast)
+                Crossfade(
+                    targetState = channel,
+                    animationSpec = tween(
+                        durationMillis = TideMotion.TransitionDurationMs,
+                        easing = TideMotion.EmphasizedDecelerate,
+                    ),
+                    label = "channelFade",
+                ) { current ->
+                    when (current) {
+                        TideChannel.CONSOLE -> ConsoleChannel(
+                            viewModel = viewModel,
+                            onScrollStateChanged = { scrolledByChannel[current] = it },
+                        )
+                        TideChannel.PROXIES -> ProxiesChannel(
+                            viewModel = viewModel,
+                            onScrollStateChanged = { scrolledByChannel[current] = it },
+                        )
+                        TideChannel.PROFILES -> ProfilesChannel(
+                            viewModel = viewModel,
+                            onRequestScanQr = onRequestScanQr,
+                            onScrollStateChanged = { scrolledByChannel[current] = it },
+                        )
+                        TideChannel.CONNECTIONS -> ConnectionsChannel(
+                            viewModel = viewModel,
+                            onScrollStateChanged = { scrolledByChannel[current] = it },
+                        )
+                        TideChannel.CONFIGS -> ConfigsChannel(
+                            viewModel = viewModel,
+                            onScrollStateChanged = { scrolledByChannel[current] = it },
+                        )
+                    }
                 }
             }
         }
+
+        // Primary Tunnel Toggle FAB (Console only: 56x56dp, 16dp radius, 16dp above floating pill nav & 16dp right)
+        AnimatedVisibility(
+            visible = channel == TideChannel.CONSOLE,
+            enter = fadeIn(tween(TideMotion.MicroDurationMs, easing = TideMotion.EmphasizedDecelerate)),
+            exit = fadeOut(tween(150)),
+            modifier = Modifier
+                .align(Alignment.BottomEnd)
+                .windowInsetsPadding(WindowInsets.navigationBars)
+                .padding(end = 16.dp, bottom = FloatingNavClearance),
+        ) {
+            TidePrimaryFab(
+                isRunning = isRunning,
+                isStarting = isStarting,
+                isFaulted = isFaulted,
+                onClick = {
+                    haptic.performHapticFeedback(HapticFeedbackType.LongPress)
+                    when {
+                        isRunning || isFaulted -> viewModel.stopVpn()
+                        snapshot.profiles.isEmpty() -> {
+                            viewModel.toast("请先导入订阅")
+                            viewModel.selectChannel(TideChannel.PROFILES)
+                        }
+                        else -> onRequestStartVpn()
+                    }
+                },
+            )
+        }
+
+        // Toast Overlay (positioned cleanly above floating pill nav)
+        AnimatedVisibility(
+            visible = activeToast != null,
+            enter = fadeIn(tween(TideMotion.MicroDurationMs, easing = TideMotion.EmphasizedDecelerate)) +
+                slideInVertically(tween(TideMotion.MicroDurationMs, easing = TideMotion.EmphasizedDecelerate)) { it / 3 },
+            exit = fadeOut(tween(150)) + slideOutVertically(tween(160)) { it / 3 },
+            modifier = Modifier
+                .align(Alignment.BottomCenter)
+                .windowInsetsPadding(WindowInsets.navigationBars)
+                .padding(
+                    start = 16.dp,
+                    end = if (channel == TideChannel.CONSOLE) 84.dp else 16.dp,
+                    bottom = FloatingNavClearance,
+                ),
+        ) {
+            activeToast?.let { toast ->
+                TideToastBar(toast = toast)
+            }
+        }
+
+        // Floating Pill Bottom Navigation (16dp above gesture bar, 16dp horizontal margins, 64dp height, 999dp radius)
+        FloatingPillNavigationBar(
+            selected = channel,
+            onSelect = { target ->
+                if (target != channel) {
+                    haptic.performHapticFeedback(HapticFeedbackType.TextHandleMove)
+                    viewModel.selectChannel(target)
+                }
+            },
+            modifier = Modifier
+                .align(Alignment.BottomCenter)
+                .windowInsetsPadding(WindowInsets.navigationBars)
+                .padding(horizontal = 16.dp, vertical = 16.dp),
+        )
     }
 
     if (colophonOpen) {
@@ -168,155 +256,203 @@ fun TideAppShell(
 }
 
 @Composable
-private fun TideMasthead(
-    snapshot: TideSnapshot,
-    colophonOpen: Boolean,
+private fun TideTopAppBar(
+    scrolled: Boolean,
     onBrandClick: () -> Unit,
 ) {
-    val dotColor = phaseDotColor(snapshot.phase, snapshot.connectedToService)
-    val isPulsing = snapshot.connectedToService &&
-        (snapshot.phase == CorePhase.RUNNING || snapshot.phase.isBusy)
-    val isHollow = !snapshot.connectedToService ||
-        snapshot.phase == CorePhase.CORE_READY ||
-        snapshot.phase == CorePhase.UNINITIALIZED
+    val cs = MaterialTheme.colorScheme
+    val barBg by animateColorAsState(
+        targetValue = if (scrolled) cs.surfaceContainerLow else cs.surface,
+        animationSpec = tween(
+            durationMillis = TideMotion.MicroDurationMs,
+            easing = TideMotion.EmphasizedDecelerate,
+        ),
+        label = "topBarBg",
+    )
 
-    val statusText = when {
-        !snapshot.connectedToService -> "连接中"
-        snapshot.phase == CorePhase.RUNNING -> "已连接"
-        snapshot.phase == CorePhase.STANDBY -> "待机"
-        snapshot.phase == CorePhase.STARTING -> "启动中"
-        snapshot.phase == CorePhase.STOPPING -> "断开中"
-        snapshot.phase == CorePhase.FAULTED -> "异常"
-        else -> "未连接"
-    }
-
-    Column(
+    Row(
         modifier = Modifier
             .fillMaxWidth()
-            .background(TideColors.Bg)
-            .windowInsetsPadding(WindowInsets.statusBars),
+            .background(barBg)
+            .windowInsetsPadding(WindowInsets.statusBars)
+            .padding(top = 12.dp, bottom = 6.dp)
+            .defaultMinSize(minHeight = 52.dp)
+            .padding(horizontal = 16.dp),
+        verticalAlignment = Alignment.CenterVertically,
     ) {
         Row(
             modifier = Modifier
-                .fillMaxWidth()
-                .height(46.dp)
-                .padding(horizontal = 18.dp),
+                .clip(TideRadii.Control)
+                .clickable(onClick = onBrandClick)
+                .padding(vertical = 4.dp),
             verticalAlignment = Alignment.CenterVertically,
-            horizontalArrangement = Arrangement.SpaceBetween,
         ) {
-            // Left: Brand Lockup (click -> Colophon)
-            Row(
-                modifier = Modifier
-                    .fillMaxHeight()
-                    .clickable(onClick = onBrandClick)
-                    .drawBehind {
-                        if (colophonOpen) {
-                            val strokePx = 1.5.dp.toPx()
-                            drawLine(
-                                color = TideColors.BrandSignal,
-                                start = Offset(0f, size.height - strokePx / 2f),
-                                end = Offset(size.width, size.height - strokePx / 2f),
-                                strokeWidth = strokePx,
-                            )
-                        }
-                    }
-                    .padding(end = 8.dp),
-                verticalAlignment = Alignment.CenterVertically,
-            ) {
-                Text(text = "TIDE", style = TideText.Masthead)
-                Text(
-                    text = " / ",
-                    style = TideText.Masthead.copy(color = TideColors.InkMuted),
-                )
-                Text(
-                    text = "07",
-                    style = TideText.Masthead.copy(color = TideColors.BrandSignal),
-                )
-            }
-
-            // Right: Compact Status Signal
-            Row(
-                verticalAlignment = Alignment.CenterVertically,
-                horizontalArrangement = Arrangement.spacedBy(6.dp),
-            ) {
-                TideSignalDot(
-                    color = dotColor,
-                    size = 6.dp,
-                    hollow = isHollow,
-                    pulsing = isPulsing,
-                )
-                Text(
-                    text = statusText,
-                    style = TideText.Caption.copy(
-                        color = when {
-                            !snapshot.connectedToService -> TideColors.InkMuted
-                            snapshot.phase == CorePhase.RUNNING -> TideColors.InkSecondary
-                            snapshot.phase == CorePhase.FAULTED -> TideColors.Danger
-                            snapshot.phase == CorePhase.STANDBY -> TideColors.Success
-                            else -> TideColors.InkMuted
-                        },
-                    ),
-                )
-            }
+            Text(
+                text = "Tide",
+                style = TideText.HeadlineSmall.copy(color = cs.onSurface),
+            )
+            Text(
+                text = " / ",
+                style = TideText.HeadlineSmall.copy(color = cs.onSurfaceVariant),
+            )
+            Text(
+                text = "07",
+                style = TideText.HeadlineSmall.copy(color = cs.primary),
+            )
         }
-        TideHairline()
     }
 }
 
 @Composable
-private fun TideBottomNavigation(
+private fun TidePrimaryFab(
+    isRunning: Boolean,
+    isStarting: Boolean,
+    isFaulted: Boolean,
+    onClick: () -> Unit,
+) {
+    val cs = MaterialTheme.colorScheme
+    val containerColor by animateColorAsState(
+        targetValue = when {
+            isFaulted -> cs.errorContainer
+            isRunning -> cs.primary
+            else -> cs.surfaceContainerHigh
+        },
+        animationSpec = tween(
+            durationMillis = TideMotion.MicroDurationMs,
+            easing = TideMotion.EmphasizedDecelerate,
+        ),
+        label = "fabBg",
+    )
+    val contentColor by animateColorAsState(
+        targetValue = when {
+            isFaulted -> cs.error
+            isRunning -> cs.onPrimary
+            else -> cs.onSurface
+        },
+        animationSpec = tween(
+            durationMillis = TideMotion.MicroDurationMs,
+            easing = TideMotion.EmphasizedDecelerate,
+        ),
+        label = "fabFg",
+    )
+
+    Surface(
+        onClick = onClick,
+        enabled = !isStarting,
+        shape = TideRadii.Fab,
+        color = containerColor,
+        tonalElevation = 0.dp,
+        shadowElevation = 6.dp,
+        modifier = Modifier.size(56.dp),
+    ) {
+        Box(contentAlignment = Alignment.Center) {
+            if (isStarting) {
+                CircularProgressIndicator(
+                    modifier = Modifier.size(22.dp),
+                    strokeWidth = 2.2.dp,
+                    color = contentColor,
+                )
+            } else {
+                Icon(
+                    imageVector = Icons.Outlined.PowerSettingsNew,
+                    contentDescription = when {
+                        isFaulted -> "重置连接"
+                        isRunning -> "断开隧道"
+                        else -> "开启隧道"
+                    },
+                    tint = contentColor,
+                    modifier = Modifier.size(24.dp),
+                )
+            }
+        }
+    }
+}
+
+@Composable
+private fun FloatingPillNavigationBar(
     selected: TideChannel,
     onSelect: (TideChannel) -> Unit,
+    modifier: Modifier = Modifier,
 ) {
-    Column(
-        modifier = Modifier
+    val cs = MaterialTheme.colorScheme
+    Surface(
+        modifier = modifier
             .fillMaxWidth()
-            .background(TideColors.Darkroom)
-            .windowInsetsPadding(WindowInsets.navigationBars),
+            .height(64.dp),
+        shape = TideRadii.Pill,
+        color = cs.surfaceContainer,
+        tonalElevation = 0.dp,
+        shadowElevation = 8.dp,
     ) {
-        TideHairline()
         Row(
             modifier = Modifier
-                .fillMaxWidth()
-                .height(58.dp),
+                .fillMaxSize()
+                .padding(horizontal = 8.dp),
             verticalAlignment = Alignment.CenterVertically,
+            horizontalArrangement = Arrangement.SpaceEvenly,
         ) {
             TideChannel.entries.forEach { item ->
                 val isSelected = item == selected
-                val tint = if (isSelected) TideColors.Ink else TideColors.InkMuted
+                val indicatorBg by animateColorAsState(
+                    targetValue = if (isSelected) cs.primaryContainer else Color.Transparent,
+                    animationSpec = tween(
+                        durationMillis = TideMotion.MicroDurationMs,
+                        easing = TideMotion.EmphasizedDecelerate,
+                    ),
+                    label = "navPillIndicator",
+                )
+                val iconTint by animateColorAsState(
+                    targetValue = if (isSelected) cs.onPrimaryContainer else cs.onSurfaceVariant,
+                    animationSpec = tween(
+                        durationMillis = TideMotion.MicroDurationMs,
+                        easing = TideMotion.EmphasizedDecelerate,
+                    ),
+                    label = "navIconTint",
+                )
+                val labelColor by animateColorAsState(
+                    targetValue = if (isSelected) cs.onSurface else cs.onSurfaceVariant,
+                    animationSpec = tween(
+                        durationMillis = TideMotion.MicroDurationMs,
+                        easing = TideMotion.EmphasizedDecelerate,
+                    ),
+                    label = "navLabelColor",
+                )
+
                 Column(
                     modifier = Modifier
                         .weight(1f)
                         .fillMaxHeight()
-                        .clickable { onSelect(item) }
-                        .drawBehind {
-                            if (isSelected) {
-                                val strokePx = 1.5.dp.toPx()
-                                val barW = 24.dp.toPx()
-                                val left = (size.width - barW) / 2f
-                                drawLine(
-                                    color = TideColors.BrandSignal,
-                                    start = Offset(left, strokePx / 2f),
-                                    end = Offset(left + barW, strokePx / 2f),
-                                    strokeWidth = strokePx,
-                                )
-                            }
-                        },
+                        .defaultMinSize(minWidth = 48.dp, minHeight = 48.dp)
+                        .selectable(
+                            selected = isSelected,
+                            role = Role.Tab,
+                            interactionSource = remember { MutableInteractionSource() },
+                            indication = null,
+                        ) { onSelect(item) },
                     horizontalAlignment = Alignment.CenterHorizontally,
                     verticalArrangement = Arrangement.Center,
                 ) {
-                    Icon(
-                        imageVector = channelIcon(item),
-                        contentDescription = item.shortLabel,
-                        tint = tint,
-                        modifier = Modifier.size(19.dp),
-                    )
-                    Spacer(Modifier.height(3.dp))
+                    Box(
+                        modifier = Modifier
+                            .width(46.dp)
+                            .height(28.dp)
+                            .clip(TideRadii.Pill)
+                            .background(indicatorBg),
+                        contentAlignment = Alignment.Center,
+                    ) {
+                        Icon(
+                            imageVector = channelIcon(item, selected = isSelected),
+                            contentDescription = item.shortLabel,
+                            tint = iconTint,
+                            modifier = Modifier.size(20.dp),
+                        )
+                    }
+                    Spacer(Modifier.height(2.dp))
                     Text(
                         text = item.shortLabel,
                         style = TideText.NavLabel.copy(
-                            color = tint,
-                            fontWeight = if (isSelected) FontWeight.Medium else FontWeight.Normal,
+                            color = labelColor,
+                            fontWeight = if (isSelected) FontWeight.SemiBold else FontWeight.Medium,
                         ),
                         maxLines = 1,
                     )
@@ -328,25 +464,27 @@ private fun TideBottomNavigation(
 
 @Composable
 private fun TideToastBar(toast: UiToast) {
-    val border = if (toast.isError) TideColors.Danger.copy(alpha = 0.55f) else TideColors.RuleStrong
-    val dot = if (toast.isError) TideColors.Danger else TideColors.BrandSignal
-    Row(
-        modifier = Modifier
-            .fillMaxWidth()
-            .clip(TideRadii.Card)
-            .background(TideColors.FloatBg)
-            .border(1.dp, border, TideRadii.Card)
-            .padding(horizontal = 14.dp, vertical = 11.dp),
-        verticalAlignment = Alignment.CenterVertically,
+    val cs = MaterialTheme.colorScheme
+    val dotColor = if (toast.isError) cs.error else cs.primary
+
+    Surface(
+        modifier = Modifier.fillMaxWidth(),
+        shape = TideRadii.Card,
+        color = cs.surfaceContainer,
+        tonalElevation = 0.dp,
+        shadowElevation = 6.dp,
     ) {
-        TideSignalDot(color = dot, size = 6.dp)
-        Spacer(Modifier.width(10.dp))
-        Text(
-            text = toast.message,
-            style = TideText.Body.copy(
-                color = if (toast.isError) TideColors.DangerInk else TideColors.Ink,
-            ),
-        )
+        Row(
+            modifier = Modifier.padding(horizontal = 16.dp, vertical = 12.dp),
+            verticalAlignment = Alignment.CenterVertically,
+        ) {
+            TideSignalDot(color = dotColor, size = 7.dp)
+            Spacer(Modifier.width(10.dp))
+            Text(
+                text = toast.message,
+                style = TideText.BodyMedium.copy(color = cs.onSurface),
+            )
+        }
     }
 }
 
@@ -356,6 +494,7 @@ private fun TideColophonDialog(
     onCopy: (label: String) -> Unit,
     onDismiss: () -> Unit,
 ) {
+    val cs = MaterialTheme.colorScheme
     val context = LocalContext.current
     fun copyText(label: String, value: String) {
         val cm = context.getSystemService(Context.CLIPBOARD_SERVICE) as? ClipboardManager
@@ -364,100 +503,99 @@ private fun TideColophonDialog(
     }
 
     Dialog(onDismissRequest = onDismiss) {
-        Column(
-            modifier = Modifier
-                .fillMaxWidth()
-                .clip(TideRadii.Modal)
-                .background(TideColors.Bg)
-                .border(1.dp, TideColors.RuleStrong, TideRadii.Modal),
+        Surface(
+            modifier = Modifier.fillMaxWidth().navigationBarsPadding().imePadding(),
+            shape = TideRadii.Modal,
+            color = cs.surfaceContainer,
+            tonalElevation = 0.dp,
         ) {
-            Row(
-                modifier = Modifier
-                    .fillMaxWidth()
-                    .padding(horizontal = 16.dp, vertical = 12.dp),
-                verticalAlignment = Alignment.CenterVertically,
-                horizontalArrangement = Arrangement.SpaceBetween,
-            ) {
-                Text(
-                    text = "TIDE / 07 · COLOPHON",
-                    style = TideText.Eyebrow,
-                )
-                Box(
-                    modifier = Modifier
-                        .size(36.dp)
-                        .clip(TideRadii.Control)
-                        .clickable(onClick = onDismiss),
-                    contentAlignment = Alignment.Center,
-                ) {
-                    Icon(
-                        imageVector = Icons.Outlined.Close,
-                        contentDescription = "Close",
-                        tint = TideColors.InkSecondary,
-                        modifier = Modifier.size(16.dp),
-                    )
-                }
-            }
-            TideHairline()
-
             Column(
                 modifier = Modifier
                     .fillMaxWidth()
-                    .padding(horizontal = 16.dp, vertical = 18.dp),
-                verticalArrangement = Arrangement.spacedBy(10.dp),
+                    .padding(20.dp),
+                verticalArrangement = Arrangement.spacedBy(12.dp),
             ) {
                 Row(
+                    modifier = Modifier.fillMaxWidth(),
                     verticalAlignment = Alignment.CenterVertically,
-                    horizontalArrangement = Arrangement.spacedBy(8.dp),
+                    horizontalArrangement = Arrangement.SpaceBetween,
                 ) {
-                    Text(text = "Tide07", style = TideText.PageTitle)
-                    ColophonBadge("v${snapshot.appVersion}")
-                    ColophonBadge("GPL-3.0")
+                    Text(
+                        text = "TIDE / 07 · COLOPHON",
+                        style = TideText.Eyebrow.copy(color = cs.primary),
+                    )
+                    IconButton(
+                        onClick = onDismiss,
+                        modifier = Modifier.size(48.dp),
+                    ) {
+                        Icon(
+                            imageVector = Icons.Outlined.Close,
+                            contentDescription = "关闭",
+                            tint = cs.onSurfaceVariant,
+                            modifier = Modifier.size(18.dp),
+                        )
+                    }
                 }
-                Text(
-                    text = "Minimalist Portable Concord Proxy Client",
-                    style = TideText.BodyMuted,
-                )
-                Text(
-                    text = "KrayZerld & Geminyan & Whispyrm",
-                    style = TideText.Mono.copy(color = TideColors.InkSecondary),
-                )
 
-                Spacer(Modifier.height(4.dp))
-                TideHairline()
-                Spacer(Modifier.height(2.dp))
+                Column(
+                    modifier = Modifier.weight(1f, fill = false).verticalScroll(rememberScrollState()),
+                    verticalArrangement = Arrangement.spacedBy(12.dp),
+                ) {
+                    Column(verticalArrangement = Arrangement.spacedBy(6.dp)) {
+                        Row(
+                            verticalAlignment = Alignment.CenterVertically,
+                            horizontalArrangement = Arrangement.spacedBy(8.dp),
+                        ) {
+                            Text(text = "Tide07", style = TideText.HeadlineSmall.copy(color = cs.onSurface))
+                            ColophonBadge("v${snapshot.appVersion}")
+                            ColophonBadge("GPL-3.0")
+                        }
+                        Text(
+                            text = "Minimalist Portable Concord Proxy Client",
+                            style = TideText.BodyMuted,
+                        )
+                        Text(
+                            text = "KrayZerld & Geminyan & Whispyrm",
+                            style = TideText.MonoMetric.copy(color = cs.onSurfaceVariant),
+                        )
+                    }
 
-                val sdk = snapshot.sdkInt.takeIf { it > 0 } ?: Build.VERSION.SDK_INT
-                Text(
-                    text = "ANDROID SDK $sdk · :vpn · ARM64-V8A",
-                    style = TideText.Caption,
-                )
-                Text(
-                    text = "CORE: tide07-core (Rust) + Concord",
-                    style = TideText.Caption,
-                )
-            }
+                    Surface(
+                        shape = TideRadii.Control,
+                        color = cs.surfaceContainerLow,
+                        tonalElevation = 0.dp,
+                    ) {
+                        Column(
+                            modifier = Modifier
+                                .fillMaxWidth()
+                                .padding(horizontal = 12.dp, vertical = 10.dp),
+                            verticalArrangement = Arrangement.spacedBy(4.dp),
+                        ) {
+                            val sdk = snapshot.sdkInt.takeIf { it > 0 } ?: Build.VERSION.SDK_INT
+                            Text(
+                                text = "ANDROID SDK $sdk · :vpn · ARM64-V8A",
+                                style = TideText.Caption,
+                            )
+                            Text(
+                                text = "CORE: tide07-core (Rust) + Concord",
+                                style = TideText.Caption,
+                            )
+                        }
+                    }
+                }
 
-            TideHairline()
-
-            Row(modifier = Modifier.fillMaxWidth()) {
-                ColophonCopyCell(
-                    label = "HOMEPAGE",
-                    value = "krayzerld.github.io",
-                    onClick = { copyText("HOMEPAGE", "https://krayzerld.github.io/") },
-                    modifier = Modifier.weight(1f),
-                )
-                Box(
-                    modifier = Modifier
-                        .width(1.dp)
-                        .height(54.dp)
-                        .background(TideColors.Rule),
-                )
-                ColophonCopyCell(
-                    label = "EMAIL",
-                    value = "Kray7erld@gmail.com",
-                    onClick = { copyText("EMAIL", "Kray7erld@gmail.com") },
-                    modifier = Modifier.weight(1f),
-                )
+                Column(verticalArrangement = Arrangement.spacedBy(8.dp)) {
+                    ColophonCopyRow(
+                        label = "HOMEPAGE",
+                        value = "krayzerld.github.io",
+                        onClick = { copyText("HOMEPAGE", "https://krayzerld.github.io/") },
+                    )
+                    ColophonCopyRow(
+                        label = "EMAIL",
+                        value = "Kray7erld@gmail.com",
+                        onClick = { copyText("EMAIL", "Kray7erld@gmail.com") },
+                    )
+                }
             }
         }
     }
@@ -465,53 +603,68 @@ private fun TideColophonDialog(
 
 @Composable
 private fun ColophonBadge(text: String) {
-    Box(
-        modifier = Modifier
-            .clip(TideRadii.Control)
-            .background(TideColors.Surface)
-            .border(1.dp, TideColors.Rule, TideRadii.Control)
-            .padding(horizontal = 6.dp, vertical = 2.dp),
+    val cs = MaterialTheme.colorScheme
+    Surface(
+        shape = TideRadii.Control,
+        color = cs.surfaceContainerHigh,
+        tonalElevation = 0.dp,
     ) {
-        Text(text = text, style = TideText.Caption.copy(color = TideColors.InkSecondary))
-    }
-}
-
-@Composable
-private fun ColophonCopyCell(
-    label: String,
-    value: String,
-    onClick: () -> Unit,
-    modifier: Modifier = Modifier,
-) {
-    Column(
-        modifier = modifier
-            .clickable(onClick = onClick)
-            .padding(horizontal = 14.dp, vertical = 10.dp),
-        verticalArrangement = Arrangement.spacedBy(2.dp),
-    ) {
-        Text(text = label, style = TideText.Eyebrow)
         Text(
-            text = value,
-            style = TideText.Caption.copy(color = TideColors.Ink),
-            maxLines = 1,
-            overflow = TextOverflow.Ellipsis,
+            text = text,
+            style = TideText.Caption.copy(color = cs.onSurfaceVariant),
+            modifier = Modifier.padding(horizontal = 8.dp, vertical = 3.dp),
         )
     }
 }
 
-private fun channelIcon(channel: TideChannel): ImageVector = when (channel) {
-    TideChannel.CONSOLE -> Icons.Outlined.PowerSettingsNew
-    TideChannel.PROXIES -> Icons.Outlined.Dns
-    TideChannel.PROFILES -> Icons.Outlined.Link
-    TideChannel.CONNECTIONS -> Icons.Outlined.ReceiptLong
-    TideChannel.CONFIGS -> Icons.Outlined.Tune
+@Composable
+private fun ColophonCopyRow(
+    label: String,
+    value: String,
+    onClick: () -> Unit,
+) {
+    val cs = MaterialTheme.colorScheme
+    Surface(
+        shape = TideRadii.Control,
+        color = cs.surfaceContainerLow,
+        tonalElevation = 0.dp,
+        onClick = onClick,
+    ) {
+        Row(
+            modifier = Modifier
+                .fillMaxWidth()
+                .defaultMinSize(minHeight = 48.dp)
+                .padding(horizontal = 12.dp, vertical = 10.dp),
+            verticalAlignment = Alignment.CenterVertically,
+            horizontalArrangement = Arrangement.SpaceBetween,
+        ) {
+            Column(
+                modifier = Modifier.weight(1f),
+                verticalArrangement = Arrangement.spacedBy(2.dp),
+            ) {
+                Text(text = label, style = TideText.Eyebrow)
+                Text(
+                    text = value,
+                    style = TideText.MonoMetric.copy(color = cs.onSurface),
+                    maxLines = 1,
+                    overflow = TextOverflow.Ellipsis,
+                )
+            }
+            Spacer(Modifier.width(8.dp))
+            Icon(
+                imageVector = Icons.Outlined.ContentCopy,
+                contentDescription = "复制",
+                tint = cs.onSurfaceVariant,
+                modifier = Modifier.size(16.dp),
+            )
+        }
+    }
 }
 
-fun phaseDotColor(phase: CorePhase, connected: Boolean): Color = when {
-    !connected -> TideColors.InkMuted
-    phase == CorePhase.RUNNING -> TideColors.BrandSignal
-    phase == CorePhase.STANDBY -> TideColors.Success
-    phase == CorePhase.STARTING || phase == CorePhase.STOPPING -> TideColors.Warning
-    phase == CorePhase.FAULTED -> TideColors.Danger
-    else -> TideColors.InkMuted
+private fun channelIcon(channel: TideChannel, selected: Boolean): ImageVector = when (channel) {
+    TideChannel.CONSOLE -> if (selected) Icons.Filled.PowerSettingsNew else Icons.Outlined.PowerSettingsNew
+    TideChannel.PROXIES -> if (selected) Icons.Filled.Dns else Icons.Outlined.Dns
+    TideChannel.PROFILES -> if (selected) Icons.Filled.Link else Icons.Outlined.Link
+    TideChannel.CONNECTIONS -> if (selected) Icons.AutoMirrored.Filled.ReceiptLong else Icons.AutoMirrored.Outlined.ReceiptLong
+    TideChannel.CONFIGS -> if (selected) Icons.Filled.Tune else Icons.Outlined.Tune
 }

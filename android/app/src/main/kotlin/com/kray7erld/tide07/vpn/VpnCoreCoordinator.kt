@@ -98,6 +98,8 @@ internal object VpnCoreCoordinator {
             if (!reply.ok()) return reply
             val directory = File(JSONObject(reply).getJSONObject("data").getString("concordHome"))
             GeoAssetSeeder.seedIfNeeded(app, directory)
+            val refreshed = Native.nativeDispatch("""{"cmd":"refreshGeoMetadata"}""")
+            if (!refreshed.ok()) return refreshed
             home = directory
         }
         val reply = startCore()
@@ -121,7 +123,7 @@ internal object VpnCoreCoordinator {
         if (raw.bounded() == INVALID) return INVALID
         val command = runCatching { JSONObject(raw) }.getOrNull() ?: return INVALID
         val cmd = command.optString("cmd")
-        if (cmd in setOf("bootstrap", "networkUpdate")) return INVALID
+        if (cmd in setOf("bootstrap", "networkUpdate", "refreshGeoMetadata")) return INVALID
         val serialized = command.toString()
         if (cmd in OFFLOAD_CMDS) {
             if (!networkPermits.tryAcquire()) return CONFLICT

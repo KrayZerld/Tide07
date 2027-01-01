@@ -282,6 +282,7 @@ impl AndroidTideCore {
         }
         let path = self.compile_candidate_yaml()?;
         engine().cancel_delay(None);
+        engine().cancel_service(None);
         transaction(
             &path,
             &self.paths.active_effective_file,
@@ -572,10 +573,19 @@ enum AndroidCommand {
     GetGeoStatus,
     CheckAndUpdateGeo,
     StartDelayTest {
+        #[serde(rename = "issuedAtNanos")]
+        issued_at_nanos: Option<u64>,
+        #[serde(rename = "requestId")]
+        request_id: Option<String>,
         group: Option<String>,
         url: Option<String>,
         #[serde(rename = "timeoutMs")]
         timeout_ms: Option<u64>,
+    },
+    GetDelayResults {
+        #[serde(rename = "runId")]
+        run_id: u64,
+        offset: usize,
     },
     CancelDelayTest {
         #[serde(rename = "runId")]
@@ -620,6 +630,17 @@ enum AndroidCommand {
     GetServicePresets,
     ProbeExitIp,
     ProbeServices,
+    RefreshGeoMetadata,
+    StartServiceProbe {
+        #[serde(rename = "issuedAtNanos")]
+        issued_at_nanos: Option<u64>,
+        #[serde(rename = "requestId")]
+        request_id: Option<String>,
+    },
+    CancelServiceProbe {
+        #[serde(rename = "runId")]
+        run_id: Option<u64>,
+    },
     GetProxyGroups,
     SelectProxyNode {
         group: String,
@@ -671,6 +692,7 @@ fn dispatch_inner(raw: &str) -> AppResult<Value> {
             ))
         }
         GetLogs { limit, after } => return Ok(engine().logs(limit.unwrap_or(100), after)),
+        GetDelayResults { run_id, offset } => return engine().delay_page(run_id, offset),
         CancelDelayTest { run_id } => {
             return Ok(json!({"cancelled":engine().cancel_delay(run_id)}))
         }
@@ -695,7 +717,21 @@ fn dispatch_inner(raw: &str) -> AppResult<Value> {
             return rpc("connection.close", json!({"ids":[id]}));
         }
         CloseAllConnections => return rpc("connection.close", json!({"all":true})),
-        GetProxyGroups => return rpc("proxy.groups", json!({})),
+        GetProxyGroups => {
+            let mut data = rpc("proxy.groups", json!({}))?;
+            let name = primary_group(&data).ok();
+            if let Some(obj) = data.as_object_mut() {
+                obj.insert("primaryGroupName".into(), json!(name));
+            }
+            return Ok(data);
+        }
+        StartServiceProbe {
+            request_id,
+            issued_at_nanos,
+        } => return service::start(request_id, issued_at_nanos),
+        CancelServiceProbe { run_id } => {
+            return Ok(json!({"cancelled":engine().cancel_service(run_id)}))
+        }
         GetGeoStatus => return Ok(json!(get_geo_assets_status(&require_core()?.paths))),
         AndroidCommand::GetServicePresets => return Ok(json!(all_service_presets())),
         AndroidCommand::ProbeExitIp => {
@@ -885,6 +921,7 @@ fn dispatch_inner(raw: &str) -> AppResult<Value> {
                 Ok(())
             })
         }
+        RefreshGeoMetadata => core.changed(),
         CompileActiveYaml => Ok(json!({"activeYamlPath":core.compile_candidate_yaml()?})),
         CompileAndApply => {
             let _write = Operation::engine_write()?;
@@ -901,6 +938,7 @@ fn dispatch_inner(raw: &str) -> AppResult<Value> {
                     proxy: node.clone()
                 }),
             )?;
+            engine().selection_changed(&group, &node);
             idx.update(|i| {
                 i.selections.insert(group, node);
             })?;
@@ -908,10 +946,12 @@ fn dispatch_inner(raw: &str) -> AppResult<Value> {
             Ok(res)
         }
         StartDelayTest {
+            issued_at_nanos,
+            request_id,
             group,
             url,
             timeout_ms,
-        } => streams::delay(group, url, timeout_ms),
+        } => streams::delay(request_id, issued_at_nanos, group, url, timeout_ms),
         CheckAndUpdateGeo => {
             let download = runtime().block_on(download_geo_assets(None))?;
             let _write = Operation::engine_write()?;
@@ -926,7 +966,13 @@ fn dispatch_inner(raw: &str) -> AppResult<Value> {
 }
 
 fn resolve_probe_proxy() -> AppResult<String> {
-    let groups_val = rpc("proxy.groups", json!({}))?;
+    primary_group(&rpc("proxy.groups", json!({}))?)
+}
+
+#[path = "service.rs"]
+mod service;
+
+fn primary_group(groups_val: &Value) -> AppResult<String> {
     let groups = groups_val
         .get("groups")
         .and_then(Value::as_array)
@@ -938,7 +984,13 @@ fn resolve_probe_proxy() -> AppResult<String> {
             !n.is_empty() && !n.eq_ignore_ascii_case("DIRECT") && !n.eq_ignore_ascii_case("REJECT")
         })
         .collect();
-    for preferred in ["PROXY", "Proxy", "节点选择", "GLOBAL"] {
+    const PREFERRED: [&str; 4] = ["PROXY", "Proxy", "节点选择", "GLOBAL"];
+    for preferred in PREFERRED {
+        if let Some(found) = names.iter().find(|n| **n == preferred) {
+            return Ok((*found).to_string());
+        }
+    }
+    for preferred in PREFERRED {
         if let Some(found) = names.iter().find(|n| n.eq_ignore_ascii_case(preferred)) {
             return Ok((*found).to_string());
         }
@@ -1173,6 +1225,16 @@ mod tests {
         assert_eq!(boot["data"]["appInfo"]["version"], "3.1");
         assert_eq!(boot["data"]["sdkInt"], 35);
         assert_eq!(boot["data"]["settings"]["proxyMode"], "rule");
+
+        let home = Path::new(boot["data"]["concordHome"].as_str().unwrap());
+        fs::write(home.join("Country.mmdb"), b"seed").unwrap();
+        fs::write(home.join("GeoSite.dat"), b"seed").unwrap();
+        let refreshed: Value =
+            serde_json::from_str(&dispatch_command(r#"{"cmd":"refreshGeoMetadata"}"#)).unwrap();
+        assert_eq!(refreshed["data"]["geo"]["mmdb"]["sizeBytes"], 4);
+        assert_eq!(snapshot()["geo"]["geosite"]["exists"], true);
+        assert_eq!(snapshot()["geo"]["ruleset"]["exists"], true);
+        assert!(refreshed["data"]["revision"].as_u64() > boot["data"]["revision"].as_u64());
 
         let mode_res: Value = serde_json::from_str(&dispatch_command(
             &json!({ "cmd": "setMode", "mode": "global" }).to_string(),

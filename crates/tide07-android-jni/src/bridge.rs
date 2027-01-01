@@ -67,12 +67,24 @@ pub fn emit(topic: &'static str, data: Value, cancel: Cancellation) {
     let _ = EVENTS.try_send(Event::Data(topic, data, cancel));
 }
 
-// Apply backpressure only to the delay task, never on the Concord thread.
 pub async fn delay_batch(data: Value, token: &tokio_util::sync::CancellationToken) {
+    if data["done"] == true {
+        let _ = EVENTS.send(Event::Data("delay_batch", data, None)).await;
+        return;
+    }
     tokio::select! {
         _=token.cancelled()=>{},
         _=EVENTS.send(Event::Data("delay_batch",data,Some(token.clone())))=>{},
     }
+}
+
+pub fn service_probe_batch(data: Value, token: &tokio_util::sync::CancellationToken) {
+    emit("service_probe_batch", data, Some(token.clone()));
+}
+pub async fn service_probe_done(data: Value) {
+    let _ = EVENTS
+        .send(Event::Data("service_probe_batch", data, None))
+        .await;
 }
 
 #[cfg(target_os = "android")]

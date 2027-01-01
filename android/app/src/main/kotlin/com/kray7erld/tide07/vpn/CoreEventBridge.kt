@@ -16,11 +16,12 @@ internal object CoreEventBridge {
     private val lock = Any()
     private var latestState: String? = null
     private var latestTraffic: String? = null
-    private val auxQueue = ArrayDeque<Pair<String, String>>(MAX_AUX_QUEUE)
+    private data class Event(val topic: String, val payload: String, val terminal: Boolean)
+    private val auxQueue = ArrayDeque<Event>(MAX_AUX_QUEUE)
     private var scheduled = false
 
     fun onCoreEvent(topic: String, payloadJson: String) {
-        if (topic !in setOf("state", "traffic", "delay_batch", "error")) return
+        if (topic !in setOf("state", "traffic", "delay_batch", "service_probe_batch", "error")) return
         // Detect Faulted BEFORE size truncation so oversized snapshots never swallow fault cleanup.
         if (topic == "state" && runCatching {
                 JSONObject(payloadJson).optString("phase") == "Faulted"
@@ -33,14 +34,21 @@ internal object CoreEventBridge {
         val name = if (bytesOk) topic else "error"
         val payload = if (bytesOk) payloadJson else INVALID
 
+        val terminal = name.endsWith("_batch") &&
+            runCatching { JSONObject(payload).optBoolean("done") }.getOrDefault(false)
         var triggerDrain = false
         synchronized(lock) {
             when (name) {
                 "state" -> latestState = payload
                 "traffic" -> latestTraffic = payload
                 else -> {
-                    if (auxQueue.size >= MAX_AUX_QUEUE) auxQueue.removeFirst()
-                    auxQueue.addLast(name to payload)
+                    // 保持同一轮的顺序，优先淘汰非终态。
+                    if (auxQueue.size >= MAX_AUX_QUEUE) {
+                        val expendable = auxQueue.firstOrNull { !it.terminal }
+                        if (expendable != null) auxQueue.remove(expendable)
+                        else if (terminal) auxQueue.removeFirst() else return
+                    }
+                    auxQueue.addLast(Event(name, payload, terminal))
                 }
             }
             if (!scheduled) {
@@ -60,7 +68,7 @@ internal object CoreEventBridge {
                         latestState = null
                         "state" to s
                     }
-                    auxQueue.isNotEmpty() -> auxQueue.removeFirst()
+                    auxQueue.isNotEmpty() -> auxQueue.removeFirst().let { it.topic to it.payload }
                     latestTraffic != null -> {
                         val t = latestTraffic!!
                         latestTraffic = null

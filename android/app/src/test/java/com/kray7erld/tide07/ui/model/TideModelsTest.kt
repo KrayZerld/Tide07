@@ -1,5 +1,6 @@
 package com.kray7erld.tide07.ui.model
 
+import com.kray7erld.tide07.ui.state.ProbeVersion
 import org.json.JSONArray
 import org.json.JSONObject
 import org.junit.Assert.assertEquals
@@ -8,6 +9,63 @@ import org.junit.Assert.assertTrue
 import org.junit.Test
 
 class TideModelsTest {
+    @Test
+    fun exitPathFlagsAreIndependent() {
+        val reply = JSONObject().put("info", JSONObject().put("ip", "2001:db8::1"))
+        assertFalse(TideParsers.parseExitIp(reply).viaProxy)
+        val standby = TideParsers.parseExitIp(reply.put("viaProxy", true))
+        assertTrue(standby.viaProxy)
+        assertFalse(standby.viaTunnel)
+        assertEquals("2001:db8::1", standby.ip)
+        val vpn = TideParsers.parseExitIp(reply.put("viaTunnel", true))
+        assertTrue(vpn.viaTunnel && vpn.viaProxy)
+    }
+
+    @Test
+    fun lateProbeCannotCompleteNewRoute() {
+        val versions = ProbeVersion()
+        val first = versions.current
+        versions.invalidate()
+        val second = versions.current
+        assertFalse(versions.accepts(first))
+        assertTrue(versions.accepts(second))
+        versions.invalidate()
+        assertFalse(versions.accepts(second))
+    }
+
+    @Test
+    fun filteredPagesCountRawRowsAndKeepLatestValueForEachId() {
+        val a = ConnectionItem("a", "a.example", chains = listOf(" direct "))
+        val b = ConnectionItem("b", "b.example", chains = listOf("PROXY"))
+        val first = ConnectionsPageState(items = listOf(a), total = 3)
+        assertTrue(first.hasMore)
+        assertTrue(first.shouldAutoPage(0, -1))
+        assertFalse(first.shouldAutoPage(4, -1))
+        assertFalse(first.shouldAutoPage(1, first.loaded))
+        assertFalse(first.copy(loading = true).shouldAutoPage(0, -1))
+        assertTrue(first.items.none { it.matchesRoute("PROXY") })
+        val second = ConnectionsPageState(items = listOf(a.copy(upload = 9L), b), total = 3)
+        val merged = first.mergePage(second)
+        assertEquals(3, merged.loaded)
+        assertFalse(merged.hasMore)
+        assertEquals(listOf("a", "b"), merged.items.map { it.id })
+        assertEquals(9L, merged.items.single { it.matchesRoute("DIRECT") }.upload)
+        assertEquals(b, merged.items.single { it.matchesRoute("PROXY") })
+        val refreshed = ConnectionsPageState().mergePage(ConnectionsPageState(listOf(b), total = 1))
+        assertEquals(listOf(b), refreshed.orderedLike(merged).items)
+        val reordered = ConnectionsPageState(listOf(b, a.copy(upload = 42L)), total = 2)
+        assertEquals(listOf(a.copy(upload = 42L), b), reordered.orderedLike(merged).items)
+    }
+
+    @Test
+    fun ruleHostsRejectPlaceholders() {
+        listOf("", " Unknown ", "-", "null", "N/A", "0.0.0.0", "::", "a b").forEach {
+            assertFalse(it.isRuleHost())
+        }
+        assertTrue("example.org".isRuleHost())
+        assertTrue("2001:db8::1".isRuleHost())
+    }
+
     @Test
     fun parseSnapshotMapsCoreFieldsAndGeoObjects() {
         val raw = JSONObject()

@@ -35,6 +35,13 @@ pub struct Engine {
     token: CancellationToken,
     run_id: u64,
     delay: Option<CancellationToken>,
+    // Same boot clock across UI and Concord restarts. Reset only with the Engine.
+    delay_issued: Option<u64>,
+    delay_results: Vec<(String, i64)>,
+    service_issued: Option<u64>,
+    service_id: u64,
+    service: Option<CancellationToken>,
+    service_route: BTreeMap<String, String>,
     traffic: Value,
     status: Value,
     connections: Connections,
@@ -69,6 +76,8 @@ impl Engine {
             self.token.cancel();
             self.token = CancellationToken::new();
             self.delay = None;
+            self.delay_results.clear();
+            self.cancel_service(None);
             self.connections = Connections::default();
             self.traffic = Value::Null;
             self.interception = None;
@@ -97,6 +106,98 @@ impl Engine {
         json!({"phase":self.phase,"revision":self.revision,"lastError":self.last_error,
         "activeInterception":self.interception,"traffic":self.traffic,"engineStatus":self.status})
     }
+    pub fn set_service_route(&mut self, id: u64, groups: &Value, primary: &str) {
+        if self.service_id != id || self.service.is_none() {
+            return;
+        }
+        let Some(groups) = groups["groups"].as_array() else {
+            return;
+        };
+        let mut current = primary;
+        while let Some(group) = groups.iter().find(|g| g["name"] == current) {
+            let next = group["now"].as_str().unwrap_or_default();
+            if self
+                .service_route
+                .insert(current.to_string(), next.to_string())
+                .is_some()
+            {
+                break;
+            }
+            current = next;
+        }
+    }
+
+    pub fn selection_changed(&mut self, group: &str, node: &str) {
+        if self.service_route.get(group).is_some_and(|old| old != node) {
+            self.cancel_service(None);
+        }
+    }
+
+    pub fn begin_service(&mut self, issued: Option<u64>) -> AppResult<(u64, CancellationToken)> {
+        // Android elapsedRealtimeNanos shares a boot clock across UI process restarts.
+        if self.service_issued.is_some() && issued <= self.service_issued {
+            return Err(AppError::Conflict("stale service request".into()));
+        }
+        self.service_issued = issued;
+        self.cancel_service(None);
+        self.service_route.clear();
+        self.service_id += 1;
+        let token = self.token.child_token();
+        self.service = Some(token.clone());
+        Ok((self.service_id, token))
+    }
+    pub fn cancel_service(&mut self, id: Option<u64>) -> bool {
+        if id.is_some_and(|i| i != self.service_id) {
+            return false;
+        }
+        self.service.take().is_some_and(|t| {
+            t.cancel();
+            true
+        })
+    }
+    pub fn finish_service(&mut self, id: u64) {
+        if id == self.service_id {
+            self.service_route.clear();
+            self.service = None;
+        }
+    }
+    fn begin_delay(&mut self, issued: Option<u64>) -> AppResult<(u64, CancellationToken)> {
+        if !self.live() {
+            return Err(AppError::Conflict("engine inactive".into()));
+        }
+        if self.delay_issued.is_some() && issued <= self.delay_issued {
+            return Err(AppError::Conflict("stale delay request".into()));
+        }
+        self.delay_issued = issued;
+        self.cancel_delay(None);
+        self.run_id += 1;
+        self.delay_results.clear();
+        let token = self.token.child_token();
+        self.delay = Some(token.clone());
+        Ok((self.run_id, token))
+    }
+
+    pub fn delay_page(&self, id: u64, offset: usize) -> AppResult<Value> {
+        if id != self.run_id || offset >= self.delay_results.len() {
+            return Err(AppError::Conflict("delay results expired".into()));
+        }
+        let mut items = Vec::new();
+        let mut budget = bridge::MAX_JSON - 1024;
+        for (name, ms) in self.delay_results.iter().skip(offset).take(256) {
+            let row = json!({"name":name,"delayMs":ms});
+            let size = row.to_string().len() + 1;
+            if size > budget {
+                break;
+            }
+            budget -= size;
+            items.push(row);
+        }
+        if items.is_empty() {
+            return Err(AppError::InvalidInput("delay result too large".into()));
+        }
+        Ok(json!({"runId":id,"offset":offset,"items":items,"total":self.delay_results.len()}))
+    }
+
     pub fn cancel_delay(&mut self, id: Option<u64>) -> bool {
         if id.is_some_and(|id| id != self.run_id) {
             return false;
@@ -380,7 +481,13 @@ async fn watch(
     }
 }
 
-pub fn delay(group: Option<String>, url: Option<String>, timeout: Option<u64>) -> AppResult<Value> {
+pub fn delay(
+    request_id: Option<String>,
+    issued_at_nanos: Option<u64>,
+    group: Option<String>,
+    url: Option<String>,
+    timeout: Option<u64>,
+) -> AppResult<Value> {
     let client = rpc_client().map_err(AppError::Internal)?;
     let groups = crate::call_rpc("proxy.groups", json!({})).map_err(AppError::Internal)?;
     let groups = groups["groups"]
@@ -397,7 +504,8 @@ pub fn delay(group: Option<String>, url: Option<String>, timeout: Option<u64>) -
         .collect::<BTreeSet<_>>()
         .into_iter()
         .collect();
-    if proxies.is_empty()
+    if request_id.as_ref().is_some_and(|s| s.len() > 128)
+        || proxies.is_empty()
         || url
             .as_ref()
             .is_some_and(|u| !u.starts_with("http://") && !u.starts_with("https://"))
@@ -406,100 +514,197 @@ pub fn delay(group: Option<String>, url: Option<String>, timeout: Option<u64>) -
     }
     let test_url = url.unwrap_or_else(|| "https://www.gstatic.com/generate_204".into());
     let timeout_ms = timeout.unwrap_or(2500).clamp(100, 30000);
-    let (id, token) = {
-        let mut e = engine();
-        if !e.live() {
-            return Err(AppError::Conflict("engine inactive".into()));
-        }
-        e.cancel_delay(None);
-        e.run_id += 1;
-        let t = e.token.child_token();
-        e.delay = Some(t.clone());
-        (e.run_id, t)
-    };
+    let (id, token) = engine().begin_delay(issued_at_nanos)?;
+    let reply = json!({"runId":id,"requestId":request_id,"total":proxies.len()});
     runtime().spawn(async move {
-        let (tx, mut rx) = tokio::sync::mpsc::channel::<Value>(64);
-        let sem = std::sync::Arc::new(tokio::sync::Semaphore::new(3));
-        let rpc_budget = Duration::from_millis(timeout_ms).saturating_add(Duration::from_secs(3));
-        for proxy in proxies {
-            let permit = tokio::select! {
-                _ = token.cancelled() => break,
-                p = sem.clone().acquire_owned() => match p { Ok(p) => p, Err(_) => break },
-            };
+        let budget = Duration::from_millis(timeout_ms) + Duration::from_secs(3);
+        run_delays(id, request_id, proxies, token, |proxy| {
             let client = client.clone();
-            let token = token.clone();
-            let tx = tx.clone();
-            let test_url = test_url.clone();
-            tokio::spawn(async move {
-                let _permit = permit;
-                if token.is_cancelled() {
-                    return;
-                }
-                let params = json!({
-                    "proxy": proxy,
-                    "url": test_url,
-                    "timeout": timeout_ms,
-                });
-                let res = tokio::select! {
-                    _ = token.cancelled() => return,
-                    r = tokio::time::timeout(rpc_budget, client.call::<_, Value>("delay.test", &params)) => r,
-                };
-                let item = match res {
-                    Ok(Ok(val)) => {
-                        let name = val["name"].as_str().unwrap_or(&proxy);
-                        let value = val["value"].as_i64().unwrap_or(-2);
-                        json!({"name": name, "delayMs": value})
-                    }
-                    Ok(Err(err)) => {
-                        json!({"name": proxy, "delayMs": -2, "error": err.to_string().chars().take(120).collect::<String>()})
-                    }
-                    Err(_) => json!({"name": proxy, "delayMs": -1}),
-                };
-                let _ = tx.send(item).await;
-            });
-        }
-        drop(tx);
-
-        let mut pending = Vec::new();
-        let mut flush = tokio::time::interval(Duration::from_millis(200));
-        flush.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Skip);
-        loop {
-            tokio::select! {
-                _ = token.cancelled() => break,
-                _ = flush.tick(), if !pending.is_empty() => {
-                    bridge::delay_batch(json!({"runId": id, "items": pending, "done": false}), &token).await;
-                    pending.clear();
-                }
-                next = rx.recv() => match next {
-                    Some(row) => {
-                        pending.push(row);
-                        if pending.len() >= 32 {
-                            bridge::delay_batch(json!({"runId": id, "items": pending, "done": false}), &token).await;
-                            pending.clear();
-                        }
-                    }
-                    None => break,
+            let params = json!({"proxy":proxy,"url":test_url,"timeout":timeout_ms});
+            async move {
+                match tokio::time::timeout(budget, client.call::<_, Value>("delay.test", &params))
+                    .await
+                {
+                    Ok(Ok(val)) => val["value"].as_i64().unwrap_or(-2),
+                    Ok(Err(_)) => -2,
+                    Err(_) => -1,
                 }
             }
-        }
-        if !token.is_cancelled() {
-            bridge::delay_batch(
-                json!({"runId": id, "items": pending, "done": true}),
-                &token,
-            )
-            .await;
-        }
+        })
+        .await;
         let mut e = engine();
         if e.run_id == id {
             e.delay = None;
         }
     });
-    Ok(json!({"runId": id}))
+    Ok(reply)
+}
+
+async fn run_delays<F: std::future::Future<Output = i64> + Send + 'static>(
+    id: u64,
+    request_id: Option<String>,
+    proxies: Vec<String>,
+    token: CancellationToken,
+    probe: impl Fn(String) -> F,
+) -> usize {
+    let total = proxies.len();
+    let mut results = Vec::with_capacity(total);
+    let mut queue = proxies.into_iter();
+    let mut jobs = tokio::task::JoinSet::new();
+    let mut active = BTreeSet::new();
+    let mut pending = Vec::new();
+    let (mut seq, mut completed) = (0u64, 0usize);
+    let mut flush = tokio::time::interval(Duration::from_millis(100));
+    flush.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Skip);
+    let mut publish = true;
+    loop {
+        while !token.is_cancelled() && jobs.len() < 3 {
+            let Some(name) = queue.next() else { break };
+            active.insert(name.clone());
+            let future = probe(name.clone());
+            jobs.spawn(async move { (name, future.await) });
+        }
+        let done = token.is_cancelled() || jobs.is_empty();
+        if done || publish {
+            if done {
+                active.clear();
+                jobs.abort_all();
+                // Publish the complete run before the terminal callback can trigger reads.
+                if !token.is_cancelled() {
+                    let mut state = engine();
+                    if state.run_id == id && !token.is_cancelled() {
+                        state.delay_results = std::mem::take(&mut results);
+                    }
+                }
+            }
+            seq += 1;
+            bridge::delay_batch(json!({"runId":id,"requestId":request_id,"seq":seq,"total":total,
+                "completed":completed,"active":active,"items":pending,"done":done,"cancelled":token.is_cancelled()}), &token).await;
+            if done {
+                return completed;
+            }
+            publish = false;
+            pending.clear();
+            flush.reset();
+        }
+        tokio::select! {
+            biased;
+            _ = token.cancelled() => {},
+            _ = flush.tick(), if !pending.is_empty() => publish = true,
+            result = jobs.join_next() => {
+                let Some(Ok((name, ms))) = result else { token.cancel(); continue };
+                active.remove(&name);
+                pending.push(json!({"name":name,"delayMs":ms}));
+                results.push((name,ms));
+                completed += 1;
+                publish = completed == 1 || pending.len() >= 16;
+            }
+        }
+    }
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
+    #[test]
+    fn service_cancel_tracks_only_effective_selection() {
+        let mut state = Engine::default();
+        let (id, token) = state.begin_service(Some(12)).unwrap();
+        assert!(state.begin_service(Some(11)).is_err());
+        assert!(state.begin_service(Some(12)).is_err());
+        assert!(!token.is_cancelled());
+        state.set_service_route(
+            id,
+            &json!({"groups":[{"name":"PROXY","now":"g"},{"name":"g","now":"a"}]}),
+            "PROXY",
+        );
+        state.selection_changed("other", "b");
+        state.selection_changed("g", "a");
+        assert!(!token.is_cancelled());
+        state.selection_changed("g", "b");
+        assert!(token.is_cancelled());
+        let (_, next) = state.begin_service(Some(13)).unwrap();
+        assert!(!state.cancel_service(Some(id)));
+        assert!(!next.is_cancelled());
+    }
+
+    #[test]
+    fn late_delay_start_cannot_cancel_newer_run() {
+        let mut e = Engine {
+            phase: Standby,
+            ..Default::default()
+        };
+        let (id, b) = e.begin_delay(Some(20)).unwrap();
+        for late in [Some(10), Some(20), None] {
+            assert!(e.begin_delay(late).is_err());
+            assert!(!b.is_cancelled());
+            assert_eq!(e.run_id, id);
+        }
+        e.transition(CoreReady);
+        assert!(b.is_cancelled());
+        e.transition(Standby);
+        assert!(e.begin_delay(Some(10)).is_err());
+        assert!(e.begin_delay(Some(21)).is_ok());
+    }
+
+    #[test]
+    fn delay_pages_are_bounded_and_run_scoped() {
+        let mut state = Engine {
+            run_id: 7,
+            delay_results: (0..300).map(|i| (format!("node-{i}"), i)).collect(),
+            ..Default::default()
+        };
+        assert!(state.delay_page(6, 0).is_err());
+        assert_eq!(
+            state.delay_page(7, 0).unwrap()["items"]
+                .as_array()
+                .unwrap()
+                .len(),
+            256
+        );
+        assert_eq!(
+            state.delay_page(7, 256).unwrap()["items"][43]["delayMs"],
+            299
+        );
+        state.delay_results = vec![("a".repeat(100_000), 1); 3];
+        assert_eq!(
+            state.delay_page(7, 0).unwrap()["items"]
+                .as_array()
+                .unwrap()
+                .len(),
+            1
+        );
+        state.transition(Stopping);
+        assert!(state.delay_page(7, 0).is_err());
+    }
+
+    #[test]
+    fn delay_queue_completes_and_cancels() {
+        runtime().block_on(async {
+            for size in [1, 64, 68, 200] {
+                for cancel in [false, true] {
+                    let token = CancellationToken::new();
+                    let names = (0..size).map(|i| i.to_string()).collect();
+                    let run = run_delays(1, None, names, token.clone(), |_| {
+                        let token = token.clone();
+                        async move {
+                            if cancel {
+                                token.cancel();
+                                std::future::pending::<()>().await;
+                            }
+                            42
+                        }
+                    });
+                    assert_eq!(
+                        tokio::time::timeout(Duration::from_secs(3), run)
+                            .await
+                            .unwrap(),
+                        if cancel { 0 } else { size }
+                    );
+                }
+            }
+        })
+    }
     #[test]
     fn log_stream_credits_cancellation_and_incremental_reads() {
         runtime().block_on(async {

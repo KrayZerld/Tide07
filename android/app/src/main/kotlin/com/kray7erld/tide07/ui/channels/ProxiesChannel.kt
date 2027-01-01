@@ -1,8 +1,9 @@
 package com.kray7erld.tide07.ui.channels
 
 import androidx.compose.animation.AnimatedVisibility
+import androidx.compose.animation.animateColorAsState
+import androidx.compose.animation.core.tween
 import androidx.compose.foundation.background
-import androidx.compose.foundation.border
 import androidx.compose.foundation.clickable
 import androidx.compose.foundation.layout.Arrangement
 import androidx.compose.foundation.layout.Box
@@ -10,35 +11,49 @@ import androidx.compose.foundation.layout.Column
 import androidx.compose.foundation.layout.PaddingValues
 import androidx.compose.foundation.layout.Row
 import androidx.compose.foundation.layout.Spacer
+import androidx.compose.foundation.layout.WindowInsets
 import androidx.compose.foundation.layout.defaultMinSize
 import androidx.compose.foundation.layout.fillMaxSize
 import androidx.compose.foundation.layout.fillMaxWidth
 import androidx.compose.foundation.layout.height
+import androidx.compose.foundation.layout.heightIn
+import androidx.compose.foundation.layout.navigationBars
 import androidx.compose.foundation.layout.padding
 import androidx.compose.foundation.layout.size
 import androidx.compose.foundation.layout.width
+import androidx.compose.foundation.layout.windowInsetsPadding
 import androidx.compose.foundation.lazy.LazyColumn
 import androidx.compose.foundation.lazy.LazyRow
 import androidx.compose.foundation.lazy.grid.GridCells
 import androidx.compose.foundation.lazy.grid.LazyVerticalGrid
 import androidx.compose.foundation.lazy.grid.items
+import androidx.compose.foundation.lazy.grid.rememberLazyGridState
 import androidx.compose.foundation.lazy.items
+import androidx.compose.foundation.lazy.itemsIndexed
 import androidx.compose.material.icons.Icons
 import androidx.compose.material.icons.filled.Star
 import androidx.compose.material.icons.outlined.KeyboardArrowDown
-import androidx.compose.material.icons.outlined.Layers
 import androidx.compose.material.icons.outlined.Search
 import androidx.compose.material.icons.outlined.Speed
 import androidx.compose.material.icons.outlined.StarBorder
 import androidx.compose.material.icons.outlined.Stop
 import androidx.compose.material.icons.outlined.SwapVert
+import androidx.compose.material3.BottomSheetDefaults
+import androidx.compose.material3.ButtonDefaults
 import androidx.compose.material3.ExperimentalMaterial3Api
+import androidx.compose.material3.FilledTonalButton
+import androidx.compose.material3.HorizontalDivider
 import androidx.compose.material3.Icon
+import androidx.compose.material3.IconButton
+import androidx.compose.material3.LinearProgressIndicator
+import androidx.compose.material3.MaterialTheme
 import androidx.compose.material3.ModalBottomSheet
+import androidx.compose.material3.Surface
 import androidx.compose.material3.Text
 import androidx.compose.material3.rememberModalBottomSheetState
 import androidx.compose.runtime.Composable
 import androidx.compose.runtime.LaunchedEffect
+import androidx.compose.runtime.derivedStateOf
 import androidx.compose.runtime.getValue
 import androidx.compose.runtime.mutableStateOf
 import androidx.compose.runtime.remember
@@ -47,24 +62,22 @@ import androidx.compose.runtime.setValue
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.draw.clip
+import androidx.compose.ui.hapticfeedback.HapticFeedbackType
+import androidx.compose.ui.platform.LocalHapticFeedback
 import androidx.compose.ui.text.font.FontWeight
-import androidx.compose.ui.text.style.TextDecoration
 import androidx.compose.ui.text.style.TextOverflow
 import androidx.compose.ui.unit.dp
-import androidx.compose.ui.unit.sp
 import androidx.lifecycle.compose.collectAsStateWithLifecycle
+import com.kray7erld.tide07.ui.components.M3FilterChip
+import com.kray7erld.tide07.ui.components.M3SearchField
+import com.kray7erld.tide07.ui.shell.FloatingNavClearance
 import com.kray7erld.tide07.ui.state.TideViewModel
 import com.kray7erld.tide07.ui.theme.TideColors
-import com.kray7erld.tide07.ui.theme.TideEditorialTrigger
 import com.kray7erld.tide07.ui.theme.TideEmptyState
-import com.kray7erld.tide07.ui.theme.TideHairline
-import com.kray7erld.tide07.ui.theme.TideIndeterminateRule
+import com.kray7erld.tide07.ui.theme.TideMotion
 import com.kray7erld.tide07.ui.theme.TideRadii
-import com.kray7erld.tide07.ui.theme.TideSheetDragHandle
 import com.kray7erld.tide07.ui.theme.TideSignalDot
 import com.kray7erld.tide07.ui.theme.TideText
-import com.kray7erld.tide07.ui.theme.TideUnderlineSearchField
-import com.kray7erld.tide07.ui.theme.TideUnderlineTab
 
 private val PREFERRED_COUNTRY_ORDER = listOf(
     "HK", "TW", "JP", "SG", "US", "UK", "KR", "DE", "FR", "NL", "CA", "AU", "MO",
@@ -102,18 +115,20 @@ private fun shortProtocolLabel(rawType: String?): String {
     }
 }
 
-private fun formatTileDelay(ms: Int?): String = when {
-    ms == null -> "—"
-    ms == -2 -> "FAIL"
-    ms <= 0 -> "TIMEOUT"
-    else -> "${ms}ms"
-}
-
 @OptIn(ExperimentalMaterial3Api::class)
 @Composable
-fun ProxiesChannel(viewModel: TideViewModel) {
+fun ProxiesChannel(
+    viewModel: TideViewModel,
+    onScrollStateChanged: (Boolean) -> Unit = {},
+) {
+    val cs = MaterialTheme.colorScheme
+    val haptic = LocalHapticFeedback.current
     val snapshot by viewModel.snapshot.collectAsStateWithLifecycle()
-    val groups by viewModel.proxyGroups.collectAsStateWithLifecycle()
+    val tunnelBusy by viewModel.tunnelBusy.collectAsStateWithLifecycle()
+    val liveGroups by viewModel.proxyGroups.collectAsStateWithLifecycle()
+    val cached by viewModel.lastKnownGroups.collectAsStateWithLifecycle()
+    val primary by viewModel.primaryGroupName.collectAsStateWithLifecycle()
+    val groups = liveGroups.ifEmpty { cached }
     val delayState by viewModel.delayState.collectAsStateWithLifecycle()
     val favorites by viewModel.favoriteNodes.collectAsStateWithLifecycle()
 
@@ -125,16 +140,15 @@ fun ProxiesChannel(viewModel: TideViewModel) {
     var sortByDelay by rememberSaveable { mutableStateOf(false) }
     var showGroupSheet by remember { mutableStateOf(false) }
 
-    LaunchedEffect(snapshot.phase) {
-        if (snapshot.phase.isLive && groups.isEmpty()) {
-            viewModel.refreshProxyGroups()
-        }
+    val gridState = rememberLazyGridState()
+    val isScrolled by remember {
+        derivedStateOf { gridState.firstVisibleItemIndex > 0 || gridState.firstVisibleItemScrollOffset > 0 }
     }
 
     val groupNameSet = remember(groups) { groups.map { it.name }.toSet() }
 
-    val activeGroup = remember(groups, selectedGroupName) {
-        groups.firstOrNull { it.name == selectedGroupName } ?: groups.firstOrNull()
+    val activeGroup = remember(groups, selectedGroupName, primary) {
+        groups.firstOrNull { it.name == selectedGroupName } ?: groups.firstOrNull { it.name == primary } ?: groups.firstOrNull()
     }
 
     val availableCountries = remember(activeGroup, groupNameSet) {
@@ -168,15 +182,13 @@ fun ProxiesChannel(viewModel: TideViewModel) {
         }
     }
 
-    val filteredMembers = remember(
+    val partitions = remember(
         activeGroup,
         groupNameSet,
         searchQuery,
         countryFilter,
         favoritesOnly,
-        sortByDelay,
         favorites,
-        delayState.delays,
     ) {
         val raw = activeGroup?.all.orEmpty().filter { it != activeGroup?.name }
         val q = searchQuery.trim()
@@ -200,10 +212,20 @@ fun ProxiesChannel(viewModel: TideViewModel) {
         val favNodes = regularNodes.filter { favorites.contains(it) }
         val otherNodes = regularNodes.filter { !favorites.contains(it) }
 
+        Triple(subGroups, favNodes, otherNodes)
+    }
+
+    val delays = when {
+        !sortByDelay -> null
+        delayState.running -> delayState.sortSnapshot
+        else -> delayState.delays
+    }
+    val filteredMembers = remember(partitions, delays) {
+        val (subGroups, favNodes, otherNodes) = partitions
         fun sortList(list: List<String>): List<String> {
-            if (!sortByDelay) return list
+            if (delays == null) return list
             return list.sortedBy { node ->
-                val ms = delayState.delays[node]
+                val ms = delays[node]
                 when {
                     ms == null -> Int.MAX_VALUE - 1
                     ms <= 0 -> Int.MAX_VALUE
@@ -215,116 +237,116 @@ fun ProxiesChannel(viewModel: TideViewModel) {
         subGroups + sortList(favNodes) + sortList(otherNodes)
     }
 
+    LaunchedEffect(activeGroup?.name, searchQuery, countryFilter, favoritesOnly, sortByDelay) {
+        gridState.scrollToItem(0)
+    }
+    val empty = filteredMembers.isEmpty()
+    LaunchedEffect(isScrolled, empty) { onScrollStateChanged(!empty && isScrolled) }
+
     Column(
         modifier = Modifier
             .fillMaxSize()
-            .background(TideColors.Bg),
+            .background(cs.surface),
     ) {
-        // Layer 1: Compact Single-Row Toolbar (Group Selector + Icon Actions)
+        // Layer 1: Group Selector + Quick Actions (48dp touch targets)
         Row(
             modifier = Modifier
                 .fillMaxWidth()
-                .height(48.dp)
-                .padding(horizontal = 16.dp),
+                .padding(start = 16.dp, end = 8.dp, top = 4.dp, bottom = 4.dp),
             verticalAlignment = Alignment.CenterVertically,
             horizontalArrangement = Arrangement.SpaceBetween,
         ) {
-            Row(
-                modifier = Modifier
-                    .clip(TideRadii.Control)
-                    .clickable(enabled = groups.isNotEmpty()) { showGroupSheet = true }
-                    .padding(vertical = 6.dp, horizontal = 2.dp),
-                verticalAlignment = Alignment.CenterVertically,
-                horizontalArrangement = Arrangement.spacedBy(4.dp),
+            Surface(
+                onClick = { showGroupSheet = true },
+                enabled = groups.isNotEmpty(),
+                modifier = Modifier.weight(1f, fill = false),
+                shape = TideRadii.Control,
+                color = cs.surfaceContainer,
+                tonalElevation = 0.dp,
             ) {
-                Text(
-                    text = activeGroup?.name ?: "代理节点",
-                    style = TideText.Title,
-                    maxLines = 1,
-                    overflow = TextOverflow.Ellipsis,
-                )
-                if (groups.size > 1) {
-                    Icon(
-                        imageVector = Icons.Outlined.KeyboardArrowDown,
-                        contentDescription = "Switch Group",
-                        tint = TideColors.InkMuted,
-                        modifier = Modifier.size(18.dp),
+                Row(
+                    modifier = Modifier
+                        .defaultMinSize(minHeight = 40.dp)
+                        .padding(horizontal = 12.dp, vertical = 8.dp),
+                    verticalAlignment = Alignment.CenterVertically,
+                    horizontalArrangement = Arrangement.spacedBy(6.dp),
+                ) {
+                    Text(
+                        text = activeGroup?.name ?: "代理节点",
+                        modifier = Modifier.weight(1f, fill = false),
+                        style = TideText.TitleMedium.copy(color = cs.onSurface),
+                        maxLines = 1,
+                        overflow = TextOverflow.Ellipsis,
                     )
+                    if (groups.size > 1) {
+                        Icon(
+                            imageVector = Icons.Outlined.KeyboardArrowDown,
+                            contentDescription = "切换策略组",
+                            tint = cs.onSurfaceVariant,
+                            modifier = Modifier.size(18.dp),
+                        )
+                    }
                 }
             }
 
-            Row(
-                verticalAlignment = Alignment.CenterVertically,
-                horizontalArrangement = Arrangement.spacedBy(4.dp),
-            ) {
-                // Collapsible Search Toggle
-                ToolbarIconAction(
-                    active = searchExpanded || searchQuery.isNotEmpty(),
+            Row(verticalAlignment = Alignment.CenterVertically) {
+                IconButton(
                     onClick = {
                         if (searchExpanded && searchQuery.isNotEmpty()) {
                             searchQuery = ""
                         }
                         searchExpanded = !searchExpanded
                     },
+                    modifier = Modifier.size(48.dp),
                 ) {
                     Icon(
                         imageVector = Icons.Outlined.Search,
                         contentDescription = "搜索",
-                        tint = if (searchExpanded || searchQuery.isNotEmpty()) TideColors.Accent else TideColors.InkSecondary,
-                        modifier = Modifier.size(19.dp),
+                        tint = if (searchExpanded || searchQuery.isNotEmpty()) cs.primary else cs.onSurfaceVariant,
+                        modifier = Modifier.size(21.dp),
                     )
                 }
 
-                // Sort by Delay Toggle
-                ToolbarIconAction(
-                    active = sortByDelay,
+                IconButton(
                     onClick = { sortByDelay = !sortByDelay },
+                    modifier = Modifier.size(48.dp),
                 ) {
                     Icon(
                         imageVector = Icons.Outlined.SwapVert,
                         contentDescription = "按延迟排序",
-                        tint = if (sortByDelay) TideColors.Accent else TideColors.InkSecondary,
-                        modifier = Modifier.size(19.dp),
+                        tint = if (sortByDelay) cs.primary else cs.onSurfaceVariant,
+                        modifier = Modifier.size(21.dp),
                     )
                 }
 
-                // Delay Test / Stop
-                ToolbarIconAction(
-                    active = delayState.running,
+                IconButton(
                     enabled = delayState.running || snapshot.profiles.isNotEmpty(),
                     onClick = {
+                        haptic.performHapticFeedback(HapticFeedbackType.TextHandleMove)
                         if (delayState.running) viewModel.cancelDelayTest()
                         else viewModel.startDelayTest(activeGroup?.name)
                     },
+                    modifier = Modifier.size(48.dp),
                 ) {
-                    if (delayState.running) {
-                        Icon(
-                            imageVector = Icons.Outlined.Stop,
-                            contentDescription = "停止测速",
-                            tint = TideColors.Danger,
-                            modifier = Modifier.size(19.dp),
-                        )
-                    } else {
-                        Icon(
-                            imageVector = Icons.Outlined.Speed,
-                            contentDescription = "测速",
-                            tint = TideColors.InkSecondary,
-                            modifier = Modifier.size(19.dp),
-                        )
-                    }
+                    Icon(
+                        imageVector = if (delayState.running) Icons.Outlined.Stop else Icons.Outlined.Speed,
+                        contentDescription = if (delayState.running) "停止测速" else "批量测速",
+                        tint = if (delayState.running) TideColors.Danger else cs.onSurfaceVariant,
+                        modifier = Modifier.size(21.dp),
+                    )
                 }
             }
         }
 
-        // Collapsible Search Input
+        // Collapsible Search Input (#1F242C, 8dp radius, borderless)
         AnimatedVisibility(visible = searchExpanded || searchQuery.isNotEmpty()) {
-            Column(
+            Box(
                 modifier = Modifier
                     .fillMaxWidth()
                     .padding(horizontal = 16.dp)
-                    .padding(bottom = 6.dp),
+                    .padding(bottom = 8.dp),
             ) {
-                TideUnderlineSearchField(
+                M3SearchField(
                     value = searchQuery,
                     onValueChange = { searchQuery = it },
                     placeholder = "筛选节点 (${filteredMembers.size})",
@@ -332,16 +354,16 @@ fun ProxiesChannel(viewModel: TideViewModel) {
             }
         }
 
-        // Layer 2: Single Country Filter Strip
+        // Layer 2: Horizontal Filter Chips (8dp radius, #1F242C idle / #0F293A selected)
         if (activeGroup != null) {
             LazyRow(
-                contentPadding = PaddingValues(horizontal = 16.dp),
-                horizontalArrangement = Arrangement.spacedBy(16.dp),
+                contentPadding = PaddingValues(horizontal = 16.dp, vertical = 4.dp),
+                horizontalArrangement = Arrangement.spacedBy(8.dp),
                 verticalAlignment = Alignment.CenterVertically,
             ) {
                 item(key = "country_all") {
-                    TideUnderlineTab(
-                        text = "全部",
+                    M3FilterChip(
+                        label = "全部",
                         selected = countryFilter == null && !favoritesOnly,
                         onClick = {
                             countryFilter = null
@@ -350,39 +372,54 @@ fun ProxiesChannel(viewModel: TideViewModel) {
                     )
                 }
                 item(key = "country_fav") {
-                    TideUnderlineTab(
-                        text = if (favoriteCountInGroup > 0) "★ $favoriteCountInGroup" else "★",
+                    M3FilterChip(
+                        label = if (favoriteCountInGroup > 0) "★ $favoriteCountInGroup" else "★ 收藏",
                         selected = favoritesOnly,
                         onClick = { favoritesOnly = !favoritesOnly },
                     )
                 }
                 items(availableCountries, key = { it }) { code ->
                     val selected = countryFilter == code
-                    TideUnderlineTab(
-                        text = code,
+                    M3FilterChip(
+                        label = code,
                         selected = selected,
                         onClick = { countryFilter = if (selected) null else code },
                     )
                 }
             }
-            if (delayState.running) {
-                TideIndeterminateRule()
-            } else {
-                TideHairline()
-            }
-        } else if (delayState.running) {
-            TideIndeterminateRule()
         }
 
-        // Body: 2-Column Swiss Precision Node Grid
+        if (delayState.running) {
+            Text("测速中  ${delayState.completed} / ${delayState.total}", style = TideText.Caption, color = cs.primary)
+            LinearProgressIndicator(
+                progress = { delayState.completed.toFloat() / delayState.total.coerceAtLeast(1) },
+                modifier = Modifier
+                    .fillMaxWidth()
+                    .height(2.dp),
+                color = cs.primary,
+                trackColor = cs.surfaceContainerHigh,
+            )
+        } else {
+            Spacer(Modifier.height(4.dp))
+        }
+
+        // Body: 2-Column Borderless Tonal Node Cards
+        if (!snapshot.phase.isLive && groups.isNotEmpty()) {
+            Text("未连接 · 选择节点或测速将启动待机", style = TideText.Caption, color = cs.onSurfaceVariant)
+        }
         if (!snapshot.phase.isLive && groups.isEmpty()) {
             Box(
                 modifier = Modifier
                     .fillMaxSize()
-                    .padding(horizontal = 24.dp),
+                    .windowInsetsPadding(WindowInsets.navigationBars)
+                    .padding(horizontal = 24.dp)
+                    .padding(bottom = FloatingNavClearance),
                 contentAlignment = Alignment.Center,
             ) {
-                Column(horizontalAlignment = Alignment.CenterHorizontally) {
+                Column(
+                    horizontalAlignment = Alignment.CenterHorizontally,
+                    verticalArrangement = Arrangement.spacedBy(12.dp),
+                ) {
                     TideEmptyState(
                         title = "策略组未加载",
                         subtitle = if (snapshot.profiles.isEmpty()) {
@@ -392,23 +429,49 @@ fun ProxiesChannel(viewModel: TideViewModel) {
                         },
                     )
                     if (snapshot.profiles.isNotEmpty()) {
-                        TideEditorialTrigger(
-                            text = "加载节点",
+                        FilledTonalButton(
                             onClick = { viewModel.startStandby() },
-                        )
+                            enabled = !tunnelBusy && !snapshot.phase.isBusy,
+                            shape = TideRadii.Pill,
+                            colors = ButtonDefaults.filledTonalButtonColors(
+                                containerColor = cs.primaryContainer,
+                                contentColor = cs.onPrimaryContainer,
+                            ),
+                        ) {
+                            Text(
+                                text = "加载节点",
+                                style = TideText.LabelMedium.copy(color = cs.onPrimaryContainer),
+                            )
+                        }
                     }
                 }
             }
         } else if (filteredMembers.isEmpty()) {
-            TideEmptyState(
-                title = "没有匹配节点",
-                subtitle = "尝试切换地区或清空筛选",
-            )
+            Box(
+                modifier = Modifier
+                    .fillMaxSize()
+                    .windowInsetsPadding(WindowInsets.navigationBars)
+                    .padding(bottom = FloatingNavClearance),
+                contentAlignment = Alignment.Center,
+            ) {
+                TideEmptyState(
+                    title = "没有匹配节点",
+                    subtitle = "尝试切换地区或清空筛选",
+                )
+            }
         } else {
             LazyVerticalGrid(
                 columns = GridCells.Fixed(2),
-                modifier = Modifier.fillMaxSize(),
-                contentPadding = PaddingValues(16.dp),
+                state = gridState,
+                modifier = Modifier
+                    .fillMaxSize()
+                    .windowInsetsPadding(WindowInsets.navigationBars),
+                contentPadding = PaddingValues(
+                    start = 16.dp,
+                    end = 16.dp,
+                    top = 6.dp,
+                    bottom = FloatingNavClearance + 16.dp,
+                ),
                 horizontalArrangement = Arrangement.spacedBy(10.dp),
                 verticalArrangement = Arrangement.spacedBy(10.dp),
             ) {
@@ -416,20 +479,28 @@ fun ProxiesChannel(viewModel: TideViewModel) {
                     val isSelected = activeGroup?.now == node
                     val isSubGroup = groupNameSet.contains(node)
                     val isBuiltinDirect = node.equals("DIRECT", ignoreCase = true)
-                    val delayMs = delayState.delays[node]
+                    val delayMs = delayState.currentDelay(node)
                     val rawType = activeGroup?.nodeTypes?.get(node)
                     val isFav = !isSubGroup && !isBuiltinDirect && favorites.contains(node)
 
-                    PrecisionNodeTile(
+                    NodeGridCard(
                         name = node,
                         rawType = rawType,
                         isSubGroup = isSubGroup,
                         isBuiltinDirect = isBuiltinDirect,
                         showSubSource = snapshot.poolMode,
                         delayMs = delayMs,
+                        progress = when {
+                            isSubGroup || isBuiltinDirect || node == "REJECT" || delayMs != null -> null
+                            node in delayState.activeNodes -> "测速中…"
+                            else -> delayState.historyLabel(node) ?: "排队中".takeIf {
+                                delayState.running && (delayState.group == null || delayState.group == activeGroup?.name)
+                            }
+                        },
                         selected = isSelected,
                         favorite = isFav,
                         onSelect = {
+                            haptic.performHapticFeedback(HapticFeedbackType.TextHandleMove)
                             activeGroup?.let { viewModel.selectProxyNode(it.name, node) }
                         },
                         onToggleFavorite = { viewModel.toggleFavoriteNode(node) },
@@ -445,49 +516,53 @@ fun ProxiesChannel(viewModel: TideViewModel) {
             onDismissRequest = { showGroupSheet = false },
             sheetState = sheetState,
             shape = TideRadii.SheetTop,
-            dragHandle = { TideSheetDragHandle() },
-            containerColor = TideColors.Bg,
-            contentColor = TideColors.Ink,
+            tonalElevation = 0.dp,
+            dragHandle = { BottomSheetDefaults.DragHandle(color = cs.outlineVariant) },
+            containerColor = cs.surfaceContainer,
+            contentColor = cs.onSurface,
         ) {
             Column(
                 modifier = Modifier
                     .fillMaxWidth()
-                    .padding(horizontal = 20.dp)
                     .padding(bottom = 24.dp),
             ) {
-                Text(text = "策略组", style = TideText.Title)
-                Spacer(Modifier.height(12.dp))
-                TideHairline()
+                Text(
+                    text = "策略组",
+                    style = TideText.TitleMedium.copy(color = cs.onSurface),
+                    modifier = Modifier.padding(horizontal = 20.dp, vertical = 8.dp),
+                )
+                Spacer(Modifier.height(4.dp))
                 LazyColumn {
-                    items(groups, key = { it.name }) { g ->
+                    itemsIndexed(groups, key = { _, g -> g.name }) { idx, g ->
                         val active = g.name == activeGroup?.name
                         Row(
                             modifier = Modifier
                                 .fillMaxWidth()
-                                .defaultMinSize(minHeight = 50.dp)
+                                .defaultMinSize(minHeight = 56.dp)
+                                .background(if (active) cs.primaryContainer else cs.surfaceContainer)
                                 .clickable {
                                     selectedGroupName = g.name
                                     showGroupSheet = false
                                 }
-                                .padding(vertical = 10.dp),
+                                .padding(horizontal = 20.dp, vertical = 10.dp),
                             verticalAlignment = Alignment.CenterVertically,
                             horizontalArrangement = Arrangement.SpaceBetween,
                         ) {
                             Row(
                                 verticalAlignment = Alignment.CenterVertically,
-                                horizontalArrangement = Arrangement.spacedBy(8.dp),
+                                horizontalArrangement = Arrangement.spacedBy(10.dp),
                                 modifier = Modifier.weight(1f),
                             ) {
                                 TideSignalDot(
-                                    color = if (active) TideColors.BrandSignal else TideColors.InkMuted,
-                                    size = 6.dp,
+                                    color = if (active) cs.primary else cs.onSurfaceVariant,
+                                    size = 7.dp,
                                     hollow = !active,
                                 )
-                                Column {
+                                Column(verticalArrangement = Arrangement.spacedBy(2.dp)) {
                                     Text(
                                         text = g.name,
-                                        style = TideText.Body.copy(
-                                            fontWeight = if (active) FontWeight.Medium else FontWeight.Normal,
+                                        style = TideText.TitleMedium.copy(
+                                            color = if (active) cs.onPrimaryContainer else cs.onSurface,
                                         ),
                                         maxLines = 1,
                                         overflow = TextOverflow.Ellipsis,
@@ -495,7 +570,9 @@ fun ProxiesChannel(viewModel: TideViewModel) {
                                     if (g.now.isNotBlank()) {
                                         Text(
                                             text = g.now,
-                                            style = TideText.Caption,
+                                            style = TideText.LabelMedium.copy(
+                                                color = if (active) cs.onPrimaryContainer.copy(alpha = 0.8f) else cs.onSurfaceVariant,
+                                            ),
                                             maxLines = 1,
                                             overflow = TextOverflow.Ellipsis,
                                         )
@@ -503,9 +580,23 @@ fun ProxiesChannel(viewModel: TideViewModel) {
                                 }
                             }
                             Spacer(Modifier.width(8.dp))
-                            Text(text = "${g.all.size}", style = TideText.Caption)
+                            Surface(
+                                shape = TideRadii.Pill,
+                                color = if (active) cs.primary else cs.surfaceContainerHigh,
+                                tonalElevation = 0.dp,
+                            ) {
+                                Text(
+                                    text = "${g.all.size}",
+                                    style = TideText.MonoMetric.copy(
+                                        color = if (active) cs.onPrimary else cs.onSurfaceVariant,
+                                    ),
+                                    modifier = Modifier.padding(horizontal = 10.dp, vertical = 3.dp),
+                                )
+                            }
                         }
-                        TideHairline()
+                        if (idx < groups.lastIndex) {
+                            HorizontalDivider(thickness = 1.dp, color = cs.outlineVariant)
+                        }
                     }
                 }
             }
@@ -514,156 +605,147 @@ fun ProxiesChannel(viewModel: TideViewModel) {
 }
 
 @Composable
-private fun ToolbarIconAction(
-    active: Boolean,
-    enabled: Boolean = true,
-    onClick: () -> Unit,
-    content: @Composable () -> Unit,
-) {
-    Box(
-        modifier = Modifier
-            .size(36.dp)
-            .clip(TideRadii.Control)
-            .background(if (active) TideColors.SurfaceAlt else TideColors.Bg)
-            .clickable(enabled = enabled, onClick = onClick),
-        contentAlignment = Alignment.Center,
-    ) {
-        content()
-    }
-}
-
-@Composable
-private fun PrecisionNodeTile(
+private fun NodeGridCard(
     name: String,
     rawType: String?,
     isSubGroup: Boolean,
     isBuiltinDirect: Boolean,
     showSubSource: Boolean,
     delayMs: Int?,
+    progress: String?,
     selected: Boolean,
     favorite: Boolean,
     onSelect: () -> Unit,
     onToggleFavorite: () -> Unit,
 ) {
+    val cs = MaterialTheme.colorScheme
     val parsed = remember(name, isSubGroup) {
         if (isSubGroup) null else parseNormalizedNode(name)
     }
+    val displayTitle = if (parsed != null) "${parsed.country} ${parsed.seq}" else name
     val protoLabel = if (isSubGroup) "GROUP" else shortProtocolLabel(rawType)
-    val metaLabel = if (showSubSource && parsed != null && parsed.subName.isNotBlank()) {
+    val subtitle = if (showSubSource && parsed != null && parsed.subName.isNotBlank()) {
         "$protoLabel · ${parsed.subName}"
     } else {
         protoLabel
     }
-    val isTimeoutOrFail = delayMs != null && delayMs <= 0
-    val delayColor = when {
-        delayMs == null -> TideColors.InkMuted
-        delayMs <= 0 -> TideColors.InkMuted
-        delayMs < 180 -> TideColors.Ink
-        delayMs < 400 -> TideColors.Warning
-        else -> TideColors.Danger
-    }
 
-    val bgColor = if (selected) TideColors.BrandSignal.copy(alpha = 0.08f) else TideColors.Surface
-    val borderColor = if (selected) TideColors.BrandSignal else TideColors.Rule
+    val cardBg by animateColorAsState(
+        targetValue = if (selected) cs.primaryContainer else cs.surfaceContainer,
+        animationSpec = tween(TideMotion.MicroDurationMs, easing = TideMotion.EmphasizedDecelerate),
+        label = "nodeCardBg",
+    )
 
-    Column(
+    Surface(
+        onClick = onSelect,
         modifier = Modifier
             .fillMaxWidth()
-            .height(76.dp)
-            .clip(TideRadii.Card)
-            .background(bgColor)
-            .border(if (selected) 1.5.dp else 1.dp, borderColor, TideRadii.Card)
-            .clickable(onClick = onSelect)
-            .padding(horizontal = 12.dp, vertical = 10.dp),
-        verticalArrangement = Arrangement.SpaceBetween,
+            .heightIn(min = 86.dp),
+        shape = TideRadii.Card,
+        color = cardBg,
+        tonalElevation = 0.dp,
     ) {
-        // Top Row: Prominent Country/Seq + Delay
-        Row(
-            modifier = Modifier.fillMaxWidth(),
-            verticalAlignment = Alignment.CenterVertically,
-            horizontalArrangement = Arrangement.SpaceBetween,
+        Column(
+            modifier = Modifier
+                .fillMaxSize()
+                .padding(start = 14.dp, end = 10.dp, top = 12.dp, bottom = 10.dp),
+            verticalArrangement = Arrangement.SpaceBetween,
         ) {
-            Row(
-                verticalAlignment = Alignment.CenterVertically,
-                horizontalArrangement = Arrangement.spacedBy(5.dp),
-                modifier = Modifier.weight(1f),
+            // Top Row: Node Name + Protocol/Source
+            Column(
+                modifier = Modifier.fillMaxWidth(),
+                verticalArrangement = Arrangement.spacedBy(2.dp),
             ) {
-                if (isSubGroup) {
-                    Icon(
-                        imageVector = Icons.Outlined.Layers,
-                        contentDescription = null,
-                        tint = TideColors.InkMuted,
-                        modifier = Modifier.size(13.dp),
-                    )
-                } else if (selected) {
-                    TideSignalDot(color = TideColors.BrandSignal, size = 6.dp)
-                }
-
-                if (parsed != null) {
-                    Text(
-                        text = "${parsed.country} ${parsed.seq}",
-                        style = TideText.NodeCountry.copy(
-                            fontSize = 15.sp,
-                            fontWeight = if (selected) FontWeight.SemiBold else FontWeight.Medium,
-                        ),
-                        maxLines = 1,
-                        overflow = TextOverflow.Ellipsis,
-                    )
-                } else {
-                    Text(
-                        text = name,
-                        style = TideText.Mono.copy(
-                            fontWeight = if (selected) FontWeight.SemiBold else FontWeight.Medium,
-                            color = TideColors.Ink,
-                        ),
-                        maxLines = 1,
-                        overflow = TextOverflow.Ellipsis,
-                    )
-                }
+                Text(
+                    text = displayTitle,
+                    style = TideText.TitleMedium.copy(
+                        color = if (selected) cs.onPrimaryContainer else cs.onSurface,
+                    ),
+                    maxLines = 1,
+                    overflow = TextOverflow.Ellipsis,
+                )
+                Text(
+                    text = subtitle,
+                    style = TideText.LabelMedium.copy(
+                        color = if (selected) cs.onPrimaryContainer.copy(alpha = 0.78f) else cs.onSurfaceVariant,
+                    ),
+                    maxLines = 1,
+                    overflow = TextOverflow.Ellipsis,
+                )
             }
 
-            Spacer(Modifier.width(4.dp))
+            // Bottom Row: Latency Pill + Favorite Star
+            Row(
+                modifier = Modifier.fillMaxWidth(),
+                verticalAlignment = Alignment.CenterVertically,
+                horizontalArrangement = Arrangement.SpaceBetween,
+            ) {
+                NodeLatencyPill(
+                    delayMs = delayMs,
+                    activeNode = selected,
+                    progress = progress,
+                )
 
-            Text(
-                text = formatTileDelay(delayMs),
-                style = TideText.Caption.copy(
-                    color = delayColor,
-                    textDecoration = if (isTimeoutOrFail) TextDecoration.LineThrough else TextDecoration.None,
-                ),
-                maxLines = 1,
-            )
-        }
-
-        // Bottom Row: Protocol (+ Source in Pool Mode) + Compact Star
-        Row(
-            modifier = Modifier.fillMaxWidth(),
-            verticalAlignment = Alignment.CenterVertically,
-            horizontalArrangement = Arrangement.SpaceBetween,
-        ) {
-            Text(
-                text = metaLabel,
-                style = TideText.Caption,
-                maxLines = 1,
-                overflow = TextOverflow.Ellipsis,
-                modifier = Modifier.weight(1f),
-            )
-
-            if (!isSubGroup && !isBuiltinDirect) {
-                Box(
-                    modifier = Modifier
-                        .size(32.dp)
-                        .clip(TideRadii.Control)
-                        .clickable(onClick = onToggleFavorite),
-                    contentAlignment = Alignment.CenterEnd,
-                ) {
-                    Icon(
-                        imageVector = if (favorite) Icons.Filled.Star else Icons.Outlined.StarBorder,
-                        contentDescription = "收藏",
-                        tint = if (favorite) TideColors.BrandSignal else TideColors.InkMuted.copy(alpha = 0.55f),
-                        modifier = Modifier.size(14.dp),
-                    )
+                if (!isSubGroup && !isBuiltinDirect) {
+                    Box(
+                        modifier = Modifier
+                            .size(32.dp)
+                            .clip(TideRadii.Control)
+                            .clickable(onClick = onToggleFavorite),
+                        contentAlignment = Alignment.Center,
+                    ) {
+                        Icon(
+                            imageVector = if (favorite) Icons.Filled.Star else Icons.Outlined.StarBorder,
+                            contentDescription = "收藏",
+                            tint = if (favorite) cs.primary else cs.onSurfaceVariant.copy(alpha = 0.6f),
+                            modifier = Modifier.size(16.dp),
+                        )
+                    }
                 }
             }
         }
+    }
+}
+
+@Composable
+private fun NodeLatencyPill(
+    delayMs: Int?,
+    activeNode: Boolean,
+    progress: String?,
+) {
+    val cs = MaterialTheme.colorScheme
+    val (fg, bg, text) = if (progress != null) {
+        Triple(cs.onSurfaceVariant, cs.surfaceContainerHigh, progress)
+    } else if (activeNode) {
+        val label = when {
+            delayMs == null -> "当前"
+            delayMs <= 0 -> "超时"
+            else -> "${delayMs} ms"
+        }
+        Triple(cs.onPrimary, cs.primary, label)
+    } else {
+        when {
+            delayMs == null -> Triple(cs.onSurfaceVariant, cs.surfaceContainerHigh, "—")
+            delayMs <= 0 -> Triple(TideColors.Danger, TideColors.DangerContainer, "超时")
+            delayMs < 80 -> Triple(TideColors.Success, TideColors.SuccessContainer, "${delayMs} ms")
+            delayMs <= 200 -> Triple(TideColors.Warning, TideColors.WarningContainer, "${delayMs} ms")
+            else -> Triple(TideColors.Danger, TideColors.DangerContainer, "${delayMs} ms")
+        }
+    }
+
+    Surface(
+        shape = TideRadii.Pill,
+        color = bg,
+        tonalElevation = 0.dp,
+    ) {
+        Text(
+            text = text,
+            style = TideText.Caption.copy(
+                color = fg,
+                fontWeight = if (activeNode) FontWeight.SemiBold else FontWeight.Medium,
+            ),
+            modifier = Modifier.padding(horizontal = 9.dp, vertical = 3.dp),
+            maxLines = 1,
+        )
     }
 }

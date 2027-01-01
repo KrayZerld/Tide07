@@ -309,6 +309,16 @@ async fn query_json_source(
     serde_json::from_slice::<Value>(&body).ok()
 }
 
+async fn query_ip_api(client: &reqwest::Client) -> Option<RawIpEvidence> {
+    let data = query_json_source(
+        client,
+        "ip-api.com",
+        "http://ip-api.com/json/?fields=status,country,countryCode,city,isp,as,query,proxy,hosting",
+    )
+    .await?;
+    parse_ip_api_com(&data)
+}
+
 /// Probes current exit IP, geolocation/ASN, and evidence-backed purity tier
 /// through Tide07's `mixed_port` when running, or strictly direct (`no_proxy`)
 /// when system proxy is off.
@@ -319,22 +329,6 @@ pub async fn probe_exit_ip(
     let client = build_probe_client(mixed_port, IP_PROBE_TIMEOUT)?;
 
     let mut chosen: Option<RawIpEvidence> = None;
-
-    // In direct mode (local ISP), prefer ip-api.com first for fast domestic reachability
-    // with explicit `hosting`/`proxy` flags; in proxy mode, try ipapi.is first.
-    if mixed_port.is_none() {
-        if let Some(val) = query_json_source(
-            &client,
-            "ip-api.com",
-            "http://ip-api.com/json/?fields=status,country,countryCode,city,isp,as,query,proxy,hosting",
-        )
-        .await
-        {
-            if let Some(ev) = parse_ip_api_com(&val) {
-                return Ok(finalize_ip_report(ev, identity));
-            }
-        }
-    }
 
     // Source 1: ipapi.is (richest when quota allows).
     if let Some(val) = query_json_source(&client, "ipapi.is", "https://api.ipapi.is/").await {
@@ -347,18 +341,10 @@ pub async fn probe_exit_ip(
         }
     }
 
-    // Source 2: ip-api.com (free tier provides explicit `hosting` & `proxy` flags).
+    // Retain proxy-mode evidence priority. Direct mode tries both HTTPS providers first.
     if mixed_port.is_some() {
-        if let Some(val) = query_json_source(
-            &client,
-            "ip-api.com",
-            "http://ip-api.com/json/?fields=status,country,countryCode,city,isp,as,query,proxy,hosting",
-        )
-        .await
-        {
-            if let Some(ev) = parse_ip_api_com(&val) {
-                return Ok(finalize_ip_report(ev, identity));
-            }
+        if let Some(ev) = query_ip_api(&client).await {
+            return Ok(finalize_ip_report(ev, identity));
         }
     }
 
@@ -373,6 +359,11 @@ pub async fn probe_exit_ip(
         }
     }
 
+    if mixed_port.is_none() {
+        if let Some(ev) = query_ip_api(&client).await {
+            return Ok(finalize_ip_report(ev, identity));
+        }
+    }
     Err(AppError::Portable(
         "出口 IP 探测失败（所有公共查询源均不可达或限流）".to_string(),
     ))
@@ -795,39 +786,186 @@ pub async fn probe_service_connectivity(
     identity: ProbeIdentity,
     selected_ids: &[String],
 ) -> AppResult<ServiceConnectivityReport> {
-    let sanitized = sanitize_service_ids(Some(selected_ids));
-    let targets: Vec<ServiceTarget> = sanitized
-        .iter()
-        .filter_map(|id| SERVICE_TARGETS.iter().copied().find(|t| t.id == id))
-        .collect();
+    probe_service_connectivity_stream(
+        mixed_port,
+        identity,
+        ServiceTargets::new(selected_ids),
+        |_| {},
+    )
+    .await
+}
 
+pub struct ServiceTargets(Vec<ServiceTarget>);
+impl ServiceTargets {
+    pub fn new(ids: &[String]) -> Self {
+        Self(
+            sanitize_service_ids(Some(ids))
+                .iter()
+                .filter_map(|id| SERVICE_TARGETS.iter().copied().find(|t| t.id == id))
+                .collect(),
+        )
+    }
+    pub fn ids(&self) -> Vec<&'static str> {
+        self.0.iter().map(|t| t.id).collect()
+    }
+}
+
+pub async fn probe_service_connectivity_stream(
+    mixed_port: Option<u16>,
+    identity: ProbeIdentity,
+    targets: ServiceTargets,
+    emit: impl FnMut(&ServiceProbeItem),
+) -> AppResult<ServiceConnectivityReport> {
     let client = build_probe_client(mixed_port, SERVICE_ITEM_TIMEOUT)?;
-    let batch = futures_util::future::join_all(
-        targets
-            .iter()
-            .copied()
-            .map(|target| probe_single_service(client.clone(), target)),
-    );
-
-    let items = match tokio::time::timeout(SERVICE_BATCH_TIMEOUT, batch).await {
-        Ok(items) => items,
-        Err(_) => targets
-            .iter()
-            .map(|target| ServiceProbeItem {
-                id: target.id,
-                name: target.name,
-                status: ServiceReachStatus::Unreachable,
-                latency_ms: None,
-                detail: Some("整体探测超时".to_string()),
-            })
-            .collect(),
-    };
-
+    let items = collect_services(
+        targets,
+        SERVICE_BATCH_TIMEOUT,
+        |target| probe_single_service(client.clone(), target),
+        emit,
+    )
+    .await;
     Ok(ServiceConnectivityReport {
         identity,
         items,
         checked_at_ms: now_unix_millis(),
     })
+}
+
+async fn collect_services<F: std::future::Future<Output = ServiceProbeItem>>(
+    targets: ServiceTargets,
+    budget: Duration,
+    probe: impl Fn(ServiceTarget) -> F,
+    mut emit: impl FnMut(&ServiceProbeItem),
+) -> Vec<ServiceProbeItem> {
+    let mut results = HashMap::new();
+    let mut stream = futures_util::stream::iter(targets.0.iter().copied())
+        .map(probe)
+        .buffer_unordered(MAX_SERVICE_SELECTION);
+    let _ = tokio::time::timeout(budget, async {
+        while let Some(item) = stream.next().await {
+            emit(&item);
+            results.insert(item.id, item);
+        }
+    })
+    .await;
+    drop(stream);
+    targets
+        .0
+        .into_iter()
+        .map(|target| {
+            results.remove(target.id).unwrap_or_else(|| {
+                let item = ServiceProbeItem {
+                    id: target.id,
+                    name: target.name,
+                    status: ServiceReachStatus::Unreachable,
+                    latency_ms: None,
+                    detail: Some("整体探测超时".into()),
+                };
+                emit(&item);
+                item
+            })
+        })
+        .collect()
+}
+
+#[cfg(test)]
+#[tokio::test]
+async fn service_stream_emits_each_failure_without_network() {
+    let mut targets = ServiceTargets::new(&[]);
+    let expected = targets.ids();
+    for target in &mut targets.0 {
+        target.url = "invalid://offline";
+    }
+    let identity = ProbeIdentity {
+        session_epoch: 1,
+        route_generation: 1,
+        run_id: 17,
+        via_proxy: false,
+    };
+    let mut emitted = Vec::new();
+    let report =
+        probe_service_connectivity_stream(None, identity, targets, |row| emitted.push(row.id))
+            .await
+            .unwrap();
+    assert_eq!(report.identity.run_id, 17);
+    assert_eq!(emitted.len(), expected.len());
+    assert!(expected.iter().all(|id| emitted.contains(id)));
+    assert_eq!(
+        report.items.iter().map(|row| row.id).collect::<Vec<_>>(),
+        expected
+    );
+}
+
+#[cfg(test)]
+#[tokio::test]
+async fn full_service_batch_starts_even_behind_slow_targets() {
+    let targets = ServiceTargets(SERVICE_TARGETS[..MAX_SERVICE_SELECTION].to_vec());
+    let ids = targets.ids();
+    let started = std::cell::Cell::new(0);
+    let items = collect_services(
+        targets,
+        Duration::from_millis(30),
+        |t| {
+            let slow = ids[..6].contains(&t.id);
+            let started = &started;
+            async move {
+                started.set(started.get() + 1);
+                if slow {
+                    std::future::pending::<()>().await;
+                }
+                ServiceProbeItem {
+                    id: t.id,
+                    name: t.name,
+                    status: ServiceReachStatus::Available,
+                    latency_ms: Some(1),
+                    detail: None,
+                }
+            }
+        },
+        |_| {},
+    )
+    .await;
+    assert_eq!(started.get(), 8);
+    assert_eq!(items.iter().map(|row| row.id).collect::<Vec<_>>(), ids);
+    assert!(items[..6]
+        .iter()
+        .all(|row| row.status == ServiceReachStatus::Unreachable));
+    assert!(items[6..]
+        .iter()
+        .all(|row| row.status == ServiceReachStatus::Available));
+}
+
+#[cfg(test)]
+#[tokio::test]
+async fn service_stream_preserves_success_on_timeout() {
+    let targets = ServiceTargets::new(&[
+        "github".into(),
+        "google".into(),
+        "github".into(),
+        "invalid".into(),
+    ]);
+    let mut seen = Vec::new();
+    let items = collect_services(
+        targets,
+        Duration::from_millis(30),
+        |t| async move {
+            if t.id == "github" {
+                std::future::pending::<()>().await;
+            }
+            ServiceProbeItem {
+                id: t.id,
+                name: t.name,
+                status: ServiceReachStatus::Available,
+                latency_ms: Some(1),
+                detail: None,
+            }
+        },
+        |item| seen.push(item.id),
+    )
+    .await;
+    assert_eq!(seen, ["google", "github"]);
+    assert_eq!(items[0].status, ServiceReachStatus::Unreachable);
+    assert_eq!(items[1].latency_ms, Some(1));
 }
 
 const GITHUB_LATEST_RELEASE_API: &str =

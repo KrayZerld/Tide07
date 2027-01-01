@@ -3,46 +3,67 @@ package com.kray7erld.tide07.ui.theme
 import androidx.compose.ui.graphics.Color
 
 /**
- * Tide07 — Swedish Editorial Darkroom Palette (Nordic Matte Ink).
- * 1:1 mirror of desktop `src/index.css` & `src/shell/styles/tokens.css`.
+ * Tide07 — Restrained Material 3 Dark Palette (Specification Exact Tokens).
+ * Strict high-contrast cool charcoal ladder + fixed #38BDF8 tidal primary.
+ * Semantic status colors (green/amber/red) are strictly limited to latency pills and status dots.
  */
 object TideColors {
-    val Bg = Color(0xFF0C0C0B)
-    val Darkroom = Color(0xFF090908)
-    val Surface = Color(0xFF121210)
-    val SurfaceAlt = Color(0xFF181816)
-    val Hover = Color(0xFF1D1D1A)
-    val Active = Color(0xFF252521)
+    // M3 Neutral Cool Charcoal Surface Ladder
+    val SurfaceLowest = Color(0xFF090B0E)
+    val Bg = Color(0xFF0D0F12)              // surface / background
+    val SurfaceLow = Color(0xFF12151A)      // surfaceContainerLow (secondary groups, scrolled top bar)
+    val Surface = Color(0xFF171A20)         // surfaceContainer (hero card, segmented track, floating nav, dialog)
+    val SurfaceHigh = Color(0xFF1F242C)     // surfaceContainerHigh (chips, idle latency pill, disconnected FAB)
+    val SurfaceHighest = Color(0xFF262C36)  // surfaceContainerHighest
 
-    val Ink = Color(0xFFF0EFEA)
-    val InkSecondary = Color(0xFFA8A69E)
-    val InkMuted = Color(0xFF807E76)
+    // Legacy aliases for unmigrated channels
+    val Darkroom = SurfaceLowest
+    val SurfaceAlt = SurfaceHigh
+    val Hover = SurfaceHighest
+    val Active = Color(0xFF2E3542)
 
-    // Hairline structural rules (1.dp)
-    val Rule = Color(0x18F0EFEA)        // rgba(240, 239, 234, 0.095)
-    val RuleStrong = Color(0x3DF0EFEA)  // rgba(240, 239, 234, 0.24)
-    val FloatBg = Color(0xF00E0E0D)
-    val FloatBorder = Color(0x24F0EFEA)
+    // Neutral Cool Ink
+    val Ink = Color(0xFFF1F5F9)             // onSurface
+    val InkSecondary = Color(0xFF94A3B8)    // onSurfaceVariant
+    val InkMuted = Color(0xFF64748B)
 
-    // Brand Identity — Tidal Blue
-    // Mirror desktop distinction: --brand-signal (#0284C7) for dots/underlines/active rules,
-    // --swiss-accent (#38BDF8) for darkroom legible text & waveform strokes.
-    val BrandSignal = Color(0xFF0284C7)
-    val BrandSignalSoft = Color(0x240284C7) // 14%
-    val BrandSignalRule = Color(0x520284C7) // 32%
+    // Borders & Hairlines
+    val Outline = Color(0xFF3B4352)         // outline
+    val Rule = Color(0xFF262B35)            // outlineVariant (1dp dividers, floating nav & chip borders)
+    val RuleStrong = Color(0xFF333A47)
+    val FloatBg = Color(0xF5171A20)
+    val FloatBorder = Color(0xFF262B35)
 
-    val Accent = Color(0xFF38BDF8)
-    val AccentInk = Color(0xFF0F1012)
-    val AccentSoft = Color(0x2438BDF8)      // 14%
-    val AccentBorder = Color(0x6B38BDF8)    // 42%
-    val AccentRule = Color(0x5238BDF8)      // 32%
+    // Fixed Tidal Blue Primary Tokens
+    val BrandSignal = Color(0xFF38BDF8)
+    val BrandSignalSoft = Color(0x2638BDF8)
+    val BrandSignalRule = Color(0x5238BDF8)
 
-    // Semantic Status
-    val Success = Color(0xFF45C4A5)
-    val SuccessSoft = Color(0x2445C4A5)
-    val Warning = Color(0xFFF2993A)
-    val WarningSoft = Color(0x24F2993A)
-    val Danger = Color(0xFFE56B63)
-    val DangerSoft = Color(0x24E56B63)
-    val DangerInk = Color(0xFFF7B8B3)
+    val Accent = Color(0xFF38BDF8)          // primary (connected FAB, active pill, waveform stroke)
+    val AccentInk = Color(0xFF06131A)       // onPrimary (>10:1 on #38BDF8)
+    val PrimaryContainer = Color(0xFF0F293A)// active node highlight, bottom nav selected pill
+    val OnPrimaryContainer = Color(0xFFBAE6FD)
+
+    val SecondaryContainer = Color(0xFF1F242C)
+    val OnSecondaryContainer = Color(0xFFF1F5F9)
+
+    val AccentSoft = Color(0x2638BDF8)
+    val AccentBorder = Color(0x6638BDF8)
+    val AccentRule = Color(0x5238BDF8)
+
+    // Semantic Status Pairs (strictly for latency pills & status dots)
+    val Success = Color(0xFF34D399)         // < 80 ms / ok
+    val SuccessSoft = Color(0x2434D399)
+    val SuccessContainer = Color(0xFF0F2922)
+    val OnSuccessContainer = Color(0xFF34D399)
+
+    val Warning = Color(0xFFFBBF24)         // 80–200 ms / restricted
+    val WarningSoft = Color(0x24FBBF24)
+    val WarningContainer = Color(0xFF29210E)
+    val OnWarningContainer = Color(0xFFFBBF24)
+
+    val Danger = Color(0xFFF87171)          // timeout / offline / error
+    val DangerSoft = Color(0x24F87171)
+    val DangerContainer = Color(0xFF2B1416)
+    val DangerInk = Color(0xFFF87171)
 }
