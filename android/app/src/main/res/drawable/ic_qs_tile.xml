@@ -3,12 +3,15 @@
     android:height="24dp"
     android:viewportWidth="24"
     android:viewportHeight="24">
-    <!-- Centered monochrome 07 Quick Settings Tile icon -->
+    <!-- Monochrome precision tilde (~) + signal dot for Quick Settings Tile -->
+    <path
+        android:fillColor="#00000000"
+        android:pathData="M4.27,12.76 C6.39,7.91 9.42,7.91 11.24,12.00 C13.06,16.09 16.09,16.09 18.06,11.55"
+        android:strokeWidth="2.6"
+        android:strokeColor="#FFFFFF"
+        android:strokeLineCap="round"
+        android:strokeLineJoin="round" />
     <path
         android:fillColor="#FFFFFF"
-        android:fillType="evenOdd"
-        android:pathData="M6.50,4.44H6.84A4.03,4.03 0,0 1,10.87 8.47V15.53A4.03,4.03 0,0 1,6.84 19.56H6.50A4.03,4.03 0,0 1,2.47 15.53V8.47A4.03,4.03 0,0 1,6.50 4.44ZM6.58,6.79H6.75A1.76,1.76 0,0 1,8.51 8.55V15.45A1.76,1.76 0,0 1,6.75 17.21H6.58A1.76,1.76 0,0 1,4.82 15.45V8.55A1.76,1.76 0,0 1,6.58 6.79Z" />
-    <path
-        android:fillColor="#FFFFFF"
-        android:pathData="M12.63,4.44H21.53V6.79L17.33,19.56H14.73L18.76,6.88H14.94V8.72H12.63V4.44Z" />
+        android:pathData="M19.73,7.37 A1.45,1.45 0,1 0,19.73 10.27 A1.45,1.45 0,1 0,19.73 7.37 Z" />
 </vector>

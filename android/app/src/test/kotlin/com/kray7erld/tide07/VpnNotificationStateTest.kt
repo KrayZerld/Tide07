@@ -10,6 +10,19 @@ import org.junit.Assert.assertTrue
 import org.junit.Test
 
 class VpnNotificationStateTest {
+    @Test fun selectionUsesWireCommandAndNodeField() {
+        val tracker = VpnNotificationTracker()
+        tracker.applyStateJson(JSONObject("""{"phase":"Running"}"""))
+        val beforeSelection = tracker.groupVersion()
+        val command = JSONObject("""{"cmd":"selectProxyNode","group":"Main","node":"JP","proxy":"wrong"}""")
+        assertEquals("JP", tracker.applySelectionCommand(command)?.text)
+        assertNull(tracker.applySelectionCommand(command.put("group", "Other").put("node", "SG")))
+        assertNull(tracker.applySelectionCommand(command.put("group", "Main").put("node", JSONObject.NULL)))
+        val stale = JSONObject("""{"ok":true,"data":{"groups":[{"name":"Main","now":"old"}]}}""")
+        assertNull(tracker.applyProxyGroupsReply(stale, beforeSelection))
+        assertEquals("JP", tracker.current().text)
+    }
+
 
     @Test
     fun rendersStartingRunningAndStoppingStates() {

@@ -64,6 +64,21 @@ data class ProfileSummary(
     val userInfo: SubscriptionUserInfo? = null,
 )
 
+enum class ThemeMode(val wire: String, val label: String) {
+    SYSTEM("system", "跟随系统"),
+    LIGHT("light", "浅色"),
+    DARK("dark", "深色");
+
+    companion object {
+        fun parse(raw: String?): ThemeMode = entries.firstOrNull { it.wire == raw } ?: SYSTEM
+    }
+}
+
+data class AppearanceConfig(
+    val themeMode: ThemeMode = ThemeMode.SYSTEM,
+    val dynamicColor: Boolean = false,
+)
+
 data class CoreSettingsDto(
     val proxyMode: TunnelMode = TunnelMode.RULE,
     val ipv6Enabled: Boolean = false,
@@ -106,7 +121,7 @@ data class TideSnapshot(
     val phase: CorePhase = CorePhase.UNINITIALIZED,
     val revision: Long = -1L,
     val lastError: String? = null,
-    val appVersion: String = "0.1.0-m4",
+    val appVersion: String = "0.6.0",
     val sdkInt: Int = 0,
     val poolMode: Boolean = false,
     val activeProfileId: String? = null,
@@ -181,7 +196,10 @@ data class ExitIpInfo(
     val country: String = "",
     val region: String = "",
     val city: String = "",
+    val location: String = "",
     val org: String = "",
+    val ipType: String = "",
+    val purityLevel: String = "",
     val latencyMs: Long? = null,
     val viaProxy: Boolean = false,
 )
@@ -300,11 +318,14 @@ data class UiToast(
 )
 
 object TideParsers {
+    private fun JSONObject.textOrEmpty(key: String): String =
+        opt(key)?.takeUnless { it == JSONObject.NULL || it == "null" }?.toString().orEmpty()
+
     fun parseSnapshot(json: JSONObject): TideSnapshot {
         val settingsObj = json.optJSONObject("settings")
         val settings = if (settingsObj != null) {
             CoreSettingsDto(
-                proxyMode = TunnelMode.parse(settingsObj.optString("proxyMode", "rule")),
+                proxyMode = TunnelMode.parse(settingsObj.textOrEmpty("proxyMode")),
                 ipv6Enabled = settingsObj.optBoolean("ipv6Enabled", false),
                 serviceCheckIds = settingsObj.optJSONArray("serviceCheckIds").toStringList(),
                 directRules = settingsObj.optJSONArray("directRules").toStringList(),
@@ -329,10 +350,10 @@ object TideParsers {
                     }
                     add(
                         ProfileSummary(
-                            id = p.optString("id"),
-                            name = p.optString("name"),
+                            id = p.textOrEmpty("id"),
+                            name = p.textOrEmpty("name"),
                             hasUrl = p.optBoolean("hasUrl", false),
-                            host = p.optString("host").takeIf { it.isNotBlank() },
+                            host = p.textOrEmpty("host").takeIf { it.isNotBlank() },
                             updatedAt = if (p.has("updatedAt") && !p.isNull("updatedAt")) p.optLong("updatedAt") else null,
                             warningCount = p.optInt("warningCount", 0),
                             proxyCount = p.optInt("proxyCount", 0),
@@ -378,13 +399,13 @@ object TideParsers {
 
         return TideSnapshot(
             connectedToService = true,
-            phase = CorePhase.parse(json.optString("phase")),
+            phase = CorePhase.parse(json.textOrEmpty("phase")),
             revision = json.optLong("revision", -1L),
-            lastError = json.optString("lastError").takeIf { it.isNotBlank() && it != "null" },
-            appVersion = appInfo?.optString("version").takeIf { !it.isNullOrBlank() } ?: "0.1.0-m4",
+            lastError = json.textOrEmpty("lastError").takeIf { it.isNotBlank() && it != "null" },
+            appVersion = appInfo?.textOrEmpty("version").takeIf { !it.isNullOrBlank() } ?: "0.6.0",
             sdkInt = json.optInt("sdkInt", 0),
             poolMode = json.optBoolean("poolMode", false),
-            activeProfileId = json.optString("activeProfileId").takeIf { it.isNotBlank() && it != "null" },
+            activeProfileId = json.textOrEmpty("activeProfileId").takeIf { it.isNotBlank() && it != "null" },
             profiles = profiles,
             settings = settings,
             geo = geo,
@@ -403,33 +424,42 @@ object TideParsers {
     }
 
     fun proxyGroupsResult(data: JSONObject) = ProxyGroupsResult(
-        data.optString("primaryGroupName").takeUnless { it.isBlank() || it == "null" },
+        data.textOrEmpty("primaryGroupName").takeUnless { it.isBlank() || it == "null" },
         parseProxyGroups(data),
     )
 
     fun parseProxyGroups(data: JSONObject): List<ProxyGroupInfo> {
         val groupsArr = data.optJSONArray("groups") ?: return emptyList()
         val nodeTypes = mutableMapOf<String, String>()
+        val nodesArr = data.optJSONArray("nodes")
+        if (nodesArr != null) {
+            for (i in 0 until nodesArr.length()) {
+                val item = nodesArr.optJSONObject(i) ?: continue
+                val key = item.textOrEmpty("name")
+                val t = item.textOrEmpty("type")
+                if (key.isNotBlank() && t.isNotBlank()) nodeTypes[key] = t
+            }
+        }
         val proxiesObj = data.optJSONObject("proxies")
         if (proxiesObj != null) {
             val keys = proxiesObj.keys()
             while (keys.hasNext()) {
                 val key = keys.next()
                 val item = proxiesObj.optJSONObject(key)
-                val t = item?.optString("type").orEmpty()
+                val t = item?.textOrEmpty("type").orEmpty()
                 if (t.isNotBlank()) nodeTypes[key] = t
             }
         }
         return buildList {
             for (i in 0 until groupsArr.length()) {
                 val g = groupsArr.optJSONObject(i) ?: continue
-                val name = g.optString("name")
+                val name = g.textOrEmpty("name")
                 if (name.isBlank()) continue
                 add(
                     ProxyGroupInfo(
                         name = name,
-                        type = g.optString("type"),
-                        now = g.optString("now"),
+                        type = g.textOrEmpty("type"),
+                        now = g.textOrEmpty("now"),
                         all = g.optJSONArray("all").toStringList(),
                         nodeTypes = nodeTypes,
                     )
@@ -445,21 +475,21 @@ object TideParsers {
                 for (i in 0 until arr.length()) {
                     val obj = arr.optJSONObject(i) ?: continue
                     val meta = obj.optJSONObject("metadata") ?: obj
-                    val host = meta.optString("host").ifBlank { meta.optString("destinationIP") }
+                    val host = meta.textOrEmpty("host").ifBlank { meta.textOrEmpty("destinationIP") }
                     add(
                         ConnectionItem(
-                            id = obj.optString("id"),
+                            id = obj.textOrEmpty("id"),
                             host = host.ifBlank { "unknown" },
-                            destinationIp = meta.optString("destinationIP"),
-                            destinationPort = meta.optString("destinationPort"),
-                            network = meta.optString("network"),
-                            rule = obj.optString("rule"),
-                            rulePayload = obj.optString("rulePayload"),
+                            destinationIp = meta.textOrEmpty("destinationIP"),
+                            destinationPort = meta.textOrEmpty("destinationPort"),
+                            network = meta.textOrEmpty("network"),
+                            rule = obj.textOrEmpty("rule"),
+                            rulePayload = obj.textOrEmpty("rulePayload"),
                             chains = obj.optJSONArray("chains").toStringList(),
                             upload = obj.optLong("upload", 0L),
                             download = obj.optLong("download", 0L),
-                            processPath = meta.optString("processPath").ifBlank { meta.optString("process") },
-                            uid = if (meta.has("uid") && !meta.isNull("uid")) meta.optInt("uid") else null,
+                            processPath = meta.textOrEmpty("processPath").ifBlank { meta.textOrEmpty("process") },
+                            uid = if (meta.has("uid") && !meta.isNull("uid")) meta.optInt("uid", -1).takeIf { it >= 0 } else null,
                         )
                     )
                 }
@@ -488,17 +518,17 @@ object TideParsers {
                         add(
                             LogEntryItem(
                                 seq = seq,
-                                level = entry.optString("type", entry.optString("level", "info")).uppercase(Locale.US),
-                                payload = entry.optString("payload", entry.optString("message", entry.toString())),
-                                time = entry.optString("time"),
+                                level = entry.textOrEmpty("type").ifBlank { entry.textOrEmpty("level").ifBlank { "info" } }.uppercase(Locale.US),
+                                payload = entry.textOrEmpty("payload").ifBlank { entry.textOrEmpty("message") },
+                                time = entry.textOrEmpty("time"),
                             )
                         )
                     } else {
                         add(
                             LogEntryItem(
                                 seq = seq,
-                                level = row.optString("level", "INFO").uppercase(Locale.US),
-                                payload = row.optString("entry", row.toString()),
+                                level = row.textOrEmpty("level").ifBlank { "INFO" }.uppercase(Locale.US),
+                                payload = row.textOrEmpty("entry"),
                             )
                         )
                     }
@@ -510,17 +540,29 @@ object TideParsers {
 
     fun parseExitIp(data: JSONObject): ExitIpInfo {
         val info = data.optJSONObject("info") ?: data
-        val org = info.optString("asnOrg")
-            .ifBlank { info.optString("org") }
-            .ifBlank { info.optString("isp") }
+        val org = info.textOrEmpty("asnOrg")
+            .ifBlank { info.textOrEmpty("org") }
+            .ifBlank { info.textOrEmpty("isp") }
+        val country = info.textOrEmpty("country").ifBlank { info.textOrEmpty("countryCode") }
+        val region = info.textOrEmpty("region")
+        val city = info.textOrEmpty("city")
+        val location = info.textOrEmpty("location").ifBlank {
+            listOf(country, region, city)
+                .filter { it.isNotBlank() }
+                .distinct()
+                .joinToString(" · ")
+        }
         return ExitIpInfo(
             viaProxy = data.optBoolean("viaProxy", false),
             viaTunnel = data.optBoolean("viaTunnel", false),
-            ip = info.optString("ip"),
-            country = info.optString("country", info.optString("countryCode")),
-            region = info.optString("region"),
-            city = info.optString("city"),
+            ip = info.textOrEmpty("ip"),
+            country = country,
+            region = region,
+            city = city,
+            location = location,
             org = org,
+            ipType = info.textOrEmpty("ipType"),
+            purityLevel = info.textOrEmpty("purityLevel"),
             latencyMs = if (info.has("latencyMs") && !info.isNull("latencyMs")) info.optLong("latencyMs") else null,
         )
     }
@@ -534,7 +576,7 @@ object TideParsers {
         return buildList {
             for (i in 0 until arr.length()) {
                 val obj = arr.optJSONObject(i) ?: continue
-                val status = obj.optString("status")
+                val status = obj.textOrEmpty("status")
                 val ok = if (obj.has("ok")) {
                     obj.optBoolean("ok", false)
                 } else if (obj.has("reachable")) {
@@ -543,16 +585,16 @@ object TideParsers {
                     status.equals("available", ignoreCase = true) ||
                         status.equals("originals-only", ignoreCase = true)
                 }
-                val err = obj.optString("error")
-                    .ifBlank { obj.optString("detail") }
+                val err = obj.textOrEmpty("error")
+                    .ifBlank { obj.textOrEmpty("detail") }
                     .takeIf { it.isNotBlank() && it != "null" }
                 add(
                     ServiceProbeItem(
-                        id = obj.optString("id"),
-                        name = obj.optString("name", obj.optString("id")),
+                        id = obj.textOrEmpty("id"),
+                        name = obj.textOrEmpty("name").ifBlank { obj.textOrEmpty("id") },
                         ok = ok,
                         status = status,
-                        region = obj.optString("region"),
+                        region = obj.textOrEmpty("region"),
                         statusCode = if (obj.has("statusCode") && !obj.isNull("statusCode")) obj.optInt("statusCode") else null,
                         latencyMs = if (obj.has("latencyMs") && !obj.isNull("latencyMs")) obj.optLong("latencyMs") else null,
                         viaTunnel = obj.optBoolean("viaTunnel", false),
@@ -564,7 +606,7 @@ object TideParsers {
     }
 
     private fun JSONObject.matchesBatch(request: String, run: Long?, seq: Long, completed: Int): Boolean =
-        request.isNotBlank() && optString("requestId") == request &&
+        request.isNotBlank() && textOrEmpty("requestId") == request &&
             optLong("runId") > 0 && (run == null || optLong("runId") == run) &&
             optLong("seq") > seq && optInt("completed") in completed..optInt("total")
 
@@ -574,7 +616,7 @@ object TideParsers {
         val rows = batch.optJSONArray("items")
         if (rows != null) for (i in 0 until rows.length()) {
             val item = rows.optJSONObject(i) ?: continue
-            val name = item.optString("name")
+            val name = item.textOrEmpty("name")
             if (name.isNotBlank()) changes[name] = item.optInt("delayMs", -2)
         }
         val done = batch.optBoolean("done") || batch.optBoolean("cancelled")
@@ -603,7 +645,7 @@ object TideParsers {
         val result = mutableMapOf<String, Int>()
         for (i in 0 until rows.length()) {
             val row = rows.optJSONObject(i) ?: return null
-            val name = row.optString("name")
+            val name = row.textOrEmpty("name")
             if (name.isBlank() || name in result) return null
             result[name] = row.optInt("delayMs", -2)
         }
@@ -627,7 +669,7 @@ object TideParsers {
         if (this == null) return emptyList()
         return buildList(length()) {
             for (i in 0 until length()) {
-                val v = optString(i)
+                val v = opt(i)?.takeUnless { it == JSONObject.NULL || it == "null" }?.toString().orEmpty()
                 if (v.isNotBlank()) add(v)
             }
         }

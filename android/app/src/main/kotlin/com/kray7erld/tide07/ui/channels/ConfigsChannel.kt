@@ -47,6 +47,7 @@ import androidx.compose.material.icons.outlined.ChevronRight
 import androidx.compose.material3.ButtonDefaults
 import androidx.compose.material3.Checkbox
 import androidx.compose.material3.CheckboxDefaults
+import androidx.compose.material3.CircularProgressIndicator
 import androidx.compose.material3.FilledTonalButton
 import androidx.compose.material3.HorizontalDivider
 import androidx.compose.material3.Icon
@@ -83,13 +84,14 @@ import com.kray7erld.tide07.ui.components.M3FilterChip
 import com.kray7erld.tide07.ui.components.M3SearchField
 import com.kray7erld.tide07.ui.model.PerAppProxyConfig
 import com.kray7erld.tide07.ui.model.PerAppProxyMode
+import com.kray7erld.tide07.ui.model.ThemeMode
 import com.kray7erld.tide07.ui.model.TideFormat
 import com.kray7erld.tide07.ui.shell.FloatingNavClearance
 import com.kray7erld.tide07.ui.state.TideViewModel
-import com.kray7erld.tide07.ui.theme.TideColors
 import com.kray7erld.tide07.ui.theme.TideMotion
 import com.kray7erld.tide07.ui.theme.TideRadii
 import com.kray7erld.tide07.ui.theme.TideText
+import com.kray7erld.tide07.ui.theme.TideTheme
 import java.text.SimpleDateFormat
 import java.util.Date
 import java.util.Locale
@@ -106,6 +108,7 @@ fun ConfigsChannel(
     val snapshot by viewModel.snapshot.collectAsStateWithLifecycle()
     val savingRules by viewModel.savingRules.collectAsStateWithLifecycle()
     val perAppConfig by viewModel.perAppConfig.collectAsStateWithLifecycle()
+    val appearance by viewModel.appearance.collectAsStateWithLifecycle()
     val updating by viewModel.updatingGeo.collectAsStateWithLifecycle()
     val context = LocalContext.current
 
@@ -280,7 +283,68 @@ fun ConfigsChannel(
             }
         }
 
-        // 04. Android System Group
+        // 04. Appearance Group
+        item(key = "appearance") {
+            ConfigSectionCard(title = "外观") {
+                Box(
+                    modifier = Modifier
+                        .fillMaxWidth()
+                        .padding(horizontal = 16.dp, vertical = 12.dp),
+                ) {
+                    ThemeModeSegmentedPill(
+                        selected = appearance.themeMode,
+                        onSelect = { mode ->
+                            haptic.performHapticFeedback(HapticFeedbackType.TextHandleMove)
+                            viewModel.setThemeMode(mode)
+                        },
+                    )
+                }
+
+                if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.S) {
+                    HorizontalDivider(
+                        modifier = Modifier.padding(horizontal = 16.dp),
+                        thickness = 1.dp,
+                        color = cs.outlineVariant,
+                    )
+                    Row(
+                        modifier = Modifier
+                            .fillMaxWidth()
+                            .defaultMinSize(minHeight = 56.dp)
+                            .padding(horizontal = 16.dp, vertical = 8.dp),
+                        verticalAlignment = Alignment.CenterVertically,
+                        horizontalArrangement = Arrangement.SpaceBetween,
+                    ) {
+                        Column(modifier = Modifier.weight(1f).padding(end = 12.dp)) {
+                            Text(
+                                text = "壁纸动态取色",
+                                style = TideText.BodyMedium.copy(color = cs.onSurface),
+                            )
+                            Text(
+                                text = "使用 Material You 系统配色方案",
+                                style = TideText.LabelMedium.copy(color = cs.onSurfaceVariant),
+                            )
+                        }
+                        Switch(
+                            checked = appearance.dynamicColor,
+                            onCheckedChange = {
+                                haptic.performHapticFeedback(HapticFeedbackType.TextHandleMove)
+                                viewModel.setDynamicColor(it)
+                            },
+                            colors = SwitchDefaults.colors(
+                                checkedThumbColor = cs.onPrimary,
+                                checkedTrackColor = cs.primary,
+                                checkedBorderColor = Color.Transparent,
+                                uncheckedThumbColor = cs.onSurfaceVariant,
+                                uncheckedTrackColor = cs.surfaceContainerHigh,
+                                uncheckedBorderColor = Color.Transparent,
+                            ),
+                        )
+                    }
+                }
+            }
+        }
+
+        // 05. Android System Group
         item(key = "system") {
             ConfigSectionCard(title = "系统") {
                 ConfigNavRow(
@@ -377,6 +441,80 @@ private fun ConfigSectionCard(
 }
 
 @Composable
+private fun ThemeModeSegmentedPill(
+    selected: ThemeMode,
+    onSelect: (ThemeMode) -> Unit,
+) {
+    val cs = MaterialTheme.colorScheme
+    val modes = ThemeMode.entries
+    val selectedIndex = modes.indexOf(selected).coerceAtLeast(0)
+
+    Surface(
+        modifier = Modifier
+            .fillMaxWidth()
+            .height(48.dp),
+        shape = TideRadii.Pill,
+        color = cs.surfaceContainerLow,
+        tonalElevation = 0.dp,
+    ) {
+        BoxWithConstraints(
+            modifier = Modifier
+                .fillMaxSize()
+                .padding(3.dp),
+        ) {
+            val segW = maxWidth / modes.size
+            val offsetX by animateDpAsState(
+                targetValue = segW * selectedIndex,
+                animationSpec = tween(TideMotion.MicroDurationMs, easing = TideMotion.EmphasizedDecelerate),
+                label = "themeModeSlider",
+            )
+            Box(
+                modifier = Modifier
+                    .offset(x = offsetX)
+                    .width(segW)
+                    .fillMaxHeight()
+                    .clip(TideRadii.Pill)
+                    .background(cs.primary),
+            )
+            Row(modifier = Modifier.fillMaxSize()) {
+                modes.forEach { mode ->
+                    val active = mode == selected
+                    val textColor by animateColorAsState(
+                        targetValue = if (active) cs.onPrimary else cs.onSurfaceVariant,
+                        animationSpec = tween(TideMotion.MicroDurationMs, easing = TideMotion.EmphasizedDecelerate),
+                        label = "themeModeText",
+                    )
+                    Box(
+                        modifier = Modifier
+                            .weight(1f)
+                            .fillMaxHeight()
+                            .clip(TideRadii.Pill)
+                            .selectable(
+                                selected = active,
+                                role = Role.Tab,
+                                interactionSource = remember { MutableInteractionSource() },
+                                indication = null,
+                            ) { onSelect(mode) }
+                            .padding(horizontal = 6.dp),
+                        contentAlignment = Alignment.Center,
+                    ) {
+                        Text(
+                            text = mode.label,
+                            style = TideText.LabelMedium.copy(
+                                color = textColor,
+                                fontWeight = if (active) FontWeight.SemiBold else FontWeight.Medium,
+                            ),
+                            maxLines = 1,
+                            overflow = TextOverflow.Ellipsis,
+                        )
+                    }
+                }
+            }
+        }
+    }
+}
+
+@Composable
 private fun PerAppSegmentedPill(
     selected: PerAppProxyMode,
     onSelect: (PerAppProxyMode) -> Unit,
@@ -388,7 +526,7 @@ private fun PerAppSegmentedPill(
     Surface(
         modifier = Modifier
             .fillMaxWidth()
-            .height(40.dp),
+            .height(48.dp),
         shape = TideRadii.Pill,
         color = cs.surfaceContainerLow,
         tonalElevation = 0.dp,
@@ -435,7 +573,8 @@ private fun PerAppSegmentedPill(
                                 role = Role.Tab,
                                 interactionSource = remember { MutableInteractionSource() },
                                 indication = null,
-                            ) { onSelect(mode) },
+                            ) { onSelect(mode) }
+                            .padding(horizontal = 6.dp),
                         contentAlignment = Alignment.Center,
                     ) {
                         Text(
@@ -445,6 +584,7 @@ private fun PerAppSegmentedPill(
                                 fontWeight = if (active) FontWeight.SemiBold else FontWeight.Medium,
                             ),
                             maxLines = 1,
+                            overflow = TextOverflow.Ellipsis,
                         )
                     }
                 }
@@ -499,6 +639,7 @@ private fun GeoAssetRow(
     detail: String? = null,
 ) {
     val cs = MaterialTheme.colorScheme
+    val semantic = TideTheme.semantic
     Row(
         modifier = Modifier
             .fillMaxWidth()
@@ -509,18 +650,18 @@ private fun GeoAssetRow(
     ) {
         Column {
             Text(fileName, style = TideText.MonoMetric.copy(color = cs.onSurface))
-            if (present && detail != null) Text(detail, style = TideText.Caption.copy(color = cs.onSurfaceVariant))
+            if (present && detail != null) Text(detail, style = TideText.MonoCaption.copy(color = cs.onSurfaceVariant))
         }
         Spacer(Modifier.width(12.dp))
         if (!present) {
             Surface(
                 shape = TideRadii.Pill,
-                color = TideColors.WarningContainer,
+                color = semantic.warningContainer,
                 tonalElevation = 0.dp,
             ) {
                 Text(
                     text = "缺失",
-                    style = TideText.Caption.copy(color = TideColors.Warning, fontWeight = FontWeight.Medium),
+                    style = TideText.LabelMedium.copy(color = semantic.warning),
                     modifier = Modifier.padding(horizontal = 10.dp, vertical = 3.dp),
                 )
             }
@@ -754,79 +895,94 @@ private fun PerAppSelectorDialog(
                     style = TideText.TitleMedium.copy(color = cs.onSurface),
                 )
 
+                M3SearchField(
+                    value = search,
+                    onValueChange = { search = it },
+                    placeholder = "搜索应用…",
+                )
+
+                Row(
+                    modifier = Modifier.fillMaxWidth(),
+                    horizontalArrangement = Arrangement.SpaceBetween,
+                    verticalAlignment = Alignment.CenterVertically,
+                ) {
+                    M3FilterChip(
+                        label = if (showSystem) "隐藏系统" else "显示系统",
+                        selected = showSystem,
+                        onClick = { showSystem = !showSystem },
+                    )
+                    TextButton(
+                        onClick = { selected = emptySet() },
+                        enabled = selected.isNotEmpty(),
+                    ) {
+                        Text(
+                            text = "清空",
+                            style = TideText.LabelMedium.copy(
+                                color = if (selected.isNotEmpty()) cs.primary else cs.onSurfaceVariant.copy(alpha = 0.4f),
+                            ),
+                        )
+                    }
+                }
+
                 val appListState = rememberLazyListState()
                 LaunchedEffect(search, showSystem) { appListState.scrollToItem(0) }
-                LazyColumn(
-                    state = appListState,
-                    modifier = Modifier.weight(1f, fill = false).heightIn(max = 300.dp).fillMaxWidth(),
-                    verticalArrangement = Arrangement.spacedBy(4.dp),
-                ) {
-                    item {
-                        M3SearchField(
-                            value = search,
-                            onValueChange = { search = it },
-                            placeholder = "搜索应用…",
+                if (!loaded) {
+                    Box(
+                        modifier = Modifier
+                            .fillMaxWidth()
+                            .height(160.dp),
+                        contentAlignment = Alignment.Center,
+                    ) {
+                        CircularProgressIndicator(
+                            modifier = Modifier.size(24.dp),
+                            strokeWidth = 2.2.dp,
+                            color = cs.primary,
                         )
-
-                        Row(
-                            modifier = Modifier.fillMaxWidth(),
-                            horizontalArrangement = Arrangement.SpaceBetween,
-                            verticalAlignment = Alignment.CenterVertically,
-                        ) {
-                            M3FilterChip(
-                                label = if (showSystem) "隐藏系统" else "显示系统",
-                                selected = showSystem,
-                                onClick = { showSystem = !showSystem },
-                            )
-                            TextButton(
-                                onClick = { selected = emptySet() },
-                                enabled = selected.isNotEmpty(),
+                    }
+                } else {
+                    LazyColumn(
+                        state = appListState,
+                        modifier = Modifier.weight(1f, fill = false).heightIn(max = 300.dp).fillMaxWidth(),
+                        verticalArrangement = Arrangement.spacedBy(4.dp),
+                    ) {
+                        items(visible, key = { it.packageName }) { app ->
+                            val checked = selected.contains(app.packageName)
+                            Row(
+                                modifier = Modifier
+                                    .fillMaxWidth()
+                                    .clip(TideRadii.Control)
+                                    .background(cs.surfaceContainerLow)
+                                    .clickable {
+                                        selected = if (checked) selected - app.packageName else selected + app.packageName
+                                    }
+                                    .padding(horizontal = 8.dp, vertical = 6.dp),
+                                verticalAlignment = Alignment.CenterVertically,
                             ) {
-                                Text(
-                                    text = "清空",
-                                    style = TideText.LabelMedium.copy(
-                                        color = if (selected.isNotEmpty()) cs.primary else cs.onSurfaceVariant.copy(alpha = 0.4f),
+                                Checkbox(
+                                    checked = checked,
+                                    onCheckedChange = {
+                                        selected = if (it) selected + app.packageName else selected - app.packageName
+                                    },
+                                    colors = CheckboxDefaults.colors(
+                                        checkedColor = cs.primary,
+                                        checkmarkColor = cs.onPrimary,
+                                        uncheckedColor = cs.onSurfaceVariant,
                                     ),
                                 )
-                            }
-                        }
-                    }
-                    items(visible, key = { it.packageName }) { app ->
-                        val checked = selected.contains(app.packageName)
-                        Row(
-                            modifier = Modifier
-                                .fillMaxWidth()
-                                .background(cs.surfaceContainerLow)
-                                .clickable {
-                                    selected = if (checked) selected - app.packageName else selected + app.packageName
+                                Column(modifier = Modifier.weight(1f)) {
+                                    Text(
+                                        text = app.label,
+                                        style = TideText.BodyMedium.copy(color = cs.onSurface),
+                                        maxLines = 1,
+                                        overflow = TextOverflow.Ellipsis,
+                                    )
+                                    Text(
+                                        text = app.packageName,
+                                        style = TideText.MonoCaption.copy(color = cs.onSurfaceVariant),
+                                        maxLines = 1,
+                                        overflow = TextOverflow.Ellipsis,
+                                    )
                                 }
-                                .padding(horizontal = 8.dp, vertical = 6.dp),
-                            verticalAlignment = Alignment.CenterVertically,
-                        ) {
-                            Checkbox(
-                                checked = checked,
-                                onCheckedChange = {
-                                    selected = if (it) selected + app.packageName else selected - app.packageName
-                                },
-                                colors = CheckboxDefaults.colors(
-                                    checkedColor = cs.primary,
-                                    checkmarkColor = cs.onPrimary,
-                                    uncheckedColor = cs.onSurfaceVariant,
-                                ),
-                            )
-                            Column(modifier = Modifier.weight(1f)) {
-                                Text(
-                                    text = app.label,
-                                    style = TideText.BodyMedium.copy(color = cs.onSurface),
-                                    maxLines = 1,
-                                    overflow = TextOverflow.Ellipsis,
-                                )
-                                Text(
-                                    text = app.packageName,
-                                    style = TideText.Caption.copy(color = cs.onSurfaceVariant),
-                                    maxLines = 1,
-                                    overflow = TextOverflow.Ellipsis,
-                                )
                             }
                         }
                     }

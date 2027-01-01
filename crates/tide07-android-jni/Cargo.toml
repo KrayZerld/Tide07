@@ -1,6 +1,6 @@
 [package]
 name = "tide07-android-jni"
-version = "0.1.0"
+version = "0.6.0"
 edition = "2021"
 license = "GPL-3.0-or-later"
 description = "Thin Rust JNI bridge connecting Android TideVpnService, tide07-core, and libconcord.so"

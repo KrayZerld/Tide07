@@ -1,8 +1,10 @@
 package com.kray7erld.tide07.ui.channels
 
+import androidx.activity.compose.BackHandler
 import androidx.compose.animation.AnimatedVisibility
+import androidx.compose.animation.animateContentSize
+import androidx.compose.animation.core.tween
 import androidx.compose.foundation.background
-import androidx.compose.foundation.clickable
 import androidx.compose.foundation.layout.Arrangement
 import androidx.compose.foundation.layout.Box
 import androidx.compose.foundation.layout.Column
@@ -21,7 +23,7 @@ import androidx.compose.foundation.layout.padding
 import androidx.compose.foundation.layout.size
 import androidx.compose.foundation.layout.windowInsetsPadding
 import androidx.compose.foundation.lazy.LazyColumn
-import androidx.compose.foundation.lazy.itemsIndexed
+import androidx.compose.foundation.lazy.items
 import androidx.compose.foundation.lazy.rememberLazyListState
 import androidx.compose.material.icons.Icons
 import androidx.compose.material.icons.outlined.DeleteSweep
@@ -34,10 +36,12 @@ import androidx.compose.material3.IconButton
 import androidx.compose.material3.MaterialTheme
 import androidx.compose.material3.Surface
 import androidx.compose.material3.Text
+import androidx.compose.material3.TextButton
 import androidx.compose.runtime.Composable
 import androidx.compose.runtime.LaunchedEffect
 import androidx.compose.runtime.derivedStateOf
 import androidx.compose.runtime.getValue
+import androidx.compose.runtime.mutableStateMapOf
 import androidx.compose.runtime.mutableStateOf
 import androidx.compose.runtime.remember
 import androidx.compose.runtime.saveable.rememberSaveable
@@ -47,6 +51,7 @@ import androidx.compose.ui.Modifier
 import androidx.compose.ui.platform.LocalContext
 import androidx.compose.ui.text.style.TextOverflow
 import androidx.compose.ui.unit.dp
+import androidx.compose.ui.window.Dialog
 import androidx.lifecycle.Lifecycle
 import androidx.lifecycle.compose.LocalLifecycleOwner
 import androidx.lifecycle.compose.collectAsStateWithLifecycle
@@ -59,16 +64,19 @@ import com.kray7erld.tide07.ui.model.isRuleHost
 import com.kray7erld.tide07.ui.model.matchesRoute
 import com.kray7erld.tide07.ui.shell.FloatingNavClearance
 import com.kray7erld.tide07.ui.state.TideViewModel
-import com.kray7erld.tide07.ui.theme.TideColors
 import com.kray7erld.tide07.ui.theme.TideEmptyState
+import com.kray7erld.tide07.ui.theme.TideMotion
 import com.kray7erld.tide07.ui.theme.TideRadii
 import com.kray7erld.tide07.ui.theme.TideSignalDot
 import com.kray7erld.tide07.ui.theme.TideText
+import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.delay
+import kotlinx.coroutines.withContext
 
 @Composable
 fun ConnectionsChannel(
     viewModel: TideViewModel,
+    active: Boolean = true,
     onScrollStateChanged: (Boolean) -> Unit = {},
 ) {
     val cs = MaterialTheme.colorScheme
@@ -80,6 +88,12 @@ fun ConnectionsChannel(
     var searchQuery by rememberSaveable { mutableStateOf("") }
     var searchExpanded by rememberSaveable { mutableStateOf(false) }
     var expandedConnId by remember { mutableStateOf<String?>(null) }
+    var confirmCloseAll by remember { mutableStateOf(false) }
+
+    BackHandler(enabled = active && (searchExpanded || searchQuery.isNotEmpty())) {
+        searchQuery = ""
+        searchExpanded = false
+    }
 
     val connListState = rememberLazyListState()
     val isScrolled by remember {
@@ -93,8 +107,8 @@ fun ConnectionsChannel(
         expandedConnId = null
     }
     val lifecycle = LocalLifecycleOwner.current.lifecycle
-    LaunchedEffect(lifecycle, searchQuery, live) {
-        if (!live) return@LaunchedEffect
+    LaunchedEffect(lifecycle, searchQuery, live, active) {
+        if (!active || !live) return@LaunchedEffect
         lifecycle.repeatOnLifecycle(Lifecycle.State.STARTED) {
             if (searchQuery != connections.query) delay(300L)
             while (true) {
@@ -104,15 +118,23 @@ fun ConnectionsChannel(
         }
     }
 
-    val appLabelCache = remember { mutableMapOf<String, String>() }
-    fun resolveAppLabel(pkg: String): String {
-        if (pkg.isBlank()) return ""
-        return appLabelCache.getOrPut(pkg) {
-            runCatching {
-                val pm = context.packageManager
-                val ai = pm.getApplicationInfo(pkg, 0)
-                pm.getApplicationLabel(ai).toString()
-            }.getOrDefault(pkg)
+    val resolvedApps = remember { mutableStateMapOf<String, ResolvedAppInfo>() }
+    val appCacheOrder = remember { ArrayDeque<String>() }
+
+    fun appCacheKey(conn: ConnectionItem): String = "${conn.uid ?: -1}:${conn.processPath.trim()}"
+
+    fun fallbackAppInfo(conn: ConnectionItem): ResolvedAppInfo {
+        val rawPath = conn.processPath.trim()
+        val uid = conn.uid
+        return when {
+            rawPath.isNotEmpty() -> {
+                val base = rawPath.substringAfterLast('/').substringAfterLast('\\').ifBlank { rawPath }
+                ResolvedAppInfo(label = base, packageName = rawPath.takeIf { it.contains('.') }, uid = uid)
+            }
+            uid == 0 -> ResolvedAppInfo(label = "系统内核", packageName = null, uid = 0)
+            uid == 1000 -> ResolvedAppInfo(label = "Android 系统", packageName = "android", uid = 1000)
+            uid != null -> ResolvedAppInfo(label = "UID $uid", packageName = null, uid = uid)
+            else -> ResolvedAppInfo(label = "未知应用", packageName = null, uid = null)
         }
     }
 
@@ -120,10 +142,74 @@ fun ConnectionsChannel(
     val filteredConnections = remember(connections.items, routeFilter, currentQuery) {
         if (!currentQuery) emptyList() else connections.items.filter { it.matchesRoute(routeFilter) }
     }
+
+    // Resolve PackageManager labels asynchronously off the main thread with bounded cache.
+    LaunchedEffect(filteredConnections, active) {
+        if (!active || filteredConnections.isEmpty()) return@LaunchedEffect
+        val pending = linkedMapOf<String, Pair<String, Int?>>()
+        for (conn in filteredConnections) {
+            val key = appCacheKey(conn)
+            if (key !in resolvedApps && key !in pending) {
+                pending[key] = conn.processPath.trim() to conn.uid
+            }
+        }
+        if (pending.isEmpty()) return@LaunchedEffect
+        val pm = context.packageManager
+        val batch = withContext(Dispatchers.IO) {
+            fun labelForPackage(pkg: String): String? = runCatching {
+                val ai = pm.getApplicationInfo(pkg, 0)
+                pm.getApplicationLabel(ai).toString().takeIf { it.isNotBlank() }
+            }.getOrNull()
+
+            buildMap<String, ResolvedAppInfo>(pending.size) {
+                for ((key, pair) in pending) {
+                    val (rawPath, uid) = pair
+                    val info = when {
+                        rawPath.isNotEmpty() -> {
+                            val label = labelForPackage(rawPath)
+                            if (label != null) {
+                                ResolvedAppInfo(label = label, packageName = rawPath, uid = uid)
+                            } else {
+                                val base = rawPath.substringAfterLast('/').substringAfterLast('\\').ifBlank { rawPath }
+                                ResolvedAppInfo(label = base, packageName = rawPath.takeIf { it.contains('.') }, uid = uid)
+                            }
+                        }
+                        uid != null -> {
+                            val pkgs = runCatching { pm.getPackagesForUid(uid)?.filter { it.isNotBlank() } }.getOrNull().orEmpty()
+                            val firstPkg = pkgs.firstOrNull()
+                            val label = firstPkg?.let { labelForPackage(it) }
+                            when {
+                                pkgs.size > 1 && label != null ->
+                                    ResolvedAppInfo(label = "$label 等 ${pkgs.size} 个应用", packageName = firstPkg, uid = uid)
+                                label != null -> ResolvedAppInfo(label = label, packageName = firstPkg, uid = uid)
+                                firstPkg != null -> ResolvedAppInfo(label = firstPkg, packageName = firstPkg, uid = uid)
+                                uid == 0 -> ResolvedAppInfo(label = "系统内核", packageName = null, uid = 0)
+                                uid == 1000 -> ResolvedAppInfo(label = "Android 系统", packageName = "android", uid = 1000)
+                                else -> ResolvedAppInfo(label = "UID $uid", packageName = null, uid = uid)
+                            }
+                        }
+                        else -> ResolvedAppInfo(label = "未知应用", packageName = null, uid = null)
+                    }
+                    put(key, info)
+                }
+            }
+        }
+        for ((key, info) in batch) {
+            if (key !in resolvedApps) {
+                while (appCacheOrder.size >= 256) {
+                    val evicted = appCacheOrder.removeFirstOrNull() ?: break
+                    resolvedApps.remove(evicted)
+                }
+                appCacheOrder.addLast(key)
+            }
+            resolvedApps[key] = info
+        }
+    }
+
     val empty = !live || filteredConnections.isEmpty()
     LaunchedEffect(isScrolled, empty) { onScrollStateChanged(!empty && isScrolled) }
 
-    val canPage = live && currentQuery && connections.hasMore
+    val canPage = active && live && currentQuery && connections.hasMore
     val tail = filteredConnections.lastOrNull()?.id
     var autoPages by remember(searchQuery, routeFilter, live, tail) { mutableStateOf(0) }
     var attempted by remember(searchQuery, routeFilter, live, tail) { mutableStateOf(-1) }
@@ -183,14 +269,14 @@ fun ConnectionsChannel(
                 }
                 IconButton(
                     enabled = snapshot.phase.isLive && connections.items.isNotEmpty(),
-                    onClick = { viewModel.closeAllConnections() },
+                    onClick = { confirmCloseAll = true },
                     modifier = Modifier.size(48.dp),
                 ) {
                     Icon(
                         imageVector = Icons.Outlined.DeleteSweep,
                         contentDescription = "断开全部",
                         tint = if (snapshot.phase.isLive && connections.items.isNotEmpty()) {
-                            TideColors.Danger
+                            cs.error
                         } else {
                             cs.onSurfaceVariant.copy(alpha = 0.4f)
                         },
@@ -216,7 +302,6 @@ fun ConnectionsChannel(
         }
 
         Spacer(Modifier.height(4.dp))
-        HorizontalDivider(thickness = 1.dp, color = cs.outlineVariant)
 
         if (!snapshot.phase.isLive) {
             Box(
@@ -258,14 +343,20 @@ fun ConnectionsChannel(
                 modifier = Modifier
                     .fillMaxSize()
                     .windowInsetsPadding(WindowInsets.navigationBars),
-                contentPadding = PaddingValues(bottom = FloatingNavClearance + 16.dp),
+                contentPadding = PaddingValues(
+                    start = 16.dp,
+                    end = 16.dp,
+                    top = 6.dp,
+                    bottom = FloatingNavClearance + 16.dp,
+                ),
+                verticalArrangement = Arrangement.spacedBy(10.dp),
             ) {
-                itemsIndexed(filteredConnections, key = { _, it -> it.id }) { index, conn ->
+                items(filteredConnections, key = { it.id }) { conn ->
                     val isExpanded = expandedConnId == conn.id
-                    FullWidthConnectionRow(
+                    ConnectionTonalCard(
                         item = conn,
                         direct = conn.matchesRoute("DIRECT"),
-                        appLabel = resolveAppLabel(conn.processPath),
+                        appInfo = resolvedApps[appCacheKey(conn)] ?: fallbackAppInfo(conn),
                         expanded = isExpanded,
                         onToggleExpand = { expandedConnId = if (isExpanded) null else conn.id },
                         onClose = {
@@ -275,9 +366,6 @@ fun ConnectionsChannel(
                         onAddDirect = { viewModel.addPersonalRule(conn.host, direct = true) },
                         onAddProxy = { viewModel.addPersonalRule(conn.host, direct = false) },
                     )
-                    if (index < filteredConnections.lastIndex) {
-                        HorizontalDivider(thickness = 1.dp, color = cs.outlineVariant)
-                    }
                 }
                 if (canPage && !connections.loading && !connections.shouldAutoPage(autoPages, attempted)) {
                     item {
@@ -291,14 +379,67 @@ fun ConnectionsChannel(
             }
         }
     }
+
+    if (confirmCloseAll) {
+        Dialog(onDismissRequest = { confirmCloseAll = false }) {
+            Surface(
+                modifier = Modifier.fillMaxWidth(),
+                shape = TideRadii.Modal,
+                color = cs.surfaceContainer,
+                tonalElevation = 0.dp,
+            ) {
+                Column(
+                    modifier = Modifier.padding(20.dp),
+                    verticalArrangement = Arrangement.spacedBy(16.dp),
+                ) {
+                    Text(
+                        text = "断开全部连接",
+                        style = TideText.TitleMedium.copy(color = cs.onSurface),
+                    )
+                    Text(
+                        text = "确认关闭当前全部活跃连接？正在进行的下载或长连接可能会中断。",
+                        style = TideText.BodyMedium.copy(color = cs.onSurfaceVariant),
+                    )
+                    Row(
+                        modifier = Modifier.fillMaxWidth(),
+                        horizontalArrangement = Arrangement.spacedBy(8.dp, Alignment.End),
+                    ) {
+                        TextButton(onClick = { confirmCloseAll = false }) {
+                            Text(text = "取消", style = TideText.LabelMedium.copy(color = cs.onSurfaceVariant))
+                        }
+                        FilledTonalButton(
+                            onClick = {
+                                confirmCloseAll = false
+                                expandedConnId = null
+                                viewModel.closeAllConnections()
+                            },
+                            shape = TideRadii.Pill,
+                            colors = ButtonDefaults.filledTonalButtonColors(
+                                containerColor = cs.errorContainer,
+                                contentColor = cs.error,
+                            ),
+                        ) {
+                            Text(text = "断开全部", style = TideText.LabelMedium.copy(color = cs.error))
+                        }
+                    }
+                }
+            }
+        }
+    }
 }
+
+private data class ResolvedAppInfo(
+    val label: String,
+    val packageName: String?,
+    val uid: Int?,
+)
 
 @OptIn(ExperimentalLayoutApi::class)
 @Composable
-private fun FullWidthConnectionRow(
+private fun ConnectionTonalCard(
     item: ConnectionItem,
     direct: Boolean,
-    appLabel: String,
+    appInfo: ResolvedAppInfo,
     expanded: Boolean,
     onToggleExpand: () -> Unit,
     onClose: () -> Unit,
@@ -316,76 +457,102 @@ private fun FullWidthConnectionRow(
         }
     }
 
-    Column(
+    Surface(
+        onClick = onToggleExpand,
         modifier = Modifier
             .fillMaxWidth()
-            .background(if (expanded) cs.surfaceContainerLow else cs.surface)
-            .clickable(onClick = onToggleExpand)
-            .padding(horizontal = 16.dp, vertical = 12.dp),
-        verticalArrangement = Arrangement.spacedBy(8.dp),
+            .animateContentSize(
+                animationSpec = tween(
+                    durationMillis = TideMotion.MicroDurationMs,
+                    easing = TideMotion.EmphasizedDecelerate,
+                ),
+            ),
+        shape = TideRadii.Card,
+        color = cs.surfaceContainer,
+        tonalElevation = 0.dp,
     ) {
-        Row(
+        Column(
             modifier = Modifier
                 .fillMaxWidth()
-                .defaultMinSize(minHeight = 40.dp),
-            verticalAlignment = Alignment.CenterVertically,
-            horizontalArrangement = Arrangement.spacedBy(10.dp),
+                .padding(horizontal = 14.dp, vertical = 12.dp),
+            verticalArrangement = Arrangement.spacedBy(10.dp),
         ) {
-            TideSignalDot(
-                color = if (direct) cs.onSurfaceVariant else cs.primary,
-                size = 7.dp,
-                hollow = direct,
-            )
-            Column(
-                modifier = Modifier.weight(1f),
-                verticalArrangement = Arrangement.spacedBy(2.dp),
+            Row(
+                modifier = Modifier
+                    .fillMaxWidth()
+                    .defaultMinSize(minHeight = 40.dp),
+                verticalAlignment = Alignment.CenterVertically,
+                horizontalArrangement = Arrangement.spacedBy(10.dp),
             ) {
-                Text(
-                    text = item.host,
-                    style = TideText.MonoMetric.copy(color = cs.onSurface),
-                    maxLines = 1,
-                    overflow = TextOverflow.Ellipsis,
+                TideSignalDot(
+                    color = if (direct) cs.onSurfaceVariant else cs.primary,
+                    size = 7.dp,
+                    hollow = direct,
                 )
-                if (appLabel.isNotBlank()) {
+                Column(
+                    modifier = Modifier.weight(1f),
+                    verticalArrangement = Arrangement.spacedBy(4.dp),
+                ) {
                     Text(
-                        text = appLabel,
-                        style = TideText.LabelMedium.copy(color = cs.onSurfaceVariant),
+                        text = item.host,
+                        style = TideText.MonoMetric.copy(color = cs.onSurface),
                         maxLines = 1,
                         overflow = TextOverflow.Ellipsis,
                     )
+                    Surface(
+                        shape = TideRadii.Control,
+                        color = cs.surfaceContainerHigh,
+                        tonalElevation = 0.dp,
+                    ) {
+                        Text(
+                            text = appInfo.label,
+                            style = TideText.LabelMedium.copy(color = cs.onSurfaceVariant),
+                            maxLines = 1,
+                            overflow = TextOverflow.Ellipsis,
+                            modifier = Modifier.padding(horizontal = 6.dp, vertical = 1.dp),
+                        )
+                    }
+                }
+                Surface(
+                    shape = TideRadii.Pill,
+                    color = cs.surfaceContainerHigh,
+                    tonalElevation = 0.dp,
+                ) {
+                    Text(
+                        text = TideFormat.bytes(totalTraffic),
+                        style = TideText.MonoMetric.copy(color = cs.onSurfaceVariant),
+                        modifier = Modifier.padding(horizontal = 10.dp, vertical = 4.dp),
+                        maxLines = 1,
+                    )
                 }
             }
-            Surface(
-                shape = TideRadii.Pill,
-                color = cs.surfaceContainerHigh,
-                tonalElevation = 0.dp,
-            ) {
-                Text(
-                    text = TideFormat.bytes(totalTraffic),
-                    style = TideText.MonoMetric.copy(color = cs.onSurfaceVariant),
-                    modifier = Modifier.padding(horizontal = 10.dp, vertical = 4.dp),
-                    maxLines = 1,
-                )
-            }
-        }
 
-        AnimatedVisibility(visible = expanded) {
-            Surface(
-                modifier = Modifier.fillMaxWidth(),
-                shape = TideRadii.Control,
-                color = cs.surfaceContainer,
-                tonalElevation = 0.dp,
-            ) {
+            AnimatedVisibility(visible = expanded) {
                 Column(
-                    modifier = Modifier.padding(12.dp),
+                    modifier = Modifier.fillMaxWidth(),
                     verticalArrangement = Arrangement.spacedBy(8.dp),
                 ) {
+                    HorizontalDivider(thickness = 1.dp, color = cs.outlineVariant)
                     Text(text = item.host, style = TideText.MonoMetric.copy(color = cs.onSurface))
+                    val appDetailSuffix = listOfNotNull(
+                        appInfo.packageName?.takeIf { it != appInfo.label },
+                        appInfo.uid?.let { "UID $it" },
+                    ).joinToString(" · ")
+                    Text(
+                        text = if (appDetailSuffix.isNotEmpty()) {
+                            "应用：${appInfo.label} ($appDetailSuffix)"
+                        } else {
+                            "应用：${appInfo.label}"
+                        },
+                        style = TideText.LabelMedium.copy(color = cs.onSurfaceVariant),
+                        maxLines = 2,
+                        overflow = TextOverflow.Ellipsis,
+                    )
                     val validHost = item.host.isRuleHost()
                     if (routeLine.isNotBlank()) {
                         Text(
                             text = routeLine,
-                            style = TideText.BodyMuted,
+                            style = TideText.LabelMedium.copy(color = cs.onSurfaceVariant),
                             maxLines = 2,
                             overflow = TextOverflow.Ellipsis,
                         )
@@ -427,11 +594,11 @@ private fun FullWidthConnectionRow(
                             shape = TideRadii.Pill,
                             contentPadding = PaddingValues(horizontal = 12.dp, vertical = 4.dp),
                             colors = ButtonDefaults.filledTonalButtonColors(
-                                containerColor = TideColors.DangerContainer,
-                                contentColor = TideColors.Danger,
+                                containerColor = cs.errorContainer,
+                                contentColor = cs.error,
                             ),
                         ) {
-                            Text(text = "断开", style = TideText.LabelMedium.copy(color = TideColors.Danger))
+                            Text(text = "断开", style = TideText.LabelMedium.copy(color = cs.error))
                         }
                     }
                 }

@@ -3,13 +3,16 @@
     android:height="108dp"
     android:viewportWidth="108"
     android:viewportHeight="108">
-    <!-- DIN-inspired geometric "0" (optically centered, inside 66dp safe zone) -->
+    <!-- Precision geometric tilde (~) in charcoal, optically centered inside 66dp safe zone -->
     <path
-        android:fillColor="#141416"
-        android:fillType="evenOdd"
-        android:pathData="M41.4,36.0H42.2A9.6,9.6 0,0 1,51.8 45.6V62.4A9.6,9.6 0,0 1,42.2 72.0H41.4A9.6,9.6 0,0 1,31.8 62.4V45.6A9.6,9.6 0,0 1,41.4 36.0ZM41.6,41.6H42.0A4.2,4.2 0,0 1,46.2 45.8V62.2A4.2,4.2 0,0 1,42.0 66.4H41.6A4.2,4.2 0,0 1,37.4 62.2V45.8A4.2,4.2 0,0 1,41.6 41.6Z" />
-    <!-- DIN-inspired geometric "7" in Tidal Blue accent -->
+        android:fillColor="#00000000"
+        android:pathData="M28.5,56.5 C35.5,40.5 45.5,40.5 51.5,54.0 C57.5,67.5 67.5,67.5 74.0,52.5"
+        android:strokeWidth="8.2"
+        android:strokeColor="#141416"
+        android:strokeLineCap="round"
+        android:strokeLineJoin="round" />
+    <!-- Tidal Blue signal dot (radius 4.3, center 79.5,43.5 — safely inside 33dp safe radius) -->
     <path
         android:fillColor="#0284C7"
-        android:pathData="M56.0,36.0H77.2V41.6L67.2,72.0H61.0L70.6,41.8H61.5V46.2H56.0V36.0Z" />
+        android:pathData="M79.5,39.2 A4.3,4.3 0,1 0,79.5 47.8 A4.3,4.3 0,1 0,79.5 39.2 Z" />
 </vector>

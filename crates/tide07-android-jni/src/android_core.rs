@@ -14,7 +14,8 @@ use serde::Deserialize;
 use serde_json::{json, Value};
 use tide07_core::atomic_json::write_bytes_atomic;
 use tide07_core::diagnostics::{
-    all_service_presets, probe_exit_ip, probe_service_connectivity, ProbeIdentity,
+    all_service_presets, exit_ip_response_failed, parse_exit_ip_json, probe_exit_ip,
+    probe_service_connectivity, ProbeIdentity,
 };
 use tide07_core::error::{AppError, AppResult};
 use tide07_core::geo_updater::{apply_pending_geo_update, get_geo_assets_status};
@@ -39,38 +40,101 @@ use crate::{
 };
 use std::collections::BTreeMap;
 use std::path::Path;
-use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::{Condvar, MutexGuard};
 use tide07_core::geo_updater::{download_geo_assets, GeoTransaction, Reload};
 use tide07_core::platform::SecretStore;
 
-// Reject concurrent mutations, including reentrant calls from the secret store.
-// No waiting and no business mutex around JNI or Concord RPCs.
-static BUSY: AtomicBool = AtomicBool::new(false);
-static ENGINE_WRITE: AtomicBool = AtomicBool::new(false);
-pub(crate) struct Operation(&'static AtomicBool);
+// Only admission and release hold this mutex. Downloads, JNI and RPC run outside it.
+struct WriteGate {
+    active: Option<CancellationToken>,
+    writing: bool,
+    stopping: bool,
+    generation: u64,
+}
+static GATE: Mutex<WriteGate> = Mutex::new(WriteGate {
+    active: None,
+    writing: false,
+    stopping: false,
+    generation: 0,
+});
+static WRITE_DONE: Condvar = Condvar::new();
+
+fn gate() -> MutexGuard<'static, WriteGate> {
+    GATE.lock().unwrap_or_else(|e| e.into_inner())
+}
+
+fn set_stopping(stopping: bool, generation: u64) {
+    let mut state = gate();
+    state.stopping = stopping;
+    state.generation = generation;
+    if stopping {
+        if let Some(token) = state.active.clone() {
+            drop(state);
+            token.cancel();
+        }
+    }
+}
+
+pub(crate) enum Operation {
+    Mutation,
+    Writer,
+}
 impl Operation {
-    fn acquire(flag: &'static AtomicBool) -> AppResult<Self> {
-        flag.compare_exchange(false, true, Ordering::Acquire, Ordering::Relaxed)
-            .map(|_| Self(flag))
-            .map_err(|_| AppError::Conflict("core busy".into()))
+    fn begin(ticket: Option<u64>) -> AppResult<Self> {
+        let mut state = gate();
+        if ticket.is_some_and(|t| t != state.generation) || state.stopping {
+            return Err(invalid("operation cancelled by stop"));
+        }
+        if state.active.is_some() {
+            return Err(AppError::Conflict("core busy".into()));
+        }
+        state.active = Some(CancellationToken::new());
+        Ok(Self::Mutation)
     }
-    fn begin() -> AppResult<Self> {
-        Self::acquire(&BUSY)
+    fn cancellation() -> CancellationToken {
+        gate().active.clone().unwrap_or_default()
     }
-    // Stopping must remain available during HTTP downloads and Keystore calls.
-    pub fn engine_write() -> AppResult<Self> {
-        Self::acquire(&ENGINE_WRITE)
+    fn engine_write() -> AppResult<Self> {
+        let mut state = gate();
+        if state.stopping
+            || state.writing
+            || state
+                .active
+                .as_ref()
+                .is_some_and(CancellationToken::is_cancelled)
+        {
+            return Err(AppError::Conflict(
+                "engine busy or operation cancelled".into(),
+            ));
+        }
+        state.writing = true;
+        Ok(Self::Writer)
+    }
+    #[cfg(any(test, target_os = "android"))]
+    pub fn stop_write() -> Self {
+        let mut state = WRITE_DONE
+            .wait_while(gate(), |s| s.writing)
+            .unwrap_or_else(|e| e.into_inner());
+        state.writing = true;
+        Self::Writer
     }
     #[cfg(target_os = "android")]
     pub fn start() -> Result<(Self, Self), String> {
-        Self::begin()
+        Self::begin(None)
             .and_then(|op| Self::engine_write().map(|write| (op, write)))
             .map_err(|e| e.to_string())
     }
 }
 impl Drop for Operation {
     fn drop(&mut self) {
-        self.0.store(false, Ordering::Release)
+        let mut state = gate();
+        match self {
+            Self::Mutation => state.active = None,
+            Self::Writer => {
+                state.writing = false;
+                WRITE_DONE.notify_one();
+            }
+        }
     }
 }
 
@@ -399,6 +463,7 @@ impl AndroidTideCore {
             }
         }
         if dirty {
+            let _write = Operation::engine_write()?;
             self.profiles.update(|i| *i = idx)?;
             self.volatile_urls
                 .lock()
@@ -422,10 +487,13 @@ impl AndroidTideCore {
         existing: Option<ProfileRecord>,
         store: Option<&dyn SecretStore>,
     ) -> AppResult<Value> {
-        let cancel = CancellationToken::new();
+        let cancel = Operation::cancellation();
         let fetched = runtime()
             .block_on(fetch_subscription(&url, None, Some(&cancel)))
             .map_err(|_| invalid("subscription fetch failed"))?;
+        if cancel.is_cancelled() {
+            return Err(invalid("subscription refresh cancelled"));
+        }
         let raw = std::str::from_utf8(&fetched.bytes)
             .map_err(|_| invalid("invalid subscription UTF-8"))?;
         let yaml =
@@ -553,7 +621,12 @@ enum AndroidCommand {
         app_version: Option<String>,
     },
     Snapshot,
+    SetStopping {
+        stopping: bool,
+        generation: u64,
+    },
     RefreshSubscription {
+        ticket: Option<u64>,
         id: String,
     },
     DeleteSubscription {
@@ -571,7 +644,9 @@ enum AndroidCommand {
     },
     CompileAndApply,
     GetGeoStatus,
-    CheckAndUpdateGeo,
+    CheckAndUpdateGeo {
+        ticket: Option<u64>,
+    },
     StartDelayTest {
         #[serde(rename = "issuedAtNanos")]
         issued_at_nanos: Option<u64>,
@@ -611,6 +686,7 @@ enum AndroidCommand {
         interface_changed: bool,
     },
     ImportSubscription {
+        ticket: Option<u64>,
         url: String,
         name: Option<String>,
     },
@@ -667,7 +743,10 @@ pub fn dispatch_command(raw: &str) -> String {
     });
     result.unwrap_or_else(|err| {
         let msg: String = err.to_string().chars().take(1024).collect();
-        bridge::error(&msg);
+        // The caller owns conflict retries. Do not publish transient failures as global errors.
+        if !matches!(err, AppError::Conflict(_)) {
+            bridge::error(&msg);
+        }
         json!({"ok":false,"code":err.code(),"error":msg}).to_string()
     })
 }
@@ -680,6 +759,13 @@ fn dispatch_inner(raw: &str) -> AppResult<Value> {
         serde_json::from_str(raw).map_err(|_| invalid("invalid command JSON or fields"))?;
     match cmd {
         Snapshot => return Ok(snapshot()),
+        SetStopping {
+            stopping,
+            generation,
+        } => {
+            set_stopping(stopping, generation);
+            return Ok(Value::Null);
+        }
         GetConnections {
             offset,
             limit,
@@ -736,30 +822,49 @@ fn dispatch_inner(raw: &str) -> AppResult<Value> {
         AndroidCommand::GetServicePresets => return Ok(json!(all_service_presets())),
         AndroidCommand::ProbeExitIp => {
             let core = require_core()?;
+            let interception = core.current_interception();
+            let route_generation = match interception {
+                Some(ActiveInterception::AndroidTun { generation }) => generation,
+                _ => 0,
+            };
             if engine().live() {
                 let proxy = resolve_probe_proxy()?;
-                let res = rpc(
-                    "probe.outboundIp",
-                    json!({
-                        "proxy": proxy,
-                        "urls": [
-                            "https://api.ip.sb/geoip",
-                            "https://ipinfo.io/json"
-                        ],
-                        "timeout": 5000
-                    }),
-                )?;
-                let info = parse_concord_outbound_ip(&res)?;
+                let identity = ProbeIdentity {
+                    session_epoch: 1,
+                    route_generation,
+                    via_proxy: true,
+                    run_id: unix_now_secs(),
+                };
+                // Separate requests keep plaintext out of any concurrent provider race.
+                let probe = |urls: &[&str], plaintext: bool| {
+                    let res = rpc(
+                        "probe.outboundIp",
+                        json!({
+                            "proxy": proxy, "urls": urls, "timeout": 5000
+                        }),
+                    )?;
+                    parse_concord_outbound_ip(&res, identity, plaintext)
+                };
+                let info = probe(&[
+                    "https://api.ipapi.is/",
+                    "https://ipwho.is/",
+                    "https://api.ip.sb/geoip",
+                    "https://ipinfo.io/json",
+                ], false).or_else(|err| {
+                    {
+                        let state = engine();
+                        if !state.live() || state.interception != interception {
+                            return Err(err);
+                        }
+                    }
+                    probe(&["http://ip-api.com/json/?fields=status,country,countryCode,city,isp,as,query,proxy,hosting"], true)
+                })?;
                 let via_tunnel = matches!(engine().phase, CorePhase::Running);
                 return Ok(json!({ "viaTunnel": via_tunnel, "viaProxy": true, "info": info }));
             }
-            let interception = core.current_interception();
             let identity = ProbeIdentity {
                 session_epoch: 1,
-                route_generation: match interception {
-                    Some(ActiveInterception::AndroidTun { generation }) => generation,
-                    _ => 0,
-                },
+                route_generation,
                 via_proxy: false,
                 run_id: unix_now_secs(),
             };
@@ -820,7 +925,13 @@ fn dispatch_inner(raw: &str) -> AppResult<Value> {
 
         _ => {}
     }
-    let _op = Operation::begin()?;
+    let ticket = match &cmd {
+        ImportSubscription { ticket, .. }
+        | RefreshSubscription { ticket, .. }
+        | CheckAndUpdateGeo { ticket } => *ticket,
+        _ => None,
+    };
+    let _op = Operation::begin(ticket)?;
     let store = bridge::store();
     if let Bootstrap {
         data_dir,
@@ -857,8 +968,8 @@ fn dispatch_inner(raw: &str) -> AppResult<Value> {
     }
     let idx = &core.profiles;
     match cmd {
-        ImportSubscription { url, name } => core.import(url, name, None, store.as_deref()),
-        RefreshSubscription { id } => {
+        ImportSubscription { url, name, .. } => core.import(url, name, None, store.as_deref()),
+        RefreshSubscription { id, .. } => {
             let rec = core.record(&id)?;
             let url = if store.is_none() && rec.url.is_none() {
                 core.volatile_urls
@@ -952,8 +1063,11 @@ fn dispatch_inner(raw: &str) -> AppResult<Value> {
             url,
             timeout_ms,
         } => streams::delay(request_id, issued_at_nanos, group, url, timeout_ms),
-        CheckAndUpdateGeo => {
-            let download = runtime().block_on(download_geo_assets(None))?;
+        CheckAndUpdateGeo { .. } => {
+            let cancel = Operation::cancellation();
+            let download = runtime()
+                .block_on(cancel.run_until_cancelled(download_geo_assets(None)))
+                .ok_or_else(|| invalid("Geo update cancelled"))??;
             let _write = Operation::engine_write()?;
             let mut tx = GeoTransaction::prepare(&core.paths, &download)?;
             let result = update_geo(&core, &mut tx, &download);
@@ -1001,7 +1115,11 @@ fn primary_group(groups_val: &Value) -> AppResult<String> {
         .ok_or_else(|| AppError::Internal("当前没有可用于代理探测的策略组".into()))
 }
 
-fn parse_concord_outbound_ip(res: &Value) -> AppResult<Value> {
+fn parse_concord_outbound_ip(
+    res: &Value,
+    identity: ProbeIdentity,
+    plaintext: bool,
+) -> AppResult<Value> {
     if let Some(err) = res.get("error").and_then(Value::as_str) {
         if !err.trim().is_empty() {
             return Err(AppError::Internal(format!("出口 IP 探测失败: {err}")));
@@ -1012,6 +1130,24 @@ fn parse_concord_outbound_ip(res: &Value) -> AppResult<Value> {
     let chains = res.get("chains").cloned().unwrap_or_else(|| json!([]));
 
     let parsed: Value = serde_json::from_str(body).unwrap_or_else(|_| json!({}));
+    if exit_ip_response_failed(&parsed)
+        || (plaintext && (parsed["status"] != "success" || !parsed["query"].is_string()))
+    {
+        return Err(invalid("出口 IP 查询源返回失败状态"));
+    }
+    if let Some(report) = parse_exit_ip_json(&parsed, identity) {
+        let mut out = serde_json::to_value(&report)
+            .map_err(|err| AppError::Internal(format!("序列化出口 IP 报告失败: {err}")))?;
+        if let Some(obj) = out.as_object_mut() {
+            obj.insert(
+                "latencyMs".into(),
+                json!(if delay >= 0 { Some(delay) } else { None }),
+            );
+            obj.insert("chains".into(), chains);
+        }
+        return Ok(out);
+    }
+
     let candidate_ip = parsed
         .get("ip")
         .or_else(|| parsed.get("query"))
@@ -1053,6 +1189,8 @@ fn parse_concord_outbound_ip(res: &Value) -> AppResult<Value> {
         "region": region,
         "city": city,
         "org": org,
+        "ipType": "unknown",
+        "purityLevel": "insufficient",
         "latencyMs": if delay >= 0 { Some(delay) } else { None },
         "chains": chains
     }))
@@ -1204,6 +1342,60 @@ static TEST_ENGINE: Mutex<()> = Mutex::new(());
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn stop_cancels_download_and_waits_for_commit() {
+        let _test = TEST_ENGINE.lock().unwrap_or_else(|e| e.into_inner());
+        let mutation = Operation::begin(None).unwrap();
+        let token = Operation::cancellation();
+        let write = Operation::engine_write().unwrap();
+        dispatch_inner(r#"{"cmd":"setStopping","stopping":true,"generation":1}"#).unwrap();
+        assert!(token.is_cancelled());
+        let stop = std::thread::spawn(Operation::stop_write);
+        drop(write);
+        drop(stop.join().unwrap());
+        assert!(Operation::engine_write().is_err());
+        dispatch_inner(r#"{"cmd":"setStopping","stopping":false,"generation":1}"#).unwrap();
+        assert!(Operation::engine_write().is_err());
+        drop(mutation);
+        assert!(Operation::begin(Some(0)).is_err());
+        let _next = Operation::begin(Some(1)).unwrap();
+        assert!(Operation::engine_write().is_ok());
+    }
+
+    #[test]
+    fn outbound_fallback_rejects_failure_and_keeps_generic_fields() {
+        let parse_with_transport = |body: Value, plaintext| {
+            parse_concord_outbound_ip(
+                &json!({"body":body.to_string()}),
+                ProbeIdentity {
+                    session_epoch: 1,
+                    route_generation: 2,
+                    run_id: 3,
+                    via_proxy: true,
+                },
+                plaintext,
+            )
+        };
+        let parse = |body| parse_with_transport(body, false);
+        assert!(parse_with_transport(
+            json!({"ip":"192.0.2.1","is_datacenter":false,"is_proxy":false}),
+            true
+        )
+        .is_err());
+        let http = parse_with_transport(
+            json!({"status":"success","query":"192.0.2.2","hosting":false,"proxy":false}),
+            true,
+        )
+        .unwrap();
+        assert_eq!(http["purityLevel"], "insufficient");
+        assert!(parse(json!({"status":"fail","query":"192.0.2.1"})).is_err());
+        assert!(parse(json!({"success":false,"ip":"192.0.2.1"})).is_err());
+        let info = parse(json!({"ip":"2001:0db8::1","org":"Example"})).unwrap();
+        assert_eq!(info["ip"], "2001:db8::1");
+        assert_eq!(info["org"], "Example");
+        assert_eq!(info["purityLevel"], "insufficient");
+    }
 
     #[test]
     fn bootstrap_and_dispatch_manage_settings_and_android_rules() {

@@ -1,6 +1,7 @@
 package com.kray7erld.tide07
 
 import android.Manifest
+import android.app.UiModeManager
 import android.content.pm.PackageManager
 import android.graphics.Color
 import android.net.VpnService
@@ -12,10 +13,14 @@ import androidx.activity.compose.setContent
 import androidx.activity.enableEdgeToEdge
 import androidx.activity.result.contract.ActivityResultContracts
 import androidx.activity.viewModels
+import androidx.compose.foundation.isSystemInDarkTheme
+import androidx.compose.runtime.DisposableEffect
 import androidx.compose.runtime.getValue
 import androidx.compose.runtime.mutableStateOf
 import androidx.compose.runtime.setValue
 import androidx.core.content.ContextCompat
+import androidx.lifecycle.compose.collectAsStateWithLifecycle
+import com.kray7erld.tide07.ui.model.ThemeMode
 import com.kray7erld.tide07.ui.qr.QrScannerDialog
 import com.kray7erld.tide07.ui.shell.TideAppShell
 import com.kray7erld.tide07.ui.state.TideViewModel
@@ -56,14 +61,51 @@ class MainActivity : ComponentActivity() {
         }
 
     override fun onCreate(savedInstanceState: Bundle?) {
-        enableEdgeToEdge(
-            statusBarStyle = SystemBarStyle.dark(Color.TRANSPARENT),
-            navigationBarStyle = SystemBarStyle.dark(Color.TRANSPARENT),
-        )
+        enableEdgeToEdge()
         super.onCreate(savedInstanceState)
 
         setContent {
-            TideTheme {
+            val appearance by viewModel.appearance.collectAsStateWithLifecycle()
+            val systemDark = isSystemInDarkTheme()
+            val useDarkTheme = when (appearance.themeMode) {
+                ThemeMode.SYSTEM -> systemDark
+                ThemeMode.LIGHT -> false
+                ThemeMode.DARK -> true
+            }
+
+            DisposableEffect(appearance.themeMode) {
+                if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.S) {
+                    val uiModeManager = getSystemService(UiModeManager::class.java)
+                    val targetNightMode = when (appearance.themeMode) {
+                        ThemeMode.SYSTEM -> UiModeManager.MODE_NIGHT_AUTO
+                        ThemeMode.LIGHT -> UiModeManager.MODE_NIGHT_NO
+                        ThemeMode.DARK -> UiModeManager.MODE_NIGHT_YES
+                    }
+                    runCatching { uiModeManager?.setApplicationNightMode(targetNightMode) }
+                }
+                onDispose {}
+            }
+
+            DisposableEffect(useDarkTheme) {
+                enableEdgeToEdge(
+                    statusBarStyle = if (useDarkTheme) {
+                        SystemBarStyle.dark(Color.TRANSPARENT)
+                    } else {
+                        SystemBarStyle.light(Color.TRANSPARENT, Color.TRANSPARENT)
+                    },
+                    navigationBarStyle = if (useDarkTheme) {
+                        SystemBarStyle.dark(Color.TRANSPARENT)
+                    } else {
+                        SystemBarStyle.light(Color.TRANSPARENT, Color.TRANSPARENT)
+                    },
+                )
+                onDispose {}
+            }
+
+            TideTheme(
+                darkTheme = useDarkTheme,
+                dynamicColor = appearance.dynamicColor,
+            ) {
                 TideAppShell(
                     viewModel = viewModel,
                     onRequestStartVpn = ::requestVpnStart,

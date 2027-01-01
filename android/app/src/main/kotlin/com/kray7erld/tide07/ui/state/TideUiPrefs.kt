@@ -1,8 +1,10 @@
 package com.kray7erld.tide07.ui.state
 
 import android.content.Context
+import com.kray7erld.tide07.ui.model.AppearanceConfig
 import com.kray7erld.tide07.ui.model.PerAppProxyConfig
 import com.kray7erld.tide07.ui.model.PerAppProxyMode
+import com.kray7erld.tide07.ui.model.ThemeMode
 import com.kray7erld.tide07.vpn.TunPlan
 
 /**
@@ -35,6 +37,19 @@ class TideUiPrefs(context: Context) {
             .apply()
     }
 
+    fun loadAppearanceConfig(): AppearanceConfig {
+        val mode = ThemeMode.parse(prefs.getString(KEY_THEME_MODE, ThemeMode.SYSTEM.wire))
+        val dynamicColor = prefs.getBoolean(KEY_DYNAMIC_COLOR, false)
+        return AppearanceConfig(themeMode = mode, dynamicColor = dynamicColor)
+    }
+
+    fun saveAppearanceConfig(config: AppearanceConfig) {
+        prefs.edit()
+            .putString(KEY_THEME_MODE, config.themeMode.wire)
+            .putBoolean(KEY_DYNAMIC_COLOR, config.dynamicColor)
+            .apply()
+    }
+
     /** Returns null when ONLY mode has an empty package allowlist (refuse to widen to all apps). */
     fun buildTunPlanJson(enableIpv6: Boolean): String? {
         val cfg = loadPerAppConfig()
@@ -55,5 +70,7 @@ class TideUiPrefs(context: Context) {
         private const val KEY_FAVORITES = "favorite_nodes"
         private const val KEY_PER_APP_MODE = "per_app_mode"
         private const val KEY_PER_APP_PACKAGES = "per_app_packages"
+        private const val KEY_THEME_MODE = "theme_mode"
+        private const val KEY_DYNAMIC_COLOR = "dynamic_color"
     }
 }

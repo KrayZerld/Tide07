@@ -15,10 +15,21 @@ internal class VpnNotificationTracker {
     private var profileLabel: String? = null
     private var primaryGroupName: String? = null
     private var selectedNode: String? = null
+    private var version = 0L
+
+    @Synchronized fun groupVersion(): Long = version
+
+    fun applySelectionCommand(command: JSONObject): VpnNotificationContent? {
+        if (command.optString("cmd") != "selectProxyNode") return null
+        val group = command.opt("group") as? String ?: return null
+        val node = command.opt("node") as? String ?: return null
+        return applySelectProxy(group, node)
+    }
 
     @Synchronized
     fun prepareForStart(snapshot: JSONObject? = null): VpnNotificationContent {
         if (snapshot != null) applyStateJson(snapshot)
+        version++
         phase = "Starting"
         selectedNode = null
         primaryGroupName = null
@@ -51,6 +62,7 @@ internal class VpnNotificationTracker {
         val activeId = json.optString("activeProfileId").takeIf { it.isNotBlank() && it != "null" }
         val nextProfileKey = if (poolMode) "pool" else activeId
         if (nextProfileKey != profileKey) {
+            version++
             profileKey = nextProfileKey
             selectedNode = null
             primaryGroupName = null
@@ -67,7 +79,8 @@ internal class VpnNotificationTracker {
     }
 
     @Synchronized
-    fun applyProxyGroupsReply(reply: JSONObject): VpnNotificationContent? {
+    fun applyProxyGroupsReply(reply: JSONObject, expectedVersion: Long = groupVersion()): VpnNotificationContent? {
+        if (expectedVersion != version) return null
         if (!reply.optBoolean("ok", false)) return null
         val data = reply.optJSONObject("data") ?: return null
         val primary = data.optString("primaryGroupName").takeIf { it.isNotBlank() && it != "null" }
@@ -99,6 +112,7 @@ internal class VpnNotificationTracker {
         val primary = primaryGroupName
         if (primary != null && group.isNotBlank() && group != primary) return null
         if (primary == null && group.isNotBlank()) primaryGroupName = group
+        version++
         if (selectedNode == proxy) return null
         selectedNode = proxy
         return renderLocked()

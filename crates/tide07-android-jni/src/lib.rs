@@ -290,10 +290,16 @@ mod android_jni {
         sdk_int: jint,
     ) -> jstring {
         let out = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
-            let _op = Operation::start()?;
             let phase = engine().phase;
             // A lost live session may reconnect only to retry explicit cleanup.
             let reconnect = phase == CorePhase::Faulted && super::rpc_client().is_err();
+            // Recovery belongs to the stop path and may overlap a cancelled download.
+            let _op = if reconnect {
+                (None, Operation::stop_write())
+            } else {
+                let (mutation, writer) = Operation::start()?;
+                (Some(mutation), writer)
+            };
             if !reconnect && !matches!(phase, CorePhase::Uninitialized | CorePhase::CoreReady) {
                 return Err("stop engine first".into());
             }
@@ -488,9 +494,7 @@ mod android_jni {
         _class: JClass,
     ) -> jstring {
         let out = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
-            let Ok(_op) = Operation::engine_write() else {
-                return json!({"ok":false,"code":"CONFLICT","error":"engine operation in progress, retry stop"}).to_string();
-            };
+            let _op = Operation::stop_write();
             engine().transition(CorePhase::Stopping);
             let report = super::stop_report(
                 |method| call_rpc(method, json!({})),

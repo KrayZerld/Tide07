@@ -8,11 +8,61 @@ import com.kray7erld.tide07.vpn.TunPlan
 import com.kray7erld.tide07.vpn.atomicWrite
 import com.kray7erld.tide07.vpn.sha256
 import com.kray7erld.tide07.vpn.stopWithRecovery
+import com.kray7erld.tide07.vpn.StopGate
+import com.kray7erld.tide07.ui.state.RefreshCounts
+import com.kray7erld.tide07.ui.state.RefreshResult
+import com.kray7erld.tide07.ui.state.refreshBatch
+import kotlinx.coroutines.runBlocking
+import kotlinx.coroutines.launch
+import kotlinx.coroutines.awaitCancellation
+import kotlinx.coroutines.cancelAndJoin
+import kotlinx.coroutines.yield
 import java.nio.file.Files
 import org.junit.Assert.*
 import org.junit.Test
 
 class ControlTest {
+    @Test fun overlappingStopsInvalidateQueuedWritesAndReleaseOnce() {
+        val events = mutableListOf<Boolean>()
+        val gate = StopGate { stopping, _ -> events.add(stopping) }
+        val old = gate.ticket()
+        gate.request()
+        assertThrows(IllegalStateException::class.java) {
+            gate.stopping { error("failed cleanup") }
+        }
+        assertNull(gate.ticket())
+        gate.complete()
+        assertNotEquals(old, gate.ticket())
+        assertEquals(listOf(true, false), events)
+    }
+
+    @Test fun batchCountsBusySkippedAndFailedIndependently() = runBlocking {
+        val pauses = mutableListOf<Long>()
+        val counts = refreshBatch(listOf("retry", "busy", "skip", "fail"), { pauses.add(it) }) {
+            when (it) {
+                "retry" -> if (pauses.isEmpty()) RefreshResult.CONFLICT else RefreshResult.SUCCESS
+                "busy" -> RefreshResult.CONFLICT
+                "skip" -> RefreshResult.SKIPPED
+                else -> RefreshResult.FAILED
+            }
+        }
+        assertEquals(RefreshCounts(1, 2, 1), counts)
+        assertEquals(listOf(100L, 100L, 200L, 400L), pauses)
+    }
+
+    @Test fun cancellationDuringBackoffEndsBatch() = runBlocking {
+        val calls = mutableListOf<String>()
+        val batch = launch {
+            refreshBatch(listOf("one", "two"), { awaitCancellation() }) {
+                calls.add(it)
+                RefreshResult.CONFLICT
+            }
+        }
+        yield()
+        batch.cancelAndJoin()
+        assertEquals(listOf("one"), calls)
+    }
+
     @Test fun stopRecoversLostSessionAndBacksOff() {
         val trace = mutableListOf<String>()
         val replies = ArrayDeque(listOf("lost", "busy", "busy", "ok"))

@@ -9,6 +9,29 @@ import org.junit.Assert.assertTrue
 import org.junit.Test
 
 class TideModelsTest {
+    @Test fun nullFieldsDoNotMaskFallbacksOrBecomeLabels() {
+        val ip = TideParsers.parseExitIp(JSONObject(
+            """{"info":{"asnOrg":null,"org":"null","isp":"Example","country":null,"countryCode":"JP","location":null,"city":"Tokyo","region":null,"latencyMs":null}}"""
+        ))
+        assertEquals("Example", ip.org)
+        assertEquals("JP · Tokyo", ip.location)
+        assertEquals(null, ip.latencyMs)
+        val item = TideParsers.parseConnectionsPage(JSONObject(
+            """{"items":[{"metadata":{"host":null,"destinationIP":"::1","destinationPort":443,"processPath":null,"process":"app"},"chains":[null,"node","null"],"upload":4294967296}]}"""
+        ), "").items.single()
+        assertEquals("::1", item.host)
+        assertEquals("443", item.destinationPort)
+        assertEquals("app", item.processPath)
+        assertEquals(listOf("node"), item.chains)
+        assertEquals(4294967296L, item.upload)
+        val groups = TideParsers.proxyGroupsResult(JSONObject(
+            """{"primaryGroupName":null,"groups":[{"name":null},{"name":"Main","now":null,"all":[null,"HK"]}]}"""
+        ))
+        assertEquals(null, groups.primaryGroupName)
+        assertEquals("", groups.groups.single().now)
+        assertEquals(listOf("HK"), groups.groups.single().all)
+    }
+
     @Test
     fun exitPathFlagsAreIndependent() {
         val reply = JSONObject().put("info", JSONObject().put("ip", "2001:db8::1"))

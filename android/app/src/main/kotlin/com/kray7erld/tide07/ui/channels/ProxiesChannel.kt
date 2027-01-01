@@ -1,5 +1,6 @@
 package com.kray7erld.tide07.ui.channels
 
+import androidx.activity.compose.BackHandler
 import androidx.compose.animation.AnimatedVisibility
 import androidx.compose.animation.animateColorAsState
 import androidx.compose.animation.core.tween
@@ -70,14 +71,15 @@ import androidx.compose.ui.unit.dp
 import androidx.lifecycle.compose.collectAsStateWithLifecycle
 import com.kray7erld.tide07.ui.components.M3FilterChip
 import com.kray7erld.tide07.ui.components.M3SearchField
+import com.kray7erld.tide07.ui.components.TidePullRefreshBox
 import com.kray7erld.tide07.ui.shell.FloatingNavClearance
 import com.kray7erld.tide07.ui.state.TideViewModel
-import com.kray7erld.tide07.ui.theme.TideColors
 import com.kray7erld.tide07.ui.theme.TideEmptyState
 import com.kray7erld.tide07.ui.theme.TideMotion
 import com.kray7erld.tide07.ui.theme.TideRadii
 import com.kray7erld.tide07.ui.theme.TideSignalDot
 import com.kray7erld.tide07.ui.theme.TideText
+import com.kray7erld.tide07.ui.theme.TideTheme
 
 private val PREFERRED_COUNTRY_ORDER = listOf(
     "HK", "TW", "JP", "SG", "US", "UK", "KR", "DE", "FR", "NL", "CA", "AU", "MO",
@@ -119,6 +121,7 @@ private fun shortProtocolLabel(rawType: String?): String {
 @Composable
 fun ProxiesChannel(
     viewModel: TideViewModel,
+    active: Boolean = true,
     onScrollStateChanged: (Boolean) -> Unit = {},
 ) {
     val cs = MaterialTheme.colorScheme
@@ -128,7 +131,9 @@ fun ProxiesChannel(
     val liveGroups by viewModel.proxyGroups.collectAsStateWithLifecycle()
     val cached by viewModel.lastKnownGroups.collectAsStateWithLifecycle()
     val primary by viewModel.primaryGroupName.collectAsStateWithLifecycle()
+    val cachedPrimary by viewModel.lastKnownPrimaryGroupName.collectAsStateWithLifecycle()
     val groups = liveGroups.ifEmpty { cached }
+    val effectivePrimary = if (liveGroups.isNotEmpty()) primary else (primary ?: cachedPrimary)
     val delayState by viewModel.delayState.collectAsStateWithLifecycle()
     val favorites by viewModel.favoriteNodes.collectAsStateWithLifecycle()
 
@@ -140,6 +145,15 @@ fun ProxiesChannel(
     var sortByDelay by rememberSaveable { mutableStateOf(false) }
     var showGroupSheet by remember { mutableStateOf(false) }
 
+    BackHandler(enabled = active && (searchExpanded || searchQuery.isNotEmpty())) {
+        searchQuery = ""
+        searchExpanded = false
+    }
+
+    val activeProfileName = remember(snapshot.profiles, snapshot.activeProfileId) {
+        snapshot.profiles.firstOrNull { it.id == snapshot.activeProfileId }?.name.orEmpty()
+    }
+
     val gridState = rememberLazyGridState()
     val isScrolled by remember {
         derivedStateOf { gridState.firstVisibleItemIndex > 0 || gridState.firstVisibleItemScrollOffset > 0 }
@@ -147,8 +161,8 @@ fun ProxiesChannel(
 
     val groupNameSet = remember(groups) { groups.map { it.name }.toSet() }
 
-    val activeGroup = remember(groups, selectedGroupName, primary) {
-        groups.firstOrNull { it.name == selectedGroupName } ?: groups.firstOrNull { it.name == primary } ?: groups.firstOrNull()
+    val activeGroup = remember(groups, selectedGroupName, effectivePrimary) {
+        groups.firstOrNull { it.name == selectedGroupName } ?: groups.firstOrNull { it.name == effectivePrimary } ?: groups.firstOrNull()
     }
 
     val availableCountries = remember(activeGroup, groupNameSet) {
@@ -331,7 +345,7 @@ fun ProxiesChannel(
                     Icon(
                         imageVector = if (delayState.running) Icons.Outlined.Stop else Icons.Outlined.Speed,
                         contentDescription = if (delayState.running) "停止测速" else "批量测速",
-                        tint = if (delayState.running) TideColors.Danger else cs.onSurfaceVariant,
+                        tint = if (delayState.running) cs.error else cs.onSurfaceVariant,
                         modifier = Modifier.size(21.dp),
                     )
                 }
@@ -390,121 +404,159 @@ fun ProxiesChannel(
         }
 
         if (delayState.running) {
-            Text("测速中  ${delayState.completed} / ${delayState.total}", style = TideText.Caption, color = cs.primary)
-            LinearProgressIndicator(
-                progress = { delayState.completed.toFloat() / delayState.total.coerceAtLeast(1) },
+            Column(
                 modifier = Modifier
                     .fillMaxWidth()
-                    .height(2.dp),
-                color = cs.primary,
-                trackColor = cs.surfaceContainerHigh,
-            )
+                    .padding(horizontal = 16.dp, vertical = 4.dp),
+                verticalArrangement = Arrangement.spacedBy(4.dp),
+            ) {
+                Row(
+                    modifier = Modifier.fillMaxWidth(),
+                    horizontalArrangement = Arrangement.SpaceBetween,
+                    verticalAlignment = Alignment.CenterVertically,
+                ) {
+                    Text("测速中", style = TideText.LabelMedium, color = cs.primary)
+                    Text(
+                        "${delayState.completed} / ${delayState.total}",
+                        style = TideText.MonoCaption,
+                        color = cs.primary,
+                    )
+                }
+                LinearProgressIndicator(
+                    progress = { delayState.completed.toFloat() / delayState.total.coerceAtLeast(1) },
+                    modifier = Modifier
+                        .fillMaxWidth()
+                        .height(2.dp)
+                        .clip(TideRadii.Pill),
+                    color = cs.primary,
+                    trackColor = cs.surfaceContainerHigh,
+                )
+            }
         } else {
             Spacer(Modifier.height(4.dp))
         }
 
-        // Body: 2-Column Borderless Tonal Node Cards
-        if (!snapshot.phase.isLive && groups.isNotEmpty()) {
-            Text("未连接 · 选择节点或测速将启动待机", style = TideText.Caption, color = cs.onSurfaceVariant)
-        }
-        if (!snapshot.phase.isLive && groups.isEmpty()) {
-            Box(
-                modifier = Modifier
-                    .fillMaxSize()
-                    .windowInsetsPadding(WindowInsets.navigationBars)
-                    .padding(horizontal = 24.dp)
-                    .padding(bottom = FloatingNavClearance),
-                contentAlignment = Alignment.Center,
-            ) {
-                Column(
-                    horizontalAlignment = Alignment.CenterHorizontally,
-                    verticalArrangement = Arrangement.spacedBy(12.dp),
-                ) {
-                    TideEmptyState(
-                        title = "策略组未加载",
-                        subtitle = if (snapshot.profiles.isEmpty()) {
-                            "请先导入订阅"
-                        } else {
-                            "进入待机模式即可离线浏览并测速"
-                        },
+        // Body: 2-Column Borderless Tonal Node Cards (with unified physical pull-to-refresh for delay test)
+        TidePullRefreshBox(
+            onRefresh = {
+                if (snapshot.profiles.isNotEmpty() && !delayState.running) {
+                    viewModel.startDelayTest(activeGroup?.name)
+                }
+            },
+            enabled = snapshot.profiles.isNotEmpty() && !delayState.running,
+            modifier = Modifier
+                .weight(1f)
+                .fillMaxWidth(),
+        ) {
+            Column(modifier = Modifier.fillMaxSize()) {
+                if (!snapshot.phase.isLive && groups.isNotEmpty()) {
+                    Text(
+                        text = "未连接 · 选择节点或测速将启动待机",
+                        style = TideText.LabelMedium,
+                        color = cs.onSurfaceVariant,
+                        modifier = Modifier.padding(horizontal = 16.dp, vertical = 4.dp),
                     )
-                    if (snapshot.profiles.isNotEmpty()) {
-                        FilledTonalButton(
-                            onClick = { viewModel.startStandby() },
-                            enabled = !tunnelBusy && !snapshot.phase.isBusy,
-                            shape = TideRadii.Pill,
-                            colors = ButtonDefaults.filledTonalButtonColors(
-                                containerColor = cs.primaryContainer,
-                                contentColor = cs.onPrimaryContainer,
-                            ),
+                }
+                if (!snapshot.phase.isLive && groups.isEmpty()) {
+                    Box(
+                        modifier = Modifier
+                            .fillMaxSize()
+                            .windowInsetsPadding(WindowInsets.navigationBars)
+                            .padding(horizontal = 24.dp)
+                            .padding(bottom = FloatingNavClearance),
+                        contentAlignment = Alignment.Center,
+                    ) {
+                        Column(
+                            horizontalAlignment = Alignment.CenterHorizontally,
+                            verticalArrangement = Arrangement.spacedBy(12.dp),
                         ) {
-                            Text(
-                                text = "加载节点",
-                                style = TideText.LabelMedium.copy(color = cs.onPrimaryContainer),
+                            TideEmptyState(
+                                title = "策略组未加载",
+                                subtitle = if (snapshot.profiles.isEmpty()) {
+                                    "请先导入订阅"
+                                } else {
+                                    "进入待机模式即可离线浏览并测速"
+                                },
+                            )
+                            if (snapshot.profiles.isNotEmpty()) {
+                                FilledTonalButton(
+                                    onClick = { viewModel.startStandby() },
+                                    enabled = !tunnelBusy && !snapshot.phase.isBusy,
+                                    shape = TideRadii.Pill,
+                                    colors = ButtonDefaults.filledTonalButtonColors(
+                                        containerColor = cs.primaryContainer,
+                                        contentColor = cs.onPrimaryContainer,
+                                    ),
+                                ) {
+                                    Text(
+                                        text = "加载节点",
+                                        style = TideText.LabelMedium.copy(color = cs.onPrimaryContainer),
+                                    )
+                                }
+                            }
+                        }
+                    }
+                } else if (filteredMembers.isEmpty()) {
+                    Box(
+                        modifier = Modifier
+                            .fillMaxSize()
+                            .windowInsetsPadding(WindowInsets.navigationBars)
+                            .padding(bottom = FloatingNavClearance),
+                        contentAlignment = Alignment.Center,
+                    ) {
+                        TideEmptyState(
+                            title = "没有匹配节点",
+                            subtitle = "尝试切换地区或清空筛选",
+                        )
+                    }
+                } else {
+                    LazyVerticalGrid(
+                        columns = GridCells.Fixed(2),
+                        state = gridState,
+                        modifier = Modifier
+                            .fillMaxSize()
+                            .windowInsetsPadding(WindowInsets.navigationBars),
+                        contentPadding = PaddingValues(
+                            start = 16.dp,
+                            end = 16.dp,
+                            top = 6.dp,
+                            bottom = FloatingNavClearance + 16.dp,
+                        ),
+                        horizontalArrangement = Arrangement.spacedBy(10.dp),
+                        verticalArrangement = Arrangement.spacedBy(10.dp),
+                    ) {
+                        items(filteredMembers, key = { "${activeGroup?.name}:$it" }) { node ->
+                            val isSelected = activeGroup?.now == node
+                            val isSubGroup = groupNameSet.contains(node)
+                            val isBuiltinDirect = node.equals("DIRECT", ignoreCase = true)
+                            val delayMs = delayState.currentDelay(node)
+                            val rawType = activeGroup?.nodeTypes?.get(node)
+                            val isFav = !isSubGroup && !isBuiltinDirect && favorites.contains(node)
+
+                            NodeGridCard(
+                                name = node,
+                                rawType = rawType,
+                                isSubGroup = isSubGroup,
+                                isBuiltinDirect = isBuiltinDirect,
+                                fallbackSubSource = activeProfileName,
+                                delayMs = delayMs,
+                                progress = when {
+                                    isSubGroup || isBuiltinDirect || node == "REJECT" || delayMs != null -> null
+                                    node in delayState.activeNodes -> "测速中…"
+                                    else -> delayState.historyLabel(node) ?: "排队中".takeIf {
+                                        delayState.running && (delayState.group == null || delayState.group == activeGroup?.name)
+                                    }
+                                },
+                                selected = isSelected,
+                                favorite = isFav,
+                                onSelect = {
+                                    haptic.performHapticFeedback(HapticFeedbackType.TextHandleMove)
+                                    activeGroup?.let { viewModel.selectProxyNode(it.name, node) }
+                                },
+                                onToggleFavorite = { viewModel.toggleFavoriteNode(node) },
                             )
                         }
                     }
-                }
-            }
-        } else if (filteredMembers.isEmpty()) {
-            Box(
-                modifier = Modifier
-                    .fillMaxSize()
-                    .windowInsetsPadding(WindowInsets.navigationBars)
-                    .padding(bottom = FloatingNavClearance),
-                contentAlignment = Alignment.Center,
-            ) {
-                TideEmptyState(
-                    title = "没有匹配节点",
-                    subtitle = "尝试切换地区或清空筛选",
-                )
-            }
-        } else {
-            LazyVerticalGrid(
-                columns = GridCells.Fixed(2),
-                state = gridState,
-                modifier = Modifier
-                    .fillMaxSize()
-                    .windowInsetsPadding(WindowInsets.navigationBars),
-                contentPadding = PaddingValues(
-                    start = 16.dp,
-                    end = 16.dp,
-                    top = 6.dp,
-                    bottom = FloatingNavClearance + 16.dp,
-                ),
-                horizontalArrangement = Arrangement.spacedBy(10.dp),
-                verticalArrangement = Arrangement.spacedBy(10.dp),
-            ) {
-                items(filteredMembers, key = { "${activeGroup?.name}:$it" }) { node ->
-                    val isSelected = activeGroup?.now == node
-                    val isSubGroup = groupNameSet.contains(node)
-                    val isBuiltinDirect = node.equals("DIRECT", ignoreCase = true)
-                    val delayMs = delayState.currentDelay(node)
-                    val rawType = activeGroup?.nodeTypes?.get(node)
-                    val isFav = !isSubGroup && !isBuiltinDirect && favorites.contains(node)
-
-                    NodeGridCard(
-                        name = node,
-                        rawType = rawType,
-                        isSubGroup = isSubGroup,
-                        isBuiltinDirect = isBuiltinDirect,
-                        showSubSource = snapshot.poolMode,
-                        delayMs = delayMs,
-                        progress = when {
-                            isSubGroup || isBuiltinDirect || node == "REJECT" || delayMs != null -> null
-                            node in delayState.activeNodes -> "测速中…"
-                            else -> delayState.historyLabel(node) ?: "排队中".takeIf {
-                                delayState.running && (delayState.group == null || delayState.group == activeGroup?.name)
-                            }
-                        },
-                        selected = isSelected,
-                        favorite = isFav,
-                        onSelect = {
-                            haptic.performHapticFeedback(HapticFeedbackType.TextHandleMove)
-                            activeGroup?.let { viewModel.selectProxyNode(it.name, node) }
-                        },
-                        onToggleFavorite = { viewModel.toggleFavoriteNode(node) },
-                    )
                 }
             }
         }
@@ -610,7 +662,7 @@ private fun NodeGridCard(
     rawType: String?,
     isSubGroup: Boolean,
     isBuiltinDirect: Boolean,
-    showSubSource: Boolean,
+    fallbackSubSource: String,
     delayMs: Int?,
     progress: String?,
     selected: Boolean,
@@ -622,10 +674,12 @@ private fun NodeGridCard(
     val parsed = remember(name, isSubGroup) {
         if (isSubGroup) null else parseNormalizedNode(name)
     }
+    val isBuiltin = isBuiltinDirect || name.equals("REJECT", ignoreCase = true)
     val displayTitle = if (parsed != null) "${parsed.country} ${parsed.seq}" else name
     val protoLabel = if (isSubGroup) "GROUP" else shortProtocolLabel(rawType)
-    val subtitle = if (showSubSource && parsed != null && parsed.subName.isNotBlank()) {
-        "$protoLabel · ${parsed.subName}"
+    val subSource = parsed?.subName?.ifBlank { null } ?: fallbackSubSource.ifBlank { null }
+    val subtitle = if (!isSubGroup && !isBuiltin && subSource != null) {
+        "$protoLabel · $subSource"
     } else {
         protoLabel
     }
@@ -714,6 +768,7 @@ private fun NodeLatencyPill(
     progress: String?,
 ) {
     val cs = MaterialTheme.colorScheme
+    val semantic = TideTheme.semantic
     val (fg, bg, text) = if (progress != null) {
         Triple(cs.onSurfaceVariant, cs.surfaceContainerHigh, progress)
     } else if (activeNode) {
@@ -726,10 +781,10 @@ private fun NodeLatencyPill(
     } else {
         when {
             delayMs == null -> Triple(cs.onSurfaceVariant, cs.surfaceContainerHigh, "—")
-            delayMs <= 0 -> Triple(TideColors.Danger, TideColors.DangerContainer, "超时")
-            delayMs < 80 -> Triple(TideColors.Success, TideColors.SuccessContainer, "${delayMs} ms")
-            delayMs <= 200 -> Triple(TideColors.Warning, TideColors.WarningContainer, "${delayMs} ms")
-            else -> Triple(TideColors.Danger, TideColors.DangerContainer, "${delayMs} ms")
+            delayMs <= 0 -> Triple(cs.error, cs.errorContainer, "超时")
+            delayMs < 80 -> Triple(semantic.success, semantic.successContainer, "${delayMs} ms")
+            delayMs <= 200 -> Triple(semantic.warning, semantic.warningContainer, "${delayMs} ms")
+            else -> Triple(cs.error, cs.errorContainer, "${delayMs} ms")
         }
     }
 
@@ -740,7 +795,7 @@ private fun NodeLatencyPill(
     ) {
         Text(
             text = text,
-            style = TideText.Caption.copy(
+            style = TideText.MonoCaption.copy(
                 color = fg,
                 fontWeight = if (activeNode) FontWeight.SemiBold else FontWeight.Medium,
             ),

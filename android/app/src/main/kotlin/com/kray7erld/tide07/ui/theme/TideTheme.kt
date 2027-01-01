@@ -1,13 +1,23 @@
 package com.kray7erld.tide07.ui.theme
 
+import android.os.Build
 import androidx.compose.animation.core.CubicBezierEasing
+import androidx.compose.foundation.BorderStroke
+import androidx.compose.foundation.isSystemInDarkTheme
 import androidx.compose.foundation.shape.CircleShape
 import androidx.compose.foundation.shape.RoundedCornerShape
 import androidx.compose.material3.MaterialTheme
 import androidx.compose.material3.Shapes
 import androidx.compose.material3.Typography
 import androidx.compose.material3.darkColorScheme
+import androidx.compose.material3.dynamicDarkColorScheme
+import androidx.compose.material3.dynamicLightColorScheme
+import androidx.compose.material3.lightColorScheme
 import androidx.compose.runtime.Composable
+import androidx.compose.runtime.CompositionLocalProvider
+import androidx.compose.runtime.ReadOnlyComposable
+import androidx.compose.runtime.staticCompositionLocalOf
+import androidx.compose.ui.platform.LocalContext
 import androidx.compose.ui.text.TextStyle
 import androidx.compose.ui.text.font.Font
 import androidx.compose.ui.text.font.FontFamily
@@ -33,17 +43,26 @@ object TideMotion {
     const val TransitionDurationMs = 300
 }
 
-/** Exact M3 shape ladder from Tide07 specification. */
+/** Unified M3 shape ladder. */
 object TideRadii {
-    val Control = RoundedCornerShape(8.dp)      // Filter chips, protocol badges
+    val Control = RoundedCornerShape(8.dp)      // Filter chips, inputs, badges
     val Card = RoundedCornerShape(16.dp)        // Standard cards & 56dp FAB
-    val Fab = RoundedCornerShape(16.dp)
+    val Fab = Card
     val Modal = RoundedCornerShape(24.dp)       // Dialogs
     val SheetTop = RoundedCornerShape(topStart = 24.dp, topEnd = 24.dp)
     val Pill = CircleShape                      // Segmented pill, latency pills, floating nav
 }
 
-private val TideColorScheme = darkColorScheme(
+/** Shared hairline borders for floating surfaces, automatically synced to active colorScheme. */
+object TideBorders {
+    @Composable
+    @ReadOnlyComposable
+    fun float(): BorderStroke = BorderStroke(1.dp, MaterialTheme.colorScheme.outlineVariant.copy(alpha = 0.7f))
+}
+
+val LocalTideSemanticColors = staticCompositionLocalOf { TideColors.DarkSemantic }
+
+private val TideDarkColorScheme = darkColorScheme(
     primary = TideColors.Accent,
     onPrimary = TideColors.AccentInk,
     primaryContainer = TideColors.PrimaryContainer,
@@ -70,11 +89,41 @@ private val TideColorScheme = darkColorScheme(
     error = TideColors.Danger,
     onError = TideColors.Bg,
     errorContainer = TideColors.DangerContainer,
-    onErrorContainer = TideColors.DangerInk,
+    onErrorContainer = TideColors.Danger,
+)
+
+private val TideLightColorScheme = lightColorScheme(
+    primary = TideColors.LightAccent,
+    onPrimary = TideColors.LightAccentInk,
+    primaryContainer = TideColors.LightPrimaryContainer,
+    onPrimaryContainer = TideColors.LightOnPrimaryContainer,
+    secondary = TideColors.LightInkSecondary,
+    onSecondary = TideColors.LightAccentInk,
+    secondaryContainer = TideColors.LightSecondaryContainer,
+    onSecondaryContainer = TideColors.LightOnSecondaryContainer,
+    tertiary = TideColors.LightSuccess,
+    onTertiary = TideColors.LightAccentInk,
+    background = TideColors.LightBg,
+    onBackground = TideColors.LightInk,
+    surface = TideColors.LightBg,
+    onSurface = TideColors.LightInk,
+    surfaceVariant = TideColors.LightSurfaceHigh,
+    onSurfaceVariant = TideColors.LightInkSecondary,
+    surfaceContainerLowest = TideColors.LightSurfaceLowest,
+    surfaceContainerLow = TideColors.LightSurfaceLow,
+    surfaceContainer = TideColors.LightSurface,
+    surfaceContainerHigh = TideColors.LightSurfaceHigh,
+    surfaceContainerHighest = TideColors.LightSurfaceHighest,
+    outline = TideColors.LightOutline,
+    outlineVariant = TideColors.LightRule,
+    error = TideColors.LightDanger,
+    onError = TideColors.LightAccentInk,
+    errorContainer = TideColors.LightDangerContainer,
+    onErrorContainer = TideColors.LightOnDangerContainer,
 )
 
 private val TideShapes = Shapes(
-    extraSmall = RoundedCornerShape(6.dp),
+    extraSmall = TideRadii.Control,
     small = TideRadii.Control,
     medium = TideRadii.Card,
     large = TideRadii.Card,
@@ -82,13 +131,13 @@ private val TideShapes = Shapes(
 )
 
 object TideText {
+    // Sans-serif scale — Chinese & general UI copy (color inherits LocalContentColor unless overridden)
     val HeadlineSmall = TextStyle(
         fontFamily = TideSansFamily,
         fontWeight = FontWeight.SemiBold,
         fontSize = 24.sp,
         lineHeight = 32.sp,
         letterSpacing = (-0.02).em,
-        color = TideColors.Ink,
     )
     val TitleMedium = TextStyle(
         fontFamily = TideSansFamily,
@@ -96,7 +145,6 @@ object TideText {
         fontSize = 16.sp,
         lineHeight = 22.sp,
         letterSpacing = 0.sp,
-        color = TideColors.Ink,
     )
     val BodyMedium = TextStyle(
         fontFamily = TideSansFamily,
@@ -104,7 +152,6 @@ object TideText {
         fontSize = 14.sp,
         lineHeight = 20.sp,
         letterSpacing = 0.sp,
-        color = TideColors.Ink,
     )
     val LabelMedium = TextStyle(
         fontFamily = TideSansFamily,
@@ -112,7 +159,31 @@ object TideText {
         fontSize = 12.sp,
         lineHeight = 16.sp,
         letterSpacing = 0.02.em,
-        color = TideColors.InkSecondary,
+    )
+    val NavLabel = TextStyle(
+        fontFamily = TideSansFamily,
+        fontWeight = FontWeight.Medium,
+        fontSize = 11.sp,
+        lineHeight = 14.sp,
+        letterSpacing = 0.02.em,
+    )
+
+    // Monospace scale (JetBrains Mono + tnum) — IPs, hosts, latencies, rates, counts, technical labels
+    val IpHero = TextStyle(
+        fontFamily = TideMonoFamily,
+        fontWeight = FontWeight.SemiBold,
+        fontSize = 36.sp,
+        lineHeight = 42.sp,
+        letterSpacing = (-0.02).em,
+        fontFeatureSettings = "tnum",
+    )
+    val IpHeroCompact = TextStyle(
+        fontFamily = TideMonoFamily,
+        fontWeight = FontWeight.SemiBold,
+        fontSize = 17.sp,
+        lineHeight = 20.sp,
+        letterSpacing = (-0.01).em,
+        fontFeatureSettings = "tnum",
     )
     val MonoMetric = TextStyle(
         fontFamily = TideMonoFamily,
@@ -121,76 +192,21 @@ object TideText {
         lineHeight = 18.sp,
         letterSpacing = 0.sp,
         fontFeatureSettings = "tnum",
-        color = TideColors.Ink,
     )
-
-    // Semantic aliases preserved for unmigrated channels & shell helpers
-    val Masthead = HeadlineSmall
-    val PageTitle = HeadlineSmall
-    val Title = TitleMedium
-    val Body = BodyMedium
-    val BodyMuted = BodyMedium.copy(
-        fontSize = 12.5.sp,
-        lineHeight = 18.sp,
-        color = TideColors.InkSecondary,
+    val MonoCaption = TextStyle(
+        fontFamily = TideMonoFamily,
+        fontWeight = FontWeight.Normal,
+        fontSize = 11.sp,
+        lineHeight = 16.sp,
+        fontFeatureSettings = "tnum",
     )
-    val SectionLabel = LabelMedium
-    val EditorialAction = LabelMedium
-    val NavLabel = LabelMedium.copy(fontSize = 11.sp, lineHeight = 14.sp)
     val Eyebrow = TextStyle(
         fontFamily = TideMonoFamily,
         fontWeight = FontWeight.Medium,
-        fontSize = 10.5.sp,
+        fontSize = 11.sp,
         lineHeight = 14.sp,
         letterSpacing = 0.08.em,
         fontFeatureSettings = "tnum",
-        color = TideColors.InkSecondary,
-    )
-    val IpDisplay = TextStyle(
-        fontFamily = TideMonoFamily,
-        fontWeight = FontWeight.SemiBold,
-        fontSize = 22.sp,
-        lineHeight = 28.sp,
-        letterSpacing = (-0.02).em,
-        fontFeatureSettings = "tnum",
-        color = TideColors.Ink,
-    )
-    val IpDisplayCompact = TextStyle(
-        fontFamily = TideMonoFamily,
-        fontWeight = FontWeight.SemiBold,
-        fontSize = 17.sp,
-        lineHeight = 22.sp,
-        letterSpacing = (-0.01).em,
-        fontFeatureSettings = "tnum",
-        color = TideColors.Ink,
-    )
-    val SpecKey = Eyebrow
-    val SpecValue = MonoMetric.copy(color = TideColors.InkSecondary)
-    val NodeCountry = TextStyle(
-        fontFamily = TideMonoFamily,
-        fontWeight = FontWeight.SemiBold,
-        fontSize = 15.sp,
-        lineHeight = 18.sp,
-        letterSpacing = 0.04.em,
-        fontFeatureSettings = "tnum",
-        color = TideColors.Ink,
-    )
-    val NodeSeq = TextStyle(
-        fontFamily = TideMonoFamily,
-        fontWeight = FontWeight.Normal,
-        fontSize = 13.sp,
-        lineHeight = 18.sp,
-        fontFeatureSettings = "tnum",
-        color = TideColors.InkSecondary,
-    )
-    val Mono = MonoMetric.copy(fontWeight = FontWeight.Normal)
-    val Caption = TextStyle(
-        fontFamily = TideMonoFamily,
-        fontWeight = FontWeight.Normal,
-        fontSize = 11.5.sp,
-        lineHeight = 16.sp,
-        fontFeatureSettings = "tnum",
-        color = TideColors.InkSecondary,
     )
 }
 
@@ -198,18 +214,41 @@ private val TideTypography = Typography(
     headlineSmall = TideText.HeadlineSmall,
     titleMedium = TideText.TitleMedium,
     bodyMedium = TideText.BodyMedium,
-    bodySmall = TideText.BodyMuted,
+    bodySmall = TideText.LabelMedium,
     labelLarge = TideText.LabelMedium,
     labelMedium = TideText.LabelMedium,
-    labelSmall = TideText.Caption,
+    labelSmall = TideText.MonoCaption,
 )
 
+object TideTheme {
+    val semantic: TideSemanticColors
+        @Composable
+        @ReadOnlyComposable
+        get() = LocalTideSemanticColors.current
+}
+
 @Composable
-fun TideTheme(content: @Composable () -> Unit) {
-    MaterialTheme(
-        colorScheme = TideColorScheme,
-        shapes = TideShapes,
-        typography = TideTypography,
-        content = content,
-    )
+fun TideTheme(
+    darkTheme: Boolean = isSystemInDarkTheme(),
+    dynamicColor: Boolean = false,
+    content: @Composable () -> Unit,
+) {
+    val colorScheme = when {
+        dynamicColor && Build.VERSION.SDK_INT >= Build.VERSION_CODES.S -> {
+            val context = LocalContext.current
+            if (darkTheme) dynamicDarkColorScheme(context) else dynamicLightColorScheme(context)
+        }
+        darkTheme -> TideDarkColorScheme
+        else -> TideLightColorScheme
+    }
+    val semantic = if (darkTheme) TideColors.DarkSemantic else TideColors.LightSemantic
+
+    CompositionLocalProvider(LocalTideSemanticColors provides semantic) {
+        MaterialTheme(
+            colorScheme = colorScheme,
+            shapes = TideShapes,
+            typography = TideTypography,
+            content = content,
+        )
+    }
 }

@@ -4094,7 +4094,7 @@ dependencies = [
 
 [[package]]
 name = "tide07"
-version = "0.5.3"
+version = "0.6.0"
 dependencies = [
  "futures-util",
  "hmac",
@@ -4121,7 +4121,7 @@ dependencies = [
 
 [[package]]
 name = "tide07-android-jni"
-version = "0.1.0"
+version = "0.6.0"
 dependencies = [
  "jni",
  "serde",
@@ -4134,7 +4134,7 @@ dependencies = [
 
 [[package]]
 name = "tide07-core"
-version = "0.5.3"
+version = "0.6.0"
 dependencies = [
  "futures-util",
  "hmac",

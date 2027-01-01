@@ -37,6 +37,7 @@ import androidx.compose.material3.DropdownMenuItem
 import androidx.compose.material3.FilledTonalButton
 import androidx.compose.material3.Icon
 import androidx.compose.material3.IconButton
+import androidx.compose.material3.LinearProgressIndicator
 import androidx.compose.material3.MaterialTheme
 import androidx.compose.material3.Surface
 import androidx.compose.material3.Text
@@ -59,16 +60,17 @@ import androidx.compose.ui.window.Dialog
 import androidx.lifecycle.compose.collectAsStateWithLifecycle
 import com.kray7erld.tide07.ui.components.M3FilterChip
 import com.kray7erld.tide07.ui.components.M3SearchField
+import com.kray7erld.tide07.ui.components.TidePullRefreshBox
 import com.kray7erld.tide07.ui.model.ProfileSummary
 import com.kray7erld.tide07.ui.model.SubscriptionUserInfo
 import com.kray7erld.tide07.ui.model.TideFormat
 import com.kray7erld.tide07.ui.shell.FloatingNavClearance
 import com.kray7erld.tide07.ui.state.TideViewModel
-import com.kray7erld.tide07.ui.theme.TideColors
 import com.kray7erld.tide07.ui.theme.TideEmptyState
 import com.kray7erld.tide07.ui.theme.TideRadii
 import com.kray7erld.tide07.ui.theme.TideSignalDot
 import com.kray7erld.tide07.ui.theme.TideText
+import com.kray7erld.tide07.ui.theme.TideTheme
 import kotlin.math.ceil
 
 @Composable
@@ -81,6 +83,7 @@ fun ProfilesChannel(
     val snapshot by viewModel.snapshot.collectAsStateWithLifecycle()
     val importing by viewModel.importingProfile.collectAsStateWithLifecycle()
     val profileActions by viewModel.profileActions.collectAsStateWithLifecycle()
+    val queuedRefreshes by viewModel.queuedProfileRefreshes.collectAsStateWithLifecycle()
     val context = LocalContext.current
 
     var showImportDialog by remember { mutableStateOf(false) }
@@ -203,38 +206,48 @@ fun ProfilesChannel(
                 }
             }
         } else {
-            LazyColumn(
-                state = listState,
+            TidePullRefreshBox(
+                onRefresh = { viewModel.refreshAllSubscriptions() },
+                enabled = snapshot.profiles.any { it.hasUrl },
                 modifier = Modifier
-                    .fillMaxSize()
-                    .windowInsetsPadding(WindowInsets.navigationBars),
-                contentPadding = PaddingValues(
-                    start = 16.dp,
-                    end = 16.dp,
-                    top = 8.dp,
-                    bottom = FloatingNavClearance + 16.dp,
-                ),
-                verticalArrangement = Arrangement.spacedBy(12.dp),
+                    .weight(1f)
+                    .fillMaxWidth(),
             ) {
-                items(snapshot.profiles, key = { it.id }) { profile ->
-                    val isActive = profile.id == snapshot.activeProfileId
-                    val action = profileActions[profile.id]
-                    ProfileTonalCard(
-                        profile = profile,
-                        isActive = isActive,
-                        poolMode = snapshot.poolMode,
-                        refreshing = action == "refreshSubscription",
-                        busy = action != null,
-                        onTogglePrimary = {
-                            if (snapshot.poolMode) {
-                                viewModel.setProfilePoolEnabled(profile.id, !profile.poolEnabled)
-                            } else if (!isActive) {
-                                viewModel.selectProfile(profile.id)
-                            }
-                        },
-                        onRefresh = { viewModel.refreshSubscription(profile.id) },
-                        onDelete = { pendingDelete = profile },
-                    )
+                LazyColumn(
+                    state = listState,
+                    modifier = Modifier
+                        .fillMaxSize()
+                        .windowInsetsPadding(WindowInsets.navigationBars),
+                    contentPadding = PaddingValues(
+                        start = 16.dp,
+                        end = 16.dp,
+                        top = 8.dp,
+                        bottom = FloatingNavClearance + 16.dp,
+                    ),
+                    verticalArrangement = Arrangement.spacedBy(12.dp),
+                ) {
+                    items(snapshot.profiles, key = { it.id }) { profile ->
+                        val isActive = profile.id == snapshot.activeProfileId
+                        val action = profileActions[profile.id]
+                        val queued = profile.id in queuedRefreshes
+                        ProfileTonalCard(
+                            profile = profile,
+                            isActive = isActive,
+                            poolMode = snapshot.poolMode,
+                            refreshing = action == "refreshSubscription",
+                            queued = queued,
+                            busy = action != null || queued,
+                            onTogglePrimary = {
+                                if (snapshot.poolMode) {
+                                    viewModel.setProfilePoolEnabled(profile.id, !profile.poolEnabled)
+                                } else if (!isActive) {
+                                    viewModel.selectProfile(profile.id)
+                                }
+                            },
+                            onRefresh = { viewModel.refreshSubscription(profile.id) },
+                            onDelete = { pendingDelete = profile },
+                        )
+                    }
                 }
             }
         }
@@ -310,11 +323,11 @@ fun ProfilesChannel(
                             },
                             shape = TideRadii.Pill,
                             colors = ButtonDefaults.filledTonalButtonColors(
-                                containerColor = TideColors.DangerContainer,
-                                contentColor = TideColors.Danger,
+                                containerColor = cs.errorContainer,
+                                contentColor = cs.error,
                             ),
                         ) {
-                            Text(text = "删除", style = TideText.LabelMedium.copy(color = TideColors.Danger))
+                            Text(text = "删除", style = TideText.LabelMedium.copy(color = cs.error))
                         }
                     }
                 }
@@ -329,6 +342,7 @@ private fun ProfileTonalCard(
     isActive: Boolean,
     poolMode: Boolean,
     refreshing: Boolean,
+    queued: Boolean,
     busy: Boolean,
     onTogglePrimary: () -> Unit,
     onRefresh: () -> Unit,
@@ -346,34 +360,54 @@ private fun ProfileTonalCard(
         color = if (highlighted) cs.surfaceContainer else cs.surfaceContainerLow,
         tonalElevation = 0.dp,
     ) {
-        Column(
-            modifier = Modifier
-                .fillMaxWidth()
-                .padding(start = 16.dp, end = 8.dp, top = 12.dp, bottom = 16.dp),
-            verticalArrangement = Arrangement.spacedBy(10.dp),
-        ) {
-            Row(
-                modifier = Modifier.fillMaxWidth(),
-                verticalAlignment = Alignment.CenterVertically,
-                horizontalArrangement = Arrangement.SpaceBetween,
+        Column(modifier = Modifier.fillMaxWidth()) {
+            if (refreshing) {
+                LinearProgressIndicator(
+                    modifier = Modifier
+                        .fillMaxWidth()
+                        .height(2.dp),
+                    color = cs.primary,
+                    trackColor = cs.surfaceContainerHigh,
+                )
+            }
+            Column(
+                modifier = Modifier
+                    .fillMaxWidth()
+                    .padding(start = 16.dp, end = 8.dp, top = if (refreshing) 10.dp else 12.dp, bottom = 16.dp),
+                verticalArrangement = Arrangement.spacedBy(10.dp),
             ) {
                 Row(
+                    modifier = Modifier.fillMaxWidth(),
                     verticalAlignment = Alignment.CenterVertically,
-                    horizontalArrangement = Arrangement.spacedBy(10.dp),
-                    modifier = Modifier.weight(1f),
+                    horizontalArrangement = Arrangement.SpaceBetween,
                 ) {
-                    TideSignalDot(
-                        color = if (highlighted) cs.primary else cs.onSurfaceVariant,
-                        size = 7.dp,
-                        hollow = !highlighted,
-                    )
-                    Text(
-                        text = profile.name,
-                        style = TideText.TitleMedium.copy(color = cs.onSurface),
-                        maxLines = 1,
-                        overflow = TextOverflow.Ellipsis,
-                    )
-                }
+                    Row(
+                        verticalAlignment = Alignment.CenterVertically,
+                        horizontalArrangement = Arrangement.spacedBy(10.dp),
+                        modifier = Modifier.weight(1f),
+                    ) {
+                        TideSignalDot(
+                            color = if (highlighted) cs.primary else cs.onSurfaceVariant,
+                            size = 7.dp,
+                            hollow = !highlighted,
+                        )
+                        Text(
+                            text = profile.name,
+                            style = TideText.TitleMedium.copy(color = cs.onSurface),
+                            maxLines = 1,
+                            overflow = TextOverflow.Ellipsis,
+                            modifier = Modifier.weight(1f, fill = false),
+                        )
+                        if (refreshing || queued) {
+                            Text(
+                                text = if (refreshing) "刷新中…" else "等待刷新",
+                                style = TideText.LabelMedium.copy(
+                                    color = if (refreshing) cs.primary else cs.onSurfaceVariant,
+                                ),
+                                maxLines = 1,
+                            )
+                        }
+                    }
 
                 Box {
                     IconButton(
@@ -412,7 +446,7 @@ private fun ProfileTonalCard(
                             text = {
                                 Text(
                                     text = "删除订阅",
-                                    style = TideText.BodyMedium.copy(color = TideColors.Danger),
+                                    style = TideText.BodyMedium.copy(color = cs.error),
                                 )
                             },
                             enabled = !busy,
@@ -440,6 +474,7 @@ private fun ProfileTonalCard(
                         append(
                             when {
                                 refreshing -> "刷新中…"
+                                queued -> "等待刷新"
                                 poolMode && profile.poolEnabled -> "已启用"
                                 poolMode -> "已暂停"
                                 isActive -> "使用中"
@@ -454,17 +489,19 @@ private fun ProfileTonalCard(
                 }
             }
         }
+        }
     }
 }
 
 @Composable
 private fun CompactQuotaStrip(info: SubscriptionUserInfo) {
     val cs = MaterialTheme.colorScheme
+    val semantic = TideTheme.semantic
     val hasTotal = info.total > 0L
     val pct = if (hasTotal) ((info.used.toDouble() / info.total.toDouble()) * 100.0).toInt().coerceIn(0, 100) else 0
     val barColor = when {
-        pct >= 98 -> TideColors.Danger
-        pct >= 85 -> TideColors.Warning
+        pct >= 98 -> cs.error
+        pct >= 85 -> semantic.warning
         else -> cs.primary
     }
     val expireInfo = formatExpireLabel(info.expire)
@@ -504,8 +541,8 @@ private fun CompactQuotaStrip(info: SubscriptionUserInfo) {
                 text = expireInfo.first,
                 style = TideText.MonoMetric.copy(
                     color = when (expireInfo.second) {
-                        2 -> TideColors.Danger
-                        1 -> TideColors.Warning
+                        2 -> cs.error
+                        1 -> semantic.warning
                         else -> cs.onSurfaceVariant
                     },
                 ),

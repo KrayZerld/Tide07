@@ -9,6 +9,7 @@ import android.net.ConnectivityManager
 import android.net.InetAddresses
 import android.net.VpnService
 import android.os.ParcelFileDescriptor
+import android.os.SystemClock
 import com.kray7erld.tide07.MainActivity
 import com.kray7erld.tide07.R
 import java.net.InetSocketAddress
@@ -21,12 +22,17 @@ class TideVpnService : VpnService() {
         internal const val ACTION_STOP_VPN = "com.kray7erld.tide07.action.STOP_VPN"
     }
 
-    internal class Run(val service: TideVpnService, val startId: Int) {
+    internal class Run(val service: TideVpnService, val token: String) {
         @Volatile var revoked = false
     }
 
     @Volatile private var current: Run? = null
     private var lastNotification: VpnNotificationContent? = null
+    private var latestStartId = 0
+    private data class CachedPackage(val name: String, val expiresAt: Long)
+    private val uidPackages = object : LinkedHashMap<Int, CachedPackage>(256, 0.75f, true) {
+        override fun removeEldestEntry(eldest: MutableMap.MutableEntry<Int, CachedPackage>) = size > 256
+    }
     private lateinit var connectivity: ConnectivityManager
     private lateinit var notificationManager: NotificationManager
 
@@ -42,22 +48,27 @@ class TideVpnService : VpnService() {
     }
 
     override fun onStartCommand(intent: Intent?, flags: Int, startId: Int): Int {
+        latestStartId = startId
         if (intent?.action == ACTION_STOP_VPN) {
-            if (current != null) {
+            val active = current
+            if (active == null) {
+                stopSelfResult(latestStartId)
+            } else if (intent.identifier == active.token && !active.revoked) {
                 updateNotification(VpnCoreCoordinator.markStoppingNotification())
-                VpnCoreCoordinator.requestStopAsync()
-            } else {
-                stopSelfResult(startId)
+                VpnCoreCoordinator.requestStopAsync(active)
             }
             return START_NOT_STICKY
         }
-        val run = Run(this, startId)
         val token = intent?.getStringExtra("token")
         if (token == null || !VpnCoreCoordinator.expected(token)) {
-            if (current == null) stopSelfResult(startId)
+            if (current == null) stopSelfResult(latestStartId)
             return START_NOT_STICKY
         }
-        current = run
+        val run = Run(this, token)
+        synchronized(uidPackages) {
+            current = run
+            uidPackages.clear()
+        }
         try {
             val initial = VpnCoreCoordinator.currentNotification()
             lastNotification = initial
@@ -71,9 +82,10 @@ class TideVpnService : VpnService() {
     }
 
     internal fun updateNotification(content: VpnNotificationContent) {
+        val run = current ?: return
         mainExecutor.execute {
-            if (current == null || current?.revoked == true) return@execute
-            if (lastNotification == content) return@execute
+            if (current !== run || run.revoked) return@execute
+            if (lastNotification == content || content != VpnCoreCoordinator.currentNotification()) return@execute
             lastNotification = content
             runCatching {
                 notificationManager.notify(NOTIFICATION_ID, buildNotification(content))
@@ -110,6 +122,8 @@ class TideVpnService : VpnService() {
         if (content.showStopAction) {
             val stopIntent = Intent(this, TideVpnService::class.java).apply {
                 action = ACTION_STOP_VPN
+                // Intent identity distinguishes PendingIntents across sessions, including process restarts.
+                identifier = requireNotNull(current).token
             }
             val stopPendingIntent = PendingIntent.getService(
                 this,
@@ -132,7 +146,8 @@ class TideVpnService : VpnService() {
                 current = null
                 lastNotification = null
                 stopForeground(STOP_FOREGROUND_REMOVE)
-                stopSelfResult(run.startId)
+                synchronized(uidPackages) { uidPackages.clear() }
+                stopSelfResult(latestStartId)
             }
         }
     }
@@ -149,6 +164,7 @@ class TideVpnService : VpnService() {
         invalidate()
         current = null
         lastNotification = null
+        synchronized(uidPackages) { uidPackages.clear() }
         super.onDestroy()
     }
 
@@ -173,8 +189,19 @@ class TideVpnService : VpnService() {
         }.getOrDefault(-1)
     }
 
-    fun resolvePackageFromNative(uid: Int): String =
-        runCatching { packageManager.getPackagesForUid(uid)?.firstOrNull().orEmpty() }.getOrDefault("")
+    fun resolvePackageFromNative(uid: Int): String {
+        if (uid < 0) return ""
+        val run = current?.takeUnless { it.revoked } ?: return ""
+        synchronized(uidPackages) {
+            uidPackages[uid]?.takeIf { it.expiresAt > SystemClock.elapsedRealtime() }?.let { return it.name }
+        }
+        val pkg = runCatching { packageManager.getPackagesForUid(uid)?.firstOrNull().orEmpty() }.getOrDefault("")
+        synchronized(uidPackages) {
+            if (current !== run || run.revoked) return ""
+            if (pkg.isNotEmpty()) uidPackages[uid] = CachedPackage(pkg, SystemClock.elapsedRealtime() + 60_000)
+        }
+        return pkg
+    }
 
     private fun endpoint(raw: String) = InetSocketAddress(
         InetAddresses.parseNumericAddress(raw.substringBeforeLast(':').trim('[', ']')),

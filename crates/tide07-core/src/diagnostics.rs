@@ -161,14 +161,21 @@ fn classify_ip_evidence(ev: &RawIpEvidence) -> (IpNetworkType, IpPurityLevel) {
     if ev.is_proxy == Some(true) {
         return (IpNetworkType::Proxy, IpPurityLevel::Normal);
     }
+    if ev.source == "ip-api.com" {
+        let ty = if ev.is_datacenter == Some(true) {
+            IpNetworkType::Datacenter
+        } else {
+            IpNetworkType::Unknown
+        };
+        return (ty, IpPurityLevel::Insufficient);
+    }
     if ev.is_datacenter == Some(true) {
         // Datacenter / hosting IPs are normal for VPS/proxies; do not falsely mark as Risky.
         return (IpNetworkType::Datacenter, IpPurityLevel::Good);
     }
 
     // Classify as Residential / Clean only when full negative security evidence is present
-    // (datacenter, proxy, vpn, abuser, tor all explicitly false). Partial negative evidence
-    // (e.g. ip-api.com providing only hosting/proxy) yields Good instead of over-claiming Clean.
+    // (datacenter, proxy, vpn, abuser, tor all explicitly false).
     if ev.is_datacenter == Some(false)
         && ev.is_proxy == Some(false)
         && ev.is_vpn == Some(false)
@@ -196,8 +203,41 @@ fn non_empty_str(val: Option<&Value>) -> Option<String> {
         .map(str::to_string)
 }
 
+/// Shared by provider parsers and the Android generic JSON fallback.
+pub fn exit_ip_response_failed(val: &Value) -> bool {
+    val.get("success").is_some_and(|v| v != true)
+        || val
+            .get("status")
+            .is_some_and(|v| v != "success" && v != "ok" && v != 200)
+        || val
+            .get("error")
+            .is_some_and(|v| !v.is_null() && v != false && v != "")
+}
+
+fn provider_ip(val: &Value, key: &str) -> Option<String> {
+    if exit_ip_response_failed(val) {
+        return None;
+    }
+    Some(
+        val.get(key)?
+            .as_str()?
+            .trim()
+            .parse::<std::net::IpAddr>()
+            .ok()?
+            .to_string(),
+    )
+}
+
 fn parse_ipapi_is(val: &Value) -> Option<RawIpEvidence> {
-    let ip = non_empty_str(val.get("ip"))?;
+    if !val["location"].is_object()
+        && !val["asn"].is_object()
+        && !["is_datacenter", "is_proxy", "is_vpn", "is_abuser", "is_tor"]
+            .iter()
+            .any(|key| val[*key].is_boolean())
+    {
+        return None;
+    }
+    let ip = provider_ip(val, "ip")?;
     let loc = val.get("location");
     let country_code = non_empty_str(loc.and_then(|l| l.get("country_code")));
     let country = non_empty_str(loc.and_then(|l| l.get("country")));
@@ -230,7 +270,7 @@ fn parse_ip_api_com(val: &Value) -> Option<RawIpEvidence> {
     if val.get("status").and_then(|v| v.as_str()) != Some("success") {
         return None;
     }
-    let ip = non_empty_str(val.get("query"))?;
+    let ip = provider_ip(val, "query")?;
     let country_code = non_empty_str(val.get("countryCode"));
     let country = non_empty_str(val.get("country"));
     let city = non_empty_str(val.get("city"));
@@ -257,10 +297,13 @@ fn parse_ip_api_com(val: &Value) -> Option<RawIpEvidence> {
 }
 
 fn parse_ipwho_is(val: &Value) -> Option<RawIpEvidence> {
-    if val.get("success").and_then(|v| v.as_bool()) == Some(false) {
+    if !val["connection"].is_object()
+        && !(val["success"] == true
+            && (val["country_code"].is_string() || val["country"].is_string()))
+    {
         return None;
     }
-    let ip = non_empty_str(val.get("ip"))?;
+    let ip = provider_ip(val, "ip")?;
     let country_code = non_empty_str(val.get("country_code"));
     let country = non_empty_str(val.get("country"));
     let city = non_empty_str(val.get("city"));
@@ -328,45 +371,41 @@ pub async fn probe_exit_ip(
 ) -> AppResult<ExitIpReport> {
     let client = build_probe_client(mixed_port, IP_PROBE_TIMEOUT)?;
 
-    let mut chosen: Option<RawIpEvidence> = None;
-
-    // Source 1: ipapi.is (richest when quota allows).
-    if let Some(val) = query_json_source(&client, "ipapi.is", "https://api.ipapi.is/").await {
-        if let Some(ev) = parse_ipapi_is(&val) {
-            let (_, purity) = classify_ip_evidence(&ev);
-            chosen = Some(ev);
-            if purity != IpPurityLevel::Insufficient {
-                return Ok(finalize_ip_report(chosen.unwrap(), identity));
-            }
-        }
-    }
-
-    // Retain proxy-mode evidence priority. Direct mode tries both HTTPS providers first.
-    if mixed_port.is_some() {
-        if let Some(ev) = query_ip_api(&client).await {
+    for (name, url, parse) in [
+        (
+            "ipapi.is",
+            "https://api.ipapi.is/",
+            parse_ipapi_is as fn(&Value) -> Option<RawIpEvidence>,
+        ),
+        ("ipwho.is", "https://ipwho.is/", parse_ipwho_is),
+    ] {
+        if let Some(ev) = query_json_source(&client, name, url)
+            .await
+            .as_ref()
+            .and_then(parse)
+        {
             return Ok(finalize_ip_report(ev, identity));
         }
     }
-
-    if let Some(ev) = chosen {
+    if let Some(ev) = query_ip_api(&client).await {
         return Ok(finalize_ip_report(ev, identity));
-    }
-
-    // Source 3: ipwho.is (high-quota fallback for IP / region / ASN).
-    if let Some(val) = query_json_source(&client, "ipwho.is", "https://ipwho.is/").await {
-        if let Some(ev) = parse_ipwho_is(&val) {
-            return Ok(finalize_ip_report(ev, identity));
-        }
-    }
-
-    if mixed_port.is_none() {
-        if let Some(ev) = query_ip_api(&client).await {
-            return Ok(finalize_ip_report(ev, identity));
-        }
     }
     Err(AppError::Portable(
         "出口 IP 探测失败（所有公共查询源均不可达或限流）".to_string(),
     ))
+}
+
+/// Parses a raw JSON payload returned by a known IP geolocation/evidence provider
+/// (`ipapi.is`, `ip-api.com`, `ipwho.is`) and produces a classified `ExitIpReport`.
+pub fn parse_exit_ip_json(val: &Value, identity: ProbeIdentity) -> Option<ExitIpReport> {
+    let ev = if val.get("query").is_some() {
+        parse_ip_api_com(val)
+    } else if val.get("success").is_some() || val["connection"].is_object() {
+        parse_ipwho_is(val)
+    } else {
+        parse_ipapi_is(val)
+    }?;
+    Some(finalize_ip_report(ev, identity))
 }
 
 fn finalize_ip_report(ev: RawIpEvidence, identity: ProbeIdentity) -> ExitIpReport {
@@ -1149,6 +1188,52 @@ mod tests {
     use super::*;
 
     #[test]
+    fn exit_ip_provider_shapes_and_failures() {
+        use serde_json::json;
+        let parse = |v| {
+            parse_exit_ip_json(
+                &v,
+                ProbeIdentity {
+                    session_epoch: 1,
+                    route_generation: 2,
+                    run_id: 3,
+                    via_proxy: true,
+                },
+            )
+        };
+        let who = parse(json!({"ip":" 2001:0db8::1 ", "success":true,
+            "connection":{"isp":"Example"}}))
+        .unwrap();
+        assert_eq!(who.source, "ipwho.is");
+        assert_eq!(who.ip, "2001:db8::1");
+        assert_eq!(who.asn_org.as_deref(), Some("Example"));
+        let rich = parse(json!({"ip":"192.0.2.1", "is_datacenter":false,
+            "is_proxy":false,"is_vpn":false,"is_tor":false,"is_abuser":false}))
+        .unwrap();
+        assert_eq!(rich.source, "ipapi.is");
+        assert_eq!(rich.purity_level, IpPurityLevel::Clean);
+        for hosting in [true, false] {
+            let http = parse(json!({"status":"success","query":"192.0.2.2",
+                "hosting":hosting,"proxy":false}))
+            .unwrap();
+            assert_eq!(http.source, "ip-api.com");
+            assert_eq!(http.purity_level, IpPurityLevel::Insufficient);
+        }
+        for bad in [
+            json!({"ip":"192.0.2.1","org":"generic"}),
+            json!({"ip":"bad","location":{}}),
+            json!({"ip":"999.0.0.1","success":true,"connection":{}}),
+            json!({"ip":"192.0.2.1","success":true,"org":"generic"}),
+            json!({"query":"::x","status":"success"}),
+            json!({"query":"192.0.2.1","status":"fail"}),
+            json!({"ip":"192.0.2.1","success":false,"location":{}}),
+            json!({"ip":"192.0.2.1","error":"quota","is_vpn":false}),
+        ] {
+            assert!(parse(bad).is_none());
+        }
+    }
+
+    #[test]
     fn never_fabricates_clean_purity_when_evidence_is_missing() {
         let missing = RawIpEvidence {
             ip: Some("1.2.3.4".to_string()),
@@ -1168,7 +1253,7 @@ mod tests {
         };
         assert_eq!(
             classify_ip_evidence(&dc),
-            (IpNetworkType::Datacenter, IpPurityLevel::Good)
+            (IpNetworkType::Datacenter, IpPurityLevel::Insufficient)
         );
 
         let resi_partial = RawIpEvidence {
@@ -1180,7 +1265,7 @@ mod tests {
         };
         assert_eq!(
             classify_ip_evidence(&resi_partial),
-            (IpNetworkType::Residential, IpPurityLevel::Good)
+            (IpNetworkType::Unknown, IpPurityLevel::Insufficient)
         );
 
         let resi_full = RawIpEvidence {

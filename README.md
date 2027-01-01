@@ -74,7 +74,7 @@ Tide07/
 
 ## 快速使用（Windows 绿色便携版）
 
-1. 下载发布包 `Tide07-v0.5.1-windows-x64-portable.zip`；
+1. 下载发布包 `Tide07-v0.6.0-windows-x64-portable.zip`（Android 端下载 `Tide07-v0.6.0-android-arm64.apk`）；
 2. 解压至**任意可写目录**（请勿放在 `Program Files` 等只读受保护目录），双击运行 `Tide07.exe` 即可使用（无需管理员权限，卸载直接删除整个目录即可）；
 3. 进入 `03 PROFILES` 点击右上角 `+` 添加一条或多条 Clash YAML 订阅（默认汇入聚合节点池），随后在 `01 CONSOLE` 打开连接开关即可接管系统代理；
 4. **系统要求**：Windows 10 / 11 (x64)，需具备系统自带的 Microsoft Edge WebView2 Runtime。
@@ -82,7 +82,7 @@ Tide07/
 > 可通过同批次发布的 `SHA256SUMS.txt` 校验压缩包完整性：
 >
 > ```powershell
-> Get-FileHash .\Tide07-v0.5.1-windows-x64-portable.zip -Algorithm SHA256
+> Get-FileHash .\Tide07-v0.6.0-windows-x64-portable.zip -Algorithm SHA256
 > ```
 
 ## 快捷键一览
@@ -167,6 +167,11 @@ pnpm tauri:build
 
 ## 版本演进
 
+* **v0.6.0**
+  * **Android 原生客户端首个正式版**：与 Windows 桌面端共享 Rust 核心（`tide07-core` + `tide07-android-jni`）并同步升至 `0.6.0`，提供独立 Kotlin / Jetpack Compose 原生客户端（`arm64-v8a`、`16 KB` 页对齐）。
+  * **潮汐视觉与自适应配色**：落地全新方案 A 潮汐波浪 `~` + 信号圆点自适应/通知栏/快捷磁贴矢量图标；支持跟随系统 / 浅色 / 深色双品牌色板与 Android 12+ 可选壁纸动态取色（Material You），控制台回归平滑潮汐流量波形与零抖动 IP/节点卡片。
+  * **Android 连接归属、流畅交互与生命周期加固**：启用 `find-process-mode: always` 配合有界 TTL/异步 IO 缓存精准识别连接来源应用；升级 `HorizontalPager` 平滑切页、固定回弹下拉刷新、串行队列订阅更新、通知栏实时节点同步与 Kotlin/Rust 联合 VPN 停止优先门控。
+  * **出口 IP 诊断加固**：优化多数据源特征识别、强制 `IpAddr` 校验、HTTPS 优先与 JSON `null` 过滤，统一双端出口 IP 类型与纯净度分类。
 * **v0.5.1**
   * **修复聚合模式 DNS 阻塞问题**：移除默认兜底 DNS 中大陆直连易超时的海外 `fallback`（`1.1.1.1` / `dns.google`），不再强补 `fallback-filter`，并显式配置国内 DoH `proxy-server-nameserver` 专职解析代理节点域名，解决聚合模式下 AnyTLS 等境外域名节点加载图片长时间等待响应的问题。
 * **v0.5.0**

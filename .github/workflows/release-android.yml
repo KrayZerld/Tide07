@@ -1,0 +1,313 @@
+name: Release Android APK
+
+on:
+  push:
+    tags:
+      - "v*"
+  workflow_dispatch:
+    inputs:
+      concord_run_id:
+        description: "Optional Build Concord Android workflow run ID (defaults to latest successful run)"
+        type: string
+        required: false
+        default: ""
+
+concurrency:
+  group: release-android-${{ github.ref }}
+  cancel-in-progress: false
+
+permissions:
+  contents: read
+  actions: read
+
+env:
+  CARGO_TERM_COLOR: always
+  ANDROID_NDK_VERSION: "28.2.13676358"
+  EXPECTED_CONCORD_COMMIT: "6c554b4ef528eab5ab246ccfeb2dd3ad6b50b517"
+  ANDROID_API_LEVEL: "24"
+
+jobs:
+  build:
+    name: Build & Sign Android Release APK (arm64-v8a)
+    runs-on: ubuntu-latest
+    timeout-minutes: 45
+    permissions:
+      contents: read
+      actions: read
+    outputs:
+      version: ${{ steps.meta.outputs.version }}
+      tag: ${{ steps.meta.outputs.tag }}
+      apk_name: ${{ steps.package.outputs.apk_name }}
+      artifact_name: ${{ steps.package.outputs.artifact_name }}
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v4
+        with:
+          persist-credentials: false
+
+      - name: Resolve and validate Android release version
+        id: meta
+        env:
+          EVENT_NAME: ${{ github.event_name }}
+          REF_TYPE: ${{ github.ref_type }}
+          REF_NAME: ${{ github.ref_name }}
+        run: |
+          set -euo pipefail
+          gradle_ver=$(grep -E 'versionName\s*=\s*"[^"]+"' android/app/build.gradle.kts | head -n 1 | sed -E 's/.*"([^"]+)".*/\1/')
+          if [ -z "$gradle_ver" ]; then
+            echo "::error::Failed to parse versionName from android/app/build.gradle.kts"
+            exit 1
+          fi
+          if [ "$EVENT_NAME" = "push" ] && [ "$REF_TYPE" = "tag" ]; then
+            tag_name="$REF_NAME"
+            if [[ ! "$tag_name" =~ ^v(0|[1-9][0-9]*)\.(0|[1-9][0-9]*)\.(0|[1-9][0-9]*)$ ]]; then
+              echo "::error::Release tag must match strict SemVer vX.Y.Z: $tag_name"
+              exit 1
+            fi
+            expected="${tag_name#v}"
+          else
+            expected="$gradle_ver"
+            tag_name="v$expected"
+          fi
+          if [ "$gradle_ver" != "$expected" ]; then
+            echo "::error::Version mismatch: expected=$expected, android/app/build.gradle.kts versionName=$gradle_ver"
+            exit 1
+          fi
+          echo "Validated Android release: version=$expected tag=$tag_name"
+          echo "version=$expected" >> "$GITHUB_OUTPUT"
+          echo "tag=$tag_name" >> "$GITHUB_OUTPUT"
+
+      - name: Download prebuilt libconcord.so (arm64-v8a)
+        env:
+          GH_TOKEN: ${{ github.token }}
+          INPUT_RUN_ID: ${{ inputs.concord_run_id }}
+        run: |
+          set -euo pipefail
+          run_id="$INPUT_RUN_ID"
+          if [ -z "$run_id" ]; then
+            run_id=$(gh run list \
+              --repo "${{ github.repository }}" \
+              --workflow "build-concord-android.yml" \
+              --status success \
+              --limit 1 \
+              --json databaseId \
+              --jq '.[0].databaseId')
+          fi
+          if [ -z "$run_id" ] || [ "$run_id" = "null" ]; then
+            echo "::error::No successful Build Concord Android run found. Run build-concord-android.yml first."
+            exit 1
+          fi
+          echo "Using Build Concord Android run_id=$run_id"
+          mkdir -p "$RUNNER_TEMP/concord-arm64"
+          gh run download "$run_id" \
+            --repo "${{ github.repository }}" \
+            --pattern "concord-android-arm64-v8a-*" \
+            --dir "$RUNNER_TEMP/concord-arm64"
+
+          so_path=$(find "$RUNNER_TEMP/concord-arm64" -name "libconcord.so" | head -n 1)
+          if [ -z "$so_path" ] || [ ! -f "$so_path" ]; then
+            echo "::error::libconcord.so not found in downloaded artifact"
+            exit 1
+          fi
+          concord_dir=$(dirname "$so_path")
+          (cd "$concord_dir" && sha256sum -c SHA256SUMS.txt)
+          jq -e --arg expected "$EXPECTED_CONCORD_COMMIT" \
+            '.repository == "concord-net/concord" and .commit == $expected' \
+            "$concord_dir/build-manifest.json"
+          echo "CONCORD_ANDROID_LIB_DIR=$concord_dir" >> "$GITHUB_ENV"
+
+      - name: Setup Rust toolchain (aarch64-linux-android)
+        uses: dtolnay/rust-toolchain@stable
+        with:
+          targets: aarch64-linux-android
+
+      - name: Setup Rust cache
+        uses: Swatinem/rust-cache@v2
+        with:
+          key: android-release-jni-arm64
+
+      - name: Install pinned Android NDK
+        run: |
+          set -euo pipefail
+          "$ANDROID_SDK_ROOT/cmdline-tools/latest/bin/sdkmanager" --install "ndk;$ANDROID_NDK_VERSION" > /dev/null
+          ndk="$ANDROID_SDK_ROOT/ndk/$ANDROID_NDK_VERSION"
+          host=$(ls -d "$ndk"/toolchains/llvm/prebuilt/*/)
+          clang="${host}bin/aarch64-linux-android${ANDROID_API_LEVEL}-clang"
+          {
+            echo "ANDROID_NDK_HOME=$ndk"
+            echo "NDK_LLVM_BIN=${host}bin"
+            echo "CC_aarch64_linux_android=$clang"
+            echo "CXX_aarch64_linux_android=$clang++"
+            echo "AR_aarch64_linux_android=${host}bin/llvm-ar"
+            echo "CARGO_TARGET_AARCH64_LINUX_ANDROID_LINKER=$clang"
+          } >> "$GITHUB_ENV"
+
+      - name: Build libtide07_android.so (arm64-v8a release)
+        run: |
+          cargo build --release --locked -p tide07-android-jni --target aarch64-linux-android
+
+      - name: Verify libtide07_android.so DT_NEEDED and 16 KB alignment
+        run: |
+          set -euo pipefail
+          so="target/aarch64-linux-android/release/libtide07_android.so"
+          llvm_readelf="$NDK_LLVM_BIN/llvm-readelf"
+
+          needed=$("$llvm_readelf" -d "$so" | grep '(NEEDED)' || true)
+          echo "$needed"
+          if ! grep -q 'libconcord.so' <<< "$needed"; then
+            echo "::error::libtide07_android.so does not declare DT_NEEDED libconcord.so"
+            exit 1
+          fi
+
+          load_report=$("$llvm_readelf" -lW "$so" | awk '$1 == "LOAD" { print $NF }')
+          while IFS= read -r align_hex; do
+            align_dec=$((align_hex))
+            if [ "$align_dec" -lt 16384 ]; then
+              echo "::error::PT_LOAD alignment $align_hex ($align_dec bytes) < 16384"
+              exit 1
+            fi
+          done <<< "$load_report"
+
+      - name: Stage native libraries into android jniLibs
+        run: |
+          mkdir -p android/app/src/main/jniLibs/arm64-v8a
+          cp "$CONCORD_ANDROID_LIB_DIR/libconcord.so" android/app/src/main/jniLibs/arm64-v8a/libconcord.so
+          cp target/aarch64-linux-android/release/libtide07_android.so android/app/src/main/jniLibs/arm64-v8a/libtide07_android.so
+          ls -lh android/app/src/main/jniLibs/arm64-v8a/
+
+      - name: Download offline Geo seed assets
+        run: |
+          set -euo pipefail
+          mkdir -p android/app/src/main/assets/geo
+          curl -fSL --retry 3 -o android/app/src/main/assets/geo/Country.mmdb \
+            "https://github.com/MetaCubeX/meta-rules-dat/releases/download/latest/country.mmdb"
+          curl -fSL --retry 3 -o android/app/src/main/assets/geo/GeoSite.dat \
+            "https://github.com/MetaCubeX/meta-rules-dat/releases/download/latest/geosite.dat"
+          mmdb_size=$(stat -c%s android/app/src/main/assets/geo/Country.mmdb)
+          geosite_size=$(stat -c%s android/app/src/main/assets/geo/GeoSite.dat)
+          if [ "$mmdb_size" -lt 262144 ] || [ "$geosite_size" -lt 131072 ]; then
+            echo "::error::Downloaded Geo seed files unexpectedly small (mmdb=$mmdb_size, geosite=$geosite_size)"
+            exit 1
+          fi
+
+      - name: Setup JDK 17
+        uses: actions/setup-java@v4
+        with:
+          distribution: temurin
+          java-version: "17"
+
+      - name: Setup Gradle
+        uses: gradle/actions/setup-gradle@v4
+
+      - name: Decode release signing keystore
+        env:
+          KEYSTORE_B64: ${{ secrets.ANDROID_KEYSTORE_BASE64 }}
+        run: |
+          set -euo pipefail
+          if [ -z "$KEYSTORE_B64" ]; then
+            echo "::error::Missing ANDROID_KEYSTORE_BASE64 secret for release signing"
+            exit 1
+          fi
+          keystore_path="$RUNNER_TEMP/tide07-release.jks"
+          printf '%s' "$KEYSTORE_B64" | tr -d '\r\n' | base64 --decode > "$keystore_path"
+          chmod 600 "$keystore_path"
+          echo "TIDE07_KEYSTORE_PATH=$keystore_path" >> "$GITHUB_ENV"
+
+      - name: Run Android unit tests and assemble signed Release APK
+        working-directory: android
+        env:
+          TIDE07_KEYSTORE_PASSWORD: ${{ secrets.ANDROID_KEYSTORE_PASSWORD }}
+          TIDE07_KEY_ALIAS: ${{ secrets.ANDROID_KEY_ALIAS }}
+          TIDE07_KEY_PASSWORD: ${{ secrets.ANDROID_KEY_PASSWORD }}
+        run: |
+          chmod +x gradlew
+          ./gradlew :app:testDebugUnitTest :app:assembleRelease --no-daemon --stacktrace
+
+      - name: Verify APK 16 KB alignment, signature, and package artifact
+        id: package
+        env:
+          RELEASE_VERSION: ${{ steps.meta.outputs.version }}
+        run: |
+          set -euo pipefail
+          apk="android/app/build/outputs/apk/release/app-release.apk"
+          if [ ! -f "$apk" ]; then
+            echo "::error::Expected signed APK not found at $apk"
+            exit 1
+          fi
+
+          build_tools=$(ls -d "$ANDROID_SDK_ROOT"/build-tools/* | sort -V | tail -n 1)
+          "$build_tools/zipalign" -c -P 16 -v 4 "$apk" > /dev/null
+          echo "[OK] APK passed 16 KB zipalign verification"
+
+          "$build_tools/apksigner" verify --verbose --print-certs "$apk"
+          echo "[OK] APK passed apksigner verification"
+
+          apk_name="Tide07-v${RELEASE_VERSION}-android-arm64.apk"
+          artifact_name="Tide07-v${RELEASE_VERSION}-android-arm64"
+          mkdir -p out-android-release
+          cp "$apk" "out-android-release/$apk_name"
+          (
+            cd out-android-release
+            sha256sum "$apk_name" > SHA256SUMS-android.txt
+          )
+          cat out-android-release/SHA256SUMS-android.txt
+
+          echo "apk_name=$apk_name" >> "$GITHUB_OUTPUT"
+          echo "artifact_name=$artifact_name" >> "$GITHUB_OUTPUT"
+
+      - name: Cleanup temporary keystore
+        if: always()
+        run: rm -f "$RUNNER_TEMP/tide07-release.jks"
+
+      - name: Upload Android Release APK artifact
+        uses: actions/upload-artifact@v4
+        with:
+          name: ${{ steps.package.outputs.artifact_name }}
+          path: out-android-release/**
+          retention-days: 14
+          if-no-files-found: error
+
+  publish:
+    name: Publish Android APK to GitHub Release
+    needs: build
+    if: github.event_name == 'push' && startsWith(github.ref, 'refs/tags/v')
+    runs-on: ubuntu-latest
+    permissions:
+      contents: write
+    steps:
+      - name: Download Android Release APK artifact
+        uses: actions/download-artifact@v4
+        with:
+          name: ${{ needs.build.outputs.artifact_name }}
+          path: release-dist
+
+      - name: Verify SHA-256 and attach Android APK to GitHub Release
+        env:
+          GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+          GH_REPO: ${{ github.repository }}
+          TAG_NAME: ${{ needs.build.outputs.tag }}
+          APK_NAME: ${{ needs.build.outputs.apk_name }}
+        run: |
+          set -euo pipefail
+          (cd release-dist && sha256sum -c SHA256SUMS-android.txt)
+
+          apk_path="release-dist/$APK_NAME"
+          sums_path="release-dist/SHA256SUMS-android.txt"
+
+          for attempt in 1 2 3; do
+            if gh release view "$TAG_NAME" --repo "$GH_REPO" > /dev/null 2>&1; then
+              gh release upload "$TAG_NAME" "$apk_path" "$sums_path" --repo "$GH_REPO" --clobber
+              exit 0
+            fi
+            if gh release create "$TAG_NAME" "$apk_path" "$sums_path" \
+              --repo "$GH_REPO" \
+              --verify-tag \
+              --title "Tide07 $TAG_NAME" \
+              --notes "Android arm64-v8a release APK attached by CI."; then
+              exit 0
+            fi
+            echo "Release creation race detected (attempt $attempt), retrying upload..."
+            sleep 5
+          done
+          echo "::error::Failed to attach Android release assets to $TAG_NAME"
+          exit 1

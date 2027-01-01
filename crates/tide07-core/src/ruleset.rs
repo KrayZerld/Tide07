@@ -1434,6 +1434,12 @@ pub fn adapt_yaml_for_android_tun(raw_yaml: &str, ipv6_enabled: bool) -> AppResu
 }
 
 fn configure_android_tun(map: &mut Hash, ipv6_enabled: bool) {
+    // 0. Enable process/UID attribution so Android connection views resolve requesting apps.
+    map.insert(
+        Yaml::String("find-process-mode".to_string()),
+        Yaml::String("always".to_string()),
+    );
+
     // 1. Filter out Windows-specific PROCESS-NAME (*.exe) rules.
     if let Some(Yaml::Array(rules)) = map.get_mut(&Yaml::String("rules".to_string())) {
         rules.retain(|item| match item.as_str() {
@@ -2536,6 +2542,7 @@ proxies:
 
         assert!(!composed.yaml.contains("steam.exe"));
         assert!(!composed.yaml.contains("steamwebhelper.exe"));
+        assert!(composed.yaml.contains("find-process-mode: always"));
         assert!(composed.yaml.contains("enhanced-mode: fake-ip"));
         assert!(composed.yaml.contains("198.18.0.1/16"));
         assert!(composed.yaml.contains("MATCH,PROXY"));

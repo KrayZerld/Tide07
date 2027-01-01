@@ -17,11 +17,34 @@ android {
         applicationId = "com.kray7erld.tide07"
         minSdk = 29
         targetSdk = 35
-        versionCode = 3
-        versionName = "0.1.0-m4"
+        versionCode = 4
+        versionName = "0.6.0"
 
         ndk {
             abiFilters += listOf("arm64-v8a")
+        }
+    }
+
+    val releaseKeystorePath = System.getenv("TIDE07_KEYSTORE_PATH")?.trim().orEmpty()
+    val releaseKeystorePassword = System.getenv("TIDE07_KEYSTORE_PASSWORD").orEmpty()
+    val releaseKeyAlias = System.getenv("TIDE07_KEY_ALIAS")?.trim().orEmpty()
+    val releaseKeyPassword = System.getenv("TIDE07_KEY_PASSWORD").orEmpty()
+    val hasReleaseSigning = releaseKeystorePath.isNotEmpty() &&
+        releaseKeystorePassword.isNotEmpty() &&
+        releaseKeyAlias.isNotEmpty() &&
+        releaseKeyPassword.isNotEmpty()
+
+    signingConfigs {
+        if (hasReleaseSigning) {
+            create("release") {
+                storeFile = file(releaseKeystorePath)
+                storePassword = releaseKeystorePassword
+                keyAlias = releaseKeyAlias
+                keyPassword = releaseKeyPassword
+                enableV1Signing = false
+                enableV2Signing = true
+                enableV3Signing = true
+            }
         }
     }
 
@@ -29,6 +52,9 @@ android {
         release {
             isMinifyEnabled = false
             proguardFiles(getDefaultProguardFile("proguard-android-optimize.txt"), "proguard-rules.pro")
+            if (hasReleaseSigning) {
+                signingConfig = signingConfigs.getByName("release")
+            }
         }
     }
 

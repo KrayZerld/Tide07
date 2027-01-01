@@ -3,6 +3,7 @@ package com.kray7erld.tide07.ui.state
 import android.app.Application
 import androidx.lifecycle.AndroidViewModel
 import com.kray7erld.tide07.ipc.TideControlClient
+import com.kray7erld.tide07.ui.model.AppearanceConfig
 import com.kray7erld.tide07.ui.model.ConnectionsPageState
 import com.kray7erld.tide07.ui.model.DelayEnd
 import com.kray7erld.tide07.ui.model.DelayTestState
@@ -16,9 +17,14 @@ import com.kray7erld.tide07.ui.model.CorePhase
 import com.kray7erld.tide07.ui.model.CoreSettingsDto
 import androidx.lifecycle.viewModelScope
 import kotlinx.coroutines.Job
+import kotlinx.coroutines.currentCoroutineContext
+import kotlinx.coroutines.ensureActive
 import kotlinx.coroutines.delay
 import kotlinx.coroutines.launch
+import kotlinx.coroutines.suspendCancellableCoroutine
 import java.util.UUID
+import kotlin.coroutines.resume
+import com.kray7erld.tide07.ui.model.ThemeMode
 import com.kray7erld.tide07.ui.model.TideChannel
 import com.kray7erld.tide07.ui.model.TideParsers
 import com.kray7erld.tide07.ui.model.TideSnapshot
@@ -61,6 +67,9 @@ class TideViewModel(application: Application) : AndroidViewModel(application) {
     private val _perAppConfig = MutableStateFlow(prefs.loadPerAppConfig())
     val perAppConfig: StateFlow<PerAppProxyConfig> = _perAppConfig.asStateFlow()
 
+    private val _appearance = MutableStateFlow(prefs.loadAppearanceConfig())
+    val appearance: StateFlow<AppearanceConfig> = _appearance.asStateFlow()
+
     private val _exitIp = MutableStateFlow<ExitIpInfo?>(null)
     val exitIp: StateFlow<ExitIpInfo?> = _exitIp.asStateFlow()
 
@@ -89,6 +98,9 @@ class TideViewModel(application: Application) : AndroidViewModel(application) {
     val updatingGeo = _updatingGeo.asStateFlow()
     private val _profileActions = MutableStateFlow<Map<String, String>>(emptyMap())
     val profileActions = _profileActions.asStateFlow()
+    private val _queuedProfileRefreshes = MutableStateFlow<Set<String>>(emptySet())
+    val queuedProfileRefreshes = _queuedProfileRefreshes.asStateFlow()
+    private var batchProfileRefreshJob: Job? = null
     private val pendingCommands = mutableSetOf<String>()
     private val probes = ProbeVersion()
     private var groupGeneration = 0L
@@ -96,6 +108,8 @@ class TideViewModel(application: Application) : AndroidViewModel(application) {
 
     private val _lastKnownGroups = MutableStateFlow<List<ProxyGroupInfo>>(emptyList())
     val lastKnownGroups = _lastKnownGroups.asStateFlow()
+    private val _lastKnownPrimaryGroupName = MutableStateFlow<String?>(null)
+    val lastKnownPrimaryGroupName = _lastKnownPrimaryGroupName.asStateFlow()
     private val _primaryGroupName = MutableStateFlow<String?>(null)
     val primaryGroupName = _primaryGroupName.asStateFlow()
     private val _standbyStarting = MutableStateFlow(false)
@@ -156,6 +170,7 @@ class TideViewModel(application: Application) : AndroidViewModel(application) {
     }
 
     fun stopVpn() {
+        batchProfileRefreshJob?.cancel()
         pendingSelection = null
         afterStandby = null
         if (!intents.requestStop(_tunnelBusy.value)) return
@@ -251,6 +266,48 @@ class TideViewModel(application: Application) : AndroidViewModel(application) {
         }
     }
 
+    fun refreshAllSubscriptions() {
+        if (batchProfileRefreshJob?.isCompleted == false || intents.pendingStop || _tunnelBusy.value) return
+        val phase = _snapshot.value.phase
+        if (!phase.isLive && phase != CorePhase.CORE_READY) return
+        val targets = _snapshot.value.profiles.filter { it.hasUrl }
+        if (targets.isEmpty()) {
+            if (_snapshot.value.profiles.isNotEmpty()) toast("暂无可刷新的在线订阅")
+            return
+        }
+        val ids = targets.map { it.id }
+        _queuedProfileRefreshes.value = ids.toSet()
+        batchProfileRefreshJob = viewModelScope.launch {
+            try {
+                val counts = refreshBatch(ids) { id ->
+                    _queuedProfileRefreshes.update { it - id }
+                    if (id in _profileActions.value) return@refreshBatch RefreshResult.SKIPPED
+                    suspendCancellableCoroutine { cont ->
+                        var conflict = false
+                        dispatch(
+                            cmd = "refreshSubscription",
+                            params = JSONObject().put("id", id),
+                            silentError = true,
+                            onConflict = { conflict = true },
+                        ) { _, ok ->
+                            if (cont.isActive) cont.resume(when {
+                                ok -> RefreshResult.SUCCESS
+                                conflict -> RefreshResult.CONFLICT
+                                else -> RefreshResult.FAILED
+                            })
+                        }
+                    }
+                }
+                toast(
+                    "已更新 ${counts.succeeded} 个，失败 ${counts.failed} 个，跳过 ${counts.skipped} 个",
+                    isError = counts.failed > 0,
+                )
+            } finally {
+                _queuedProfileRefreshes.value = emptySet()
+            }
+        }
+    }
+
     fun deleteSubscription(id: String) {
         dispatch("deleteSubscription", JSONObject().put("id", id)) { _, ok ->
             if (ok) toast("订阅已删除")
@@ -288,6 +345,7 @@ class TideViewModel(application: Application) : AndroidViewModel(application) {
             if (parsed != null && parsed.groups.isNotEmpty()) {
                 _primaryGroupName.value = parsed.primaryGroupName
                 _proxyGroups.value = parsed.groups
+                _lastKnownPrimaryGroupName.value = parsed.primaryGroupName
                 _lastKnownGroups.value = parsed.groups
                 if (!selecting) scheduleDiagnostics()
             } else if (retries > 0 && _proxyGroups.value.isEmpty()) {
@@ -328,6 +386,7 @@ class TideViewModel(application: Application) : AndroidViewModel(application) {
                     _proxyGroups.update { list ->
                         list.map { if (it.name == group) it.copy(now = node) else it }
                     }
+                    _lastKnownPrimaryGroupName.value = _primaryGroupName.value
                     _lastKnownGroups.value = _proxyGroups.value
                 }
             }
@@ -338,6 +397,18 @@ class TideViewModel(application: Application) : AndroidViewModel(application) {
 
     fun toggleFavoriteNode(nodeName: String) {
         _favoriteNodes.value = prefs.toggleFavoriteNode(nodeName)
+    }
+
+    fun setThemeMode(mode: ThemeMode) {
+        val updated = _appearance.value.copy(themeMode = mode)
+        prefs.saveAppearanceConfig(updated)
+        _appearance.value = updated
+    }
+
+    fun setDynamicColor(enabled: Boolean) {
+        val updated = _appearance.value.copy(dynamicColor = enabled)
+        prefs.saveAppearanceConfig(updated)
+        _appearance.value = updated
     }
 
     fun startDelayTest(group: String? = null) {
@@ -622,6 +693,8 @@ class TideViewModel(application: Application) : AndroidViewModel(application) {
     private fun dispatch(
         cmd: String,
         params: JSONObject = JSONObject(),
+        silentError: Boolean = false,
+        onConflict: () -> Unit = {},
         onResult: (data: Any?, ok: Boolean) -> Unit = { _, _ -> },
     ) {
         // UI calls and TideControlClient callbacks are serialized on the main looper.
@@ -631,8 +704,14 @@ class TideViewModel(application: Application) : AndroidViewModel(application) {
             else -> null
         }
         val exclusive = cmd in EXCLUSIVE_COMMANDS
-        if (profileId != null && profileId in _profileActions.value) return
-        if (exclusive && !pendingCommands.add(cmd)) return
+        if (profileId != null && profileId in _profileActions.value) {
+            onResult(null, false)
+            return
+        }
+        if (exclusive && !pendingCommands.add(cmd)) {
+            onResult(null, false)
+            return
+        }
         if (profileId != null) _profileActions.update { it + (profileId to cmd) }
         val req = JSONObject(params.toString()).put("cmd", cmd)
         client.dispatchCommand(
@@ -640,7 +719,7 @@ class TideViewModel(application: Application) : AndroidViewModel(application) {
         ) { reply ->
             val parsed = runCatching { JSONObject(reply) }.getOrNull()
             val ok = parsed?.optBoolean("ok", false) == true
-            if (!ok && cmd !in setOf("probeExitIp", "startServiceProbe")) {
+            if (!ok && !silentError && cmd !in setOf("probeExitIp", "startServiceProbe")) {
                 val err = parsed?.optString("error").orEmpty().ifBlank { "命令 $cmd 执行失败" }
                 toast(err, isError = true)
             }
@@ -651,6 +730,7 @@ class TideViewModel(application: Application) : AndroidViewModel(application) {
                 val revision = parsed?.optJSONObject("data")?.optLong("revision", -1) ?: -1L
                 if (revision > _snapshot.value.revision) refreshSnapshot()
             }
+            if (!ok && parsed?.optString("code") == "CONFLICT") onConflict()
             onResult(parsed?.opt("data"), ok)
         }
     }
@@ -680,6 +760,7 @@ class TideViewModel(application: Application) : AndroidViewModel(application) {
                 val transition = previous.phase != next.phase || previous.tunGeneration != next.tunGeneration ||
                     previous.sessionActive != next.sessionActive
                 val reloaded = next.phase.isLive && (next.settings != previous.settings || next.geo != previous.geo)
+                if (transition && !next.phase.isLive) batchProfileRefreshJob?.cancel()
                 if (transition || profileChanged || reloaded) {
                     invalidateRoute()
                     clearGroups(clearCache = profileChanged)
@@ -749,6 +830,7 @@ class TideViewModel(application: Application) : AndroidViewModel(application) {
         _primaryGroupName.value = null
         _proxyGroups.value = emptyList()
         if (clearCache) {
+            _lastKnownPrimaryGroupName.value = null
             _lastKnownGroups.value = emptyList()
             afterStandby = null
         }
@@ -772,6 +854,35 @@ class TideViewModel(application: Application) : AndroidViewModel(application) {
         )
         private const val MAX_TRAFFIC_POINTS = 60
     }
+}
+
+internal enum class RefreshResult { SUCCESS, FAILED, CONFLICT, SKIPPED }
+
+internal data class RefreshCounts(val succeeded: Int, val failed: Int, val skipped: Int)
+
+internal suspend fun refreshBatch(
+    ids: List<String>,
+    pause: suspend (Long) -> Unit = { delay(it) },
+    refresh: suspend (String) -> RefreshResult,
+): RefreshCounts {
+    var succeeded = 0
+    var failed = 0
+    var skipped = 0
+    for (id in ids) {
+        currentCoroutineContext().ensureActive()
+        var retries = 0
+        var result = refresh(id)
+        while (result == RefreshResult.CONFLICT && retries < 3) {
+            pause(100L shl retries++)
+            result = refresh(id)
+        }
+        when (result) {
+            RefreshResult.SUCCESS -> succeeded++
+            RefreshResult.SKIPPED -> skipped++
+            else -> failed++
+        }
+    }
+    return RefreshCounts(succeeded, failed, skipped)
 }
 
 // Keep intentions, not full snapshots: every edit builds on the last acknowledged write.

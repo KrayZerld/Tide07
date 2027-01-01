@@ -4,8 +4,8 @@ import android.content.ClipData
 import android.content.ClipboardManager
 import android.content.Context
 import android.os.Build
+import androidx.activity.compose.BackHandler
 import androidx.compose.animation.AnimatedVisibility
-import androidx.compose.animation.Crossfade
 import androidx.compose.animation.animateColorAsState
 import androidx.compose.animation.core.tween
 import androidx.compose.animation.fadeIn
@@ -34,6 +34,8 @@ import androidx.compose.foundation.layout.size
 import androidx.compose.foundation.layout.statusBars
 import androidx.compose.foundation.layout.width
 import androidx.compose.foundation.layout.windowInsetsPadding
+import androidx.compose.foundation.pager.HorizontalPager
+import androidx.compose.foundation.pager.rememberPagerState
 import androidx.compose.foundation.rememberScrollState
 import androidx.compose.foundation.selection.selectable
 import androidx.compose.foundation.verticalScroll
@@ -63,6 +65,7 @@ import androidx.compose.runtime.mutableStateMapOf
 import androidx.compose.runtime.mutableStateOf
 import androidx.compose.runtime.remember
 import androidx.compose.runtime.setValue
+import androidx.compose.runtime.snapshotFlow
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.draw.clip
@@ -87,11 +90,13 @@ import com.kray7erld.tide07.ui.model.TideChannel
 import com.kray7erld.tide07.ui.model.TideSnapshot
 import com.kray7erld.tide07.ui.model.UiToast
 import com.kray7erld.tide07.ui.state.TideViewModel
+import com.kray7erld.tide07.ui.theme.TideBorders
 import com.kray7erld.tide07.ui.theme.TideMotion
 import com.kray7erld.tide07.ui.theme.TideRadii
 import com.kray7erld.tide07.ui.theme.TideSignalDot
 import com.kray7erld.tide07.ui.theme.TideText
 import kotlinx.coroutines.delay
+import kotlinx.coroutines.flow.distinctUntilChanged
 
 /** Clearance needed at the bottom of scrollable screens to clear the 64dp floating pill nav + 16dp gap. */
 val FloatingNavClearance = 96.dp
@@ -129,6 +134,38 @@ fun TideAppShell(
     val standbyStarting by viewModel.standbyStarting.collectAsStateWithLifecycle()
     val isStarting = (tunnelBusy || snapshot.phase.isBusy) && !standbyStarting
 
+    val channels = TideChannel.entries
+    val pagerState = rememberPagerState(
+        initialPage = channel.ordinal,
+        pageCount = { channels.size },
+    )
+    LaunchedEffect(channel) {
+        val targetPage = channel.ordinal
+        if (pagerState.currentPage != targetPage) {
+            pagerState.animateScrollToPage(
+                page = targetPage,
+                animationSpec = tween(
+                    durationMillis = TideMotion.TransitionDurationMs,
+                    easing = TideMotion.EmphasizedDecelerate,
+                ),
+            )
+        }
+    }
+    LaunchedEffect(pagerState) {
+        snapshotFlow { pagerState.settledPage }
+            .distinctUntilChanged()
+            .collect { page ->
+                val settled = channels.getOrNull(page)
+                if (settled != null && settled != viewModel.channel.value) {
+                    viewModel.selectChannel(settled)
+                }
+            }
+    }
+
+    BackHandler(enabled = channel != TideChannel.CONSOLE) {
+        viewModel.selectChannel(TideChannel.CONSOLE)
+    }
+
     Box(
         modifier = Modifier
             .fillMaxSize()
@@ -145,14 +182,13 @@ fun TideAppShell(
                     .weight(1f)
                     .fillMaxWidth(),
             ) {
-                Crossfade(
-                    targetState = channel,
-                    animationSpec = tween(
-                        durationMillis = TideMotion.TransitionDurationMs,
-                        easing = TideMotion.EmphasizedDecelerate,
-                    ),
-                    label = "channelFade",
-                ) { current ->
+                HorizontalPager(
+                    state = pagerState,
+                    beyondViewportPageCount = 1,
+                    modifier = Modifier.fillMaxSize(),
+                ) { page ->
+                    val current = channels[page]
+                    val isActivePage = pagerState.settledPage == page
                     when (current) {
                         TideChannel.CONSOLE -> ConsoleChannel(
                             viewModel = viewModel,
@@ -160,6 +196,7 @@ fun TideAppShell(
                         )
                         TideChannel.PROXIES -> ProxiesChannel(
                             viewModel = viewModel,
+                            active = isActivePage,
                             onScrollStateChanged = { scrolledByChannel[current] = it },
                         )
                         TideChannel.PROFILES -> ProfilesChannel(
@@ -169,6 +206,7 @@ fun TideAppShell(
                         )
                         TideChannel.CONNECTIONS -> ConnectionsChannel(
                             viewModel = viewModel,
+                            active = isActivePage,
                             onScrollStateChanged = { scrolledByChannel[current] = it },
                         )
                         TideChannel.CONFIGS -> ConfigsChannel(
@@ -381,6 +419,7 @@ private fun FloatingPillNavigationBar(
             .height(64.dp),
         shape = TideRadii.Pill,
         color = cs.surfaceContainer,
+        border = TideBorders.float(),
         tonalElevation = 0.dp,
         shadowElevation = 8.dp,
     ) {
@@ -471,6 +510,7 @@ private fun TideToastBar(toast: UiToast) {
         modifier = Modifier.fillMaxWidth(),
         shape = TideRadii.Card,
         color = cs.surfaceContainer,
+        border = TideBorders.float(),
         tonalElevation = 0.dp,
         shadowElevation = 6.dp,
     ) {
@@ -552,7 +592,7 @@ private fun TideColophonDialog(
                         }
                         Text(
                             text = "Minimalist Portable Concord Proxy Client",
-                            style = TideText.BodyMuted,
+                            style = TideText.LabelMedium.copy(color = cs.onSurfaceVariant),
                         )
                         Text(
                             text = "KrayZerld & Geminyan & Whispyrm",
@@ -574,11 +614,11 @@ private fun TideColophonDialog(
                             val sdk = snapshot.sdkInt.takeIf { it > 0 } ?: Build.VERSION.SDK_INT
                             Text(
                                 text = "ANDROID SDK $sdk · :vpn · ARM64-V8A",
-                                style = TideText.Caption,
+                                style = TideText.MonoCaption,
                             )
                             Text(
                                 text = "CORE: tide07-core (Rust) + Concord",
-                                style = TideText.Caption,
+                                style = TideText.MonoCaption,
                             )
                         }
                     }
@@ -611,7 +651,7 @@ private fun ColophonBadge(text: String) {
     ) {
         Text(
             text = text,
-            style = TideText.Caption.copy(color = cs.onSurfaceVariant),
+            style = TideText.MonoCaption.copy(color = cs.onSurfaceVariant),
             modifier = Modifier.padding(horizontal = 8.dp, vertical = 3.dp),
         )
     }

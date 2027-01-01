@@ -25,6 +25,7 @@ import androidx.compose.foundation.layout.windowInsetsPadding
 import androidx.compose.material.icons.Icons
 import androidx.compose.material.icons.outlined.Close
 import androidx.compose.material3.Icon
+import androidx.compose.material3.MaterialTheme
 import androidx.compose.material3.Text
 import androidx.compose.runtime.Composable
 import androidx.compose.runtime.DisposableEffect
@@ -47,7 +48,6 @@ import com.google.zxing.DecodeHintType
 import com.google.zxing.MultiFormatReader
 import com.google.zxing.PlanarYUVLuminanceSource
 import com.google.zxing.common.HybridBinarizer
-import com.kray7erld.tide07.ui.theme.TideColors
 import com.kray7erld.tide07.ui.theme.TideRadii
 import com.kray7erld.tide07.ui.theme.TideText
 import java.util.concurrent.Executors
@@ -58,6 +58,8 @@ fun QrScannerDialog(
     onResult: (String) -> Unit,
     onDismiss: () -> Unit,
 ) {
+    val cs = MaterialTheme.colorScheme
+    val floatBg = cs.surfaceContainer.copy(alpha = 0.96f)
     val lifecycleOwner = LocalLifecycleOwner.current
     val analyzerExecutor = remember { Executors.newSingleThreadExecutor() }
     val delivered = remember { AtomicBoolean(false) }
@@ -164,7 +166,7 @@ fun QrScannerDialog(
 
                 // Subtle 1px inner frame
                 drawRect(
-                    color = TideColors.RuleStrong,
+                    color = cs.outline,
                     topLeft = Offset(left, top),
                     size = Size(boxSize, boxSize),
                     style = androidx.compose.ui.graphics.drawscope.Stroke(width = 1.dp.toPx()),
@@ -173,7 +175,7 @@ fun QrScannerDialog(
                 // 4 corner Swiss precision L-brackets
                 val cornerLen = 22.dp.toPx()
                 val stroke = 2.dp.toPx()
-                val accent = TideColors.Accent
+                val accent = cs.primary
                 // Top-left
                 drawLine(accent, Offset(left, top), Offset(left + cornerLen, top), stroke)
                 drawLine(accent, Offset(left, top), Offset(left, top + cornerLen), stroke)
@@ -204,20 +206,20 @@ fun QrScannerDialog(
                 ) {
                     Text(
                         text = "扫码导入",
-                        style = TideText.Title,
+                        style = TideText.TitleMedium,
                     )
                     Box(
                         modifier = Modifier
                             .size(38.dp)
                             .clip(TideRadii.Control)
-                            .background(TideColors.FloatBg)
+                            .background(floatBg)
                             .clickable(onClick = onDismiss),
                         contentAlignment = Alignment.Center,
                     ) {
                         Icon(
                             imageVector = Icons.Outlined.Close,
                             contentDescription = "关闭",
-                            tint = TideColors.Ink,
+                            tint = cs.onSurface,
                             modifier = Modifier.size(18.dp),
                         )
                     }
@@ -225,9 +227,9 @@ fun QrScannerDialog(
 
                 Text(
                     text = "对准订阅二维码，离线识别后自动填入",
-                    style = TideText.Caption.copy(color = TideColors.Ink),
+                    style = TideText.LabelMedium.copy(color = cs.onSurface),
                     modifier = Modifier
-                        .background(TideColors.FloatBg, TideRadii.Control)
+                        .background(floatBg, TideRadii.Control)
                         .padding(horizontal = 12.dp, vertical = 8.dp),
                 )
             }

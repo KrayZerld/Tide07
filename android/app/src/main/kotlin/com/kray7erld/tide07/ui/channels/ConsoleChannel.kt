@@ -1,12 +1,14 @@
 package com.kray7erld.tide07.ui.channels
 
+import android.content.ClipData
+import android.content.ClipboardManager
+import android.content.Context
 import androidx.compose.animation.animateColorAsState
 import androidx.compose.animation.animateContentSize
-import androidx.compose.animation.core.Animatable
-import androidx.compose.animation.core.Spring
 import androidx.compose.animation.core.animateDpAsState
-import androidx.compose.animation.core.spring
+import androidx.compose.animation.core.animateFloatAsState
 import androidx.compose.animation.core.tween
+import androidx.compose.foundation.Canvas
 import androidx.compose.foundation.background
 import androidx.compose.foundation.clickable
 import androidx.compose.foundation.interaction.MutableInteractionSource
@@ -16,7 +18,6 @@ import androidx.compose.foundation.layout.BoxWithConstraints
 import androidx.compose.foundation.layout.Column
 import androidx.compose.foundation.layout.ExperimentalLayoutApi
 import androidx.compose.foundation.layout.FlowRow
-import androidx.compose.foundation.layout.PaddingValues
 import androidx.compose.foundation.layout.Row
 import androidx.compose.foundation.layout.Spacer
 import androidx.compose.foundation.layout.WindowInsets
@@ -27,22 +28,19 @@ import androidx.compose.foundation.layout.height
 import androidx.compose.foundation.layout.navigationBars
 import androidx.compose.foundation.layout.offset
 import androidx.compose.foundation.layout.padding
+import androidx.compose.foundation.layout.size
 import androidx.compose.foundation.layout.width
 import androidx.compose.foundation.layout.windowInsetsPadding
 import androidx.compose.foundation.rememberScrollState
 import androidx.compose.foundation.selection.selectable
 import androidx.compose.foundation.verticalScroll
-import androidx.compose.material3.ButtonDefaults
-import androidx.compose.material3.ExperimentalMaterial3Api
-import androidx.compose.material3.FilledTonalButton
+import androidx.compose.material.icons.Icons
+import androidx.compose.material.icons.outlined.KeyboardArrowDown
 import androidx.compose.material3.HorizontalDivider
-import androidx.compose.material3.LinearProgressIndicator
+import androidx.compose.material3.Icon
 import androidx.compose.material3.MaterialTheme
 import androidx.compose.material3.Surface
 import androidx.compose.material3.Text
-import androidx.compose.material3.pulltorefresh.PullToRefreshBox
-import androidx.compose.material3.pulltorefresh.PullToRefreshDefaults
-import androidx.compose.material3.pulltorefresh.rememberPullToRefreshState
 import androidx.compose.runtime.Composable
 import androidx.compose.runtime.LaunchedEffect
 import androidx.compose.runtime.derivedStateOf
@@ -51,12 +49,20 @@ import androidx.compose.runtime.mutableStateOf
 import androidx.compose.runtime.remember
 import androidx.compose.runtime.saveable.rememberSaveable
 import androidx.compose.runtime.setValue
-import androidx.compose.runtime.snapshotFlow
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.draw.clip
-import androidx.compose.ui.graphics.graphicsLayer
+import androidx.compose.ui.draw.rotate
+import androidx.compose.ui.geometry.Offset
+import androidx.compose.ui.graphics.Brush
+import androidx.compose.ui.graphics.Color
+import androidx.compose.ui.graphics.Path
+import androidx.compose.ui.graphics.PathEffect
+import androidx.compose.ui.graphics.StrokeCap
+import androidx.compose.ui.graphics.StrokeJoin
+import androidx.compose.ui.graphics.drawscope.Stroke
 import androidx.compose.ui.hapticfeedback.HapticFeedbackType
+import androidx.compose.ui.platform.LocalContext
 import androidx.compose.ui.platform.LocalDensity
 import androidx.compose.ui.platform.LocalHapticFeedback
 import androidx.compose.ui.semantics.Role
@@ -68,6 +74,7 @@ import androidx.compose.ui.text.style.TextOverflow
 import androidx.compose.ui.unit.dp
 import androidx.compose.ui.unit.sp
 import androidx.lifecycle.compose.collectAsStateWithLifecycle
+import com.kray7erld.tide07.ui.components.TidePullRefreshBox
 import com.kray7erld.tide07.ui.model.CorePhase
 import com.kray7erld.tide07.ui.model.ExitIpInfo
 import com.kray7erld.tide07.ui.model.ServiceProbeItem
@@ -77,12 +84,12 @@ import com.kray7erld.tide07.ui.model.TrafficState
 import com.kray7erld.tide07.ui.model.TunnelMode
 import com.kray7erld.tide07.ui.shell.FloatingNavClearance
 import com.kray7erld.tide07.ui.state.TideViewModel
-import com.kray7erld.tide07.ui.theme.TideColors
 import com.kray7erld.tide07.ui.theme.TideMotion
 import com.kray7erld.tide07.ui.theme.TideRadii
 import com.kray7erld.tide07.ui.theme.TideText
-import kotlinx.coroutines.flow.collectLatest
-import kotlinx.coroutines.flow.filter
+import com.kray7erld.tide07.ui.theme.TideTheme
+
+import kotlin.math.sqrt
 
 private val LIVE_SERVICE_PLACEHOLDERS = listOf(
     "Google", "GitHub", "YouTube", "ChatGPT", "Claude", "Gemini", "Netflix", "Disney+",
@@ -96,7 +103,6 @@ private val DEFAULT_SERVICE_PLACEHOLDERS = listOf(
     "Muse",
 )
 
-@OptIn(ExperimentalMaterial3Api::class)
 @Composable
 fun ConsoleChannel(
     viewModel: TideViewModel,
@@ -105,16 +111,19 @@ fun ConsoleChannel(
     val cs = MaterialTheme.colorScheme
     val snapshot by viewModel.snapshot.collectAsStateWithLifecycle()
     val traffic by viewModel.traffic.collectAsStateWithLifecycle()
-    val groups by viewModel.proxyGroups.collectAsStateWithLifecycle()
-    val delayState by viewModel.delayState.collectAsStateWithLifecycle()
+    val liveGroups by viewModel.proxyGroups.collectAsStateWithLifecycle()
+    val cachedGroups by viewModel.lastKnownGroups.collectAsStateWithLifecycle()
+    val groups = liveGroups.ifEmpty { cachedGroups }
     val exitIp by viewModel.exitIp.collectAsStateWithLifecycle()
     val exitStale by viewModel.exitStale.collectAsStateWithLifecycle()
     val services by viewModel.serviceProbes.collectAsStateWithLifecycle()
     val probingIp by viewModel.probingExitIp.collectAsStateWithLifecycle()
     val probingServices = services.running
     val primaryName by viewModel.primaryGroupName.collectAsStateWithLifecycle()
-    val tunnelBusy by viewModel.tunnelBusy.collectAsStateWithLifecycle()
+    val cachedPrimaryName by viewModel.lastKnownPrimaryGroupName.collectAsStateWithLifecycle()
+    val effectivePrimaryName = if (liveGroups.isNotEmpty()) primaryName else (primaryName ?: cachedPrimaryName)
     val haptic = LocalHapticFeedback.current
+    val context = LocalContext.current
 
     val scrollState = rememberScrollState()
     val isScrolled by remember { derivedStateOf { scrollState.value > 0 } }
@@ -122,69 +131,25 @@ fun ConsoleChannel(
         onScrollStateChanged(isScrolled)
     }
 
-    val pullRefreshState = rememberPullToRefreshState()
-    var pulled by remember { mutableStateOf(false) }
-    val isRefreshing = pulled && (probingIp || probingServices)
-    LaunchedEffect(isRefreshing, pulled) { if (!isRefreshing) pulled = false }
-    val maxPullPx = with(LocalDensity.current) { 72.dp.toPx() }
-    val bounce = remember { Animatable(0f) }
-    LaunchedEffect(pullRefreshState, isRefreshing) {
-        snapshotFlow { pullRefreshState.isAnimating }
-            .filter { it || isRefreshing || bounce.value > 0f }
-            .collectLatest { settling ->
-                if (isRefreshing || (settling && bounce.value == 0f)) {
-                    bounce.snapTo(pullRefreshState.distanceFraction.coerceIn(0f, 1.5f))
-                }
-                bounce.animateTo(
-                    if (isRefreshing) 0.72f else 0f,
-                    spring(dampingRatio = 0.78f, stiffness = Spring.StiffnessMediumLow),
-                )
-            }
-    }
-
-    val primaryGroup = groups.firstOrNull { it.name == primaryName }
+    val primaryGroup = groups.firstOrNull { it.name == effectivePrimaryName } ?: groups.firstOrNull()
 
     val isRunning = snapshot.phase == CorePhase.RUNNING
-    val isStandby = snapshot.phase == CorePhase.STANDBY
     val isFaulted = snapshot.phase == CorePhase.FAULTED
-    val isStarting = tunnelBusy || snapshot.phase.isBusy
     val faultError = snapshot.lastError?.takeIf { it.isNotBlank() }
 
     val activeNodeName = primaryGroup?.now?.ifBlank { null }
     val activeNodeLabel = activeNodeName
         ?: if (snapshot.profiles.isEmpty()) "未导入订阅" else "选择节点"
 
-    val activeNodeDelayMs = activeNodeName?.let(delayState::currentDelay)
-
-    PullToRefreshBox(
-        isRefreshing = isRefreshing,
-        onRefresh = {
-            haptic.performHapticFeedback(HapticFeedbackType.TextHandleMove)
-            pulled = true
-            viewModel.probeDiagnostics()
-        },
-        state = pullRefreshState,
+    TidePullRefreshBox(
+        onRefresh = { viewModel.probeDiagnostics() },
         modifier = Modifier
             .fillMaxSize()
             .background(cs.surface),
-        indicator = {
-            PullToRefreshDefaults.Indicator(
-                state = pullRefreshState,
-                isRefreshing = isRefreshing,
-                containerColor = cs.surfaceContainerHigh,
-                color = cs.primary,
-                modifier = Modifier.align(Alignment.TopCenter),
-            )
-        },
     ) {
         Column(
             modifier = Modifier
                 .fillMaxSize()
-                .graphicsLayer {
-                    val pull = pullRefreshState.distanceFraction
-                    val dragging = !isRefreshing && !pullRefreshState.isAnimating && pull > 0f
-                    translationY = maxPullPx * (if (dragging) pull else bounce.value).coerceIn(0f, 1.5f)
-                }
                 .verticalScroll(scrollState)
                 .windowInsetsPadding(WindowInsets.navigationBars)
                 .padding(
@@ -195,22 +160,23 @@ fun ConsoleChannel(
                 ),
             verticalArrangement = Arrangement.spacedBy(12.dp),
         ) {
-            // 01. Exit Network Card (36sp Hero IP + compact bottom bar for active node & live rate)
+            // 01. Exit Network Card (fixed IPv4-relative height IP hero + fixed 2-line metadata + single-line node/rate bar)
             ExitNetworkCard(
                 exitIp = exitIp,
                 probingIp = probingIp,
                 stale = exitStale,
                 nodeLabel = activeNodeLabel,
-                delayMs = activeNodeDelayMs,
-                historyLabel = activeNodeName?.let(delayState::historyLabel),
                 isRunning = isRunning,
-                isStarting = isStarting,
-                isStandby = isStandby,
                 isFaulted = isFaulted,
                 faultError = faultError,
                 traffic = traffic,
+                onCopyIp = { ip ->
+                    val cm = context.getSystemService(Context.CLIPBOARD_SERVICE) as? ClipboardManager
+                    cm?.setPrimaryClip(ClipData.newPlainText("tide07-exit-ip", ip))
+                    haptic.performHapticFeedback(HapticFeedbackType.TextHandleMove)
+                    viewModel.toast("已复制出口 IP")
+                },
                 onNodeClick = { viewModel.selectChannel(TideChannel.PROXIES) },
-                onExitStandby = viewModel::stopVpn,
             )
 
             // 02. Mode Segmented Pill (44dp height, 999dp radius, #171A20 track inset 4dp, 200ms slider)
@@ -241,28 +207,56 @@ private fun ExitNetworkCard(
     probingIp: Boolean,
     stale: Boolean,
     nodeLabel: String,
-    delayMs: Int?,
-    historyLabel: String?,
     isRunning: Boolean,
-    isStarting: Boolean,
-    isStandby: Boolean,
     isFaulted: Boolean,
     faultError: String?,
     traffic: TrafficState,
+    onCopyIp: (String) -> Unit,
     onNodeClick: () -> Unit,
-    onExitStandby: () -> Unit,
 ) {
     val cs = MaterialTheme.colorScheme
-    val ipText = exitIp?.ip?.ifBlank { null } ?: if (probingIp) "探测中…" else "—"
+    val rawIp = exitIp?.ip?.trim()?.ifBlank { null }
+    val ipText = rawIp ?: if (probingIp) "探测中…" else "—"
+    val isIpv6 = rawIp != null && (rawIp.contains(':') || rawIp.length > 16)
+    val density = LocalDensity.current
+    val ipBoxHeight = with(density) { TideText.IpHero.lineHeight.toDp() }
+    val metaLineHeight = with(density) { TideText.LabelMedium.lineHeight.toDp() }
+    val nodeBarHeight = with(density) { 24.sp.toDp() }
 
-    val metaText = when {
+    val channelMeta = when {
         probingIp && exitIp != null -> "刷新中…"
-        stale -> "上次探测结果"
-        exitIp == null -> null
+        probingIp -> "探测中…"
+        stale -> "上次探测"
+        exitIp == null -> "未探测"
         exitIp.viaTunnel -> "代理出口"
         exitIp.viaProxy -> "待机代理"
         else -> "本机直连"
     }
+    val locationPart = exitIp?.location?.ifBlank { exitIp.country }?.ifBlank { null } ?: "—"
+    val primaryMetaLine = "$locationPart · $channelMeta"
+
+    val ipTypeLabel = when (exitIp?.ipType?.trim()?.lowercase()) {
+        "residential" -> "住宅"
+        "isp" -> "ISP"
+        "datacenter" -> "机房"
+        "vpn" -> "VPN"
+        "proxy" -> "代理"
+        else -> null
+    }
+    val purityLabel = when (exitIp?.purityLevel?.trim()?.lowercase()) {
+        "clean" -> "纯净"
+        "good" -> "良好"
+        "normal" -> "一般"
+        "moderate" -> "一般"
+        "risky" -> "风险"
+        "flagged" -> "高风险"
+        else -> null
+    }
+    val secondaryMetaLine = listOfNotNull(
+        exitIp?.org?.trim()?.ifBlank { null },
+        ipTypeLabel,
+        purityLabel,
+    ).joinToString(" · ").ifBlank { "—" }
 
     Surface(
         modifier = Modifier.fillMaxWidth(),
@@ -276,56 +270,90 @@ private fun ExitNetworkCard(
                 .padding(16.dp),
             verticalArrangement = Arrangement.spacedBy(14.dp),
         ) {
-            // Prominent IP Hero Region (36sp display, 14dp/10dp breathing room, display-only)
+            // Prominent IP Hero Region (fixed IPv4-relative height; IPv6 scales/wraps inside same height; tap IP to copy)
             Column(
                 modifier = Modifier
                     .fillMaxWidth()
-                    .padding(top = 14.dp, bottom = 10.dp),
-                verticalArrangement = Arrangement.spacedBy(8.dp),
+                    .padding(top = 10.dp, bottom = 2.dp),
+                verticalArrangement = Arrangement.spacedBy(6.dp),
             ) {
-                BoxWithConstraints(Modifier.fillMaxWidth()) {
-                    val compact = ipText.length > 16
-                    val style = if (compact) TideText.IpDisplayCompact.copy(fontSize = 22.sp, lineHeight = 28.sp)
-                        else TideText.IpDisplay.copy(fontSize = 36.sp, lineHeight = 42.sp)
+                BoxWithConstraints(
+                    modifier = Modifier
+                        .fillMaxWidth()
+                        .height(ipBoxHeight)
+                        .clip(TideRadii.Control)
+                        .then(
+                            if (rawIp != null) Modifier.clickable { onCopyIp(rawIp) }
+                            else Modifier,
+                        ),
+                    contentAlignment = Alignment.CenterStart,
+                ) {
+                    val baseStyle = if (isIpv6) TideText.IpHeroCompact else TideText.IpHero
                     val measurer = rememberTextMeasurer()
                     val width = constraints.maxWidth
-                    val (display, size) = remember(ipText, width, style, measurer) {
-                        fun measure(value: String) = measurer.measure(value, style, softWrap = false).size.width
-                        val split = compact && measure(ipText) > width
-                        val value = if (split) ipText.chunked((ipText.length + 1) / 2).joinToString("\n") else ipText
-                        val scale = ((width - 2).coerceAtLeast(1).toFloat() / measure(value).coerceAtLeast(1)).coerceAtMost(1f)
-                        value to style.fontSize * scale
+                    val (display, fontSize, lineHeight) = remember(ipText, isIpv6, width, baseStyle, measurer) {
+                        fun measureWidth(value: String) =
+                            measurer.measure(value, baseStyle, softWrap = false).size.width
+                        val split = isIpv6 && measureWidth(ipText) > width
+                        val value = if (split) {
+                            val mid = ipText.length / 2
+                            val colonIdx = ipText.indexOf(':', mid).takeIf { it in 1 until ipText.lastIndex }
+                                ?: ipText.lastIndexOf(':', mid).takeIf { it in 1 until ipText.lastIndex }
+                            if (colonIdx != null) {
+                                ipText.substring(0, colonIdx + 1) + "\n" + ipText.substring(colonIdx + 1)
+                            } else {
+                                ipText.chunked((ipText.length + 1) / 2).joinToString("\n")
+                            }
+                        } else {
+                            ipText
+                        }
+                        val maxLineW = value.lines().maxOf { measureWidth(it) }.coerceAtLeast(1)
+                        val scale = ((width - 2).coerceAtLeast(1).toFloat() / maxLineW).coerceAtMost(1f)
+                        val scaledFont = baseStyle.fontSize * scale
+                        val scaledLine = if (split) (scaledFont * 1.15f) else (baseStyle.lineHeight * scale)
+                        Triple(value, scaledFont, scaledLine)
                     }
                     Text(
                         text = display,
-                        style = style.copy(fontSize = size, lineHeight = size * 1.2f),
-                        color = if (exitIp?.ip?.isNotBlank() == true) cs.onSurface else cs.onSurfaceVariant,
-                        maxLines = 2,
+                        style = baseStyle.copy(fontSize = fontSize, lineHeight = lineHeight),
+                        color = if (rawIp != null) cs.onSurface else cs.onSurfaceVariant,
+                        maxLines = if (isIpv6) 2 else 1,
                         softWrap = false,
+                        overflow = TextOverflow.Clip,
                     )
                 }
 
-                when {
-                    isFaulted && faultError != null -> {
+                // Fixed 2-line IP metadata block for stable card height
+                Column(verticalArrangement = Arrangement.spacedBy(4.dp)) {
+                    Box(
+                        modifier = Modifier
+                            .fillMaxWidth()
+                            .height(metaLineHeight),
+                        contentAlignment = Alignment.CenterStart,
+                    ) {
                         Text(
-                            text = faultError,
-                            style = TideText.LabelMedium.copy(color = TideColors.Danger),
-                            maxLines = 2,
-                            overflow = TextOverflow.Ellipsis,
-                        )
-                    }
-                    !metaText.isNullOrBlank() -> {
-                        Text(
-                            text = metaText,
-                            style = TideText.BodyMuted,
+                            text = if (isFaulted && faultError != null) faultError else primaryMetaLine,
+                            style = TideText.LabelMedium.copy(
+                                color = if (isFaulted && faultError != null) cs.error else cs.onSurfaceVariant,
+                            ),
                             maxLines = 1,
                             overflow = TextOverflow.Ellipsis,
                         )
                     }
-                    else -> {
+                    Box(
+                        modifier = Modifier
+                            .fillMaxWidth()
+                            .height(metaLineHeight),
+                        contentAlignment = Alignment.CenterStart,
+                    ) {
                         Text(
-                            text = "下拉页面探测出口网络与服务连通性",
-                            style = TideText.LabelMedium.copy(color = cs.onSurfaceVariant),
+                            text = secondaryMetaLine,
+                            style = TideText.LabelMedium.copy(
+                                fontWeight = FontWeight.Normal,
+                                color = cs.onSurfaceVariant,
+                            ),
+                            maxLines = 1,
+                            overflow = TextOverflow.Ellipsis,
                         )
                     }
                 }
@@ -333,20 +361,38 @@ private fun ExitNetworkCard(
 
             HorizontalDivider(thickness = 1.dp, color = cs.outlineVariant)
 
+            QuietTideWaveform(
+                downHistory = traffic.downHistory,
+                upHistory = traffic.upHistory,
+                isRunning = isRunning,
+                modifier = Modifier
+                    .fillMaxWidth()
+                    .height(46.dp),
+            )
+
             val sample = traffic.current
             val rate = if (isRunning || sample.downTotal > 0L || sample.upTotal > 0L) {
                 val down = if (isRunning) TideFormat.rate(sample.down) else TideFormat.bytes(sample.downTotal)
                 val up = if (isRunning) TideFormat.rate(sample.up) else TideFormat.bytes(sample.upTotal)
                 "↓$down ↑$up"
-            } else null
-            val node: @Composable (Modifier) -> Unit = { modifier ->
-                Row(
-                    modifier = modifier
+            } else {
+                null
+            }
+
+            Row(
+                modifier = Modifier
+                    .fillMaxWidth()
+                    .height(nodeBarHeight),
+                verticalAlignment = Alignment.CenterVertically,
+                horizontalArrangement = Arrangement.SpaceBetween,
+            ) {
+                Box(
+                    modifier = Modifier
+                        .weight(1f)
+                        .fillMaxHeight()
                         .clip(TideRadii.Control)
-                        .clickable(onClick = onNodeClick)
-                        .padding(vertical = 2.dp),
-                    verticalAlignment = Alignment.CenterVertically,
-                    horizontalArrangement = Arrangement.spacedBy(8.dp),
+                        .clickable(onClick = onNodeClick),
+                    contentAlignment = Alignment.CenterStart,
                 ) {
                     Text(
                         text = nodeLabel,
@@ -356,96 +402,148 @@ private fun ExitNetworkCard(
                         ),
                         maxLines = 1,
                         overflow = TextOverflow.Ellipsis,
-                        modifier = Modifier.weight(1f, fill = false),
                     )
-                    CompactLatencyPill(delayMs, historyLabel)
                 }
-            }
-            BoxWithConstraints(Modifier.fillMaxWidth()) {
-                val rateStyle = TideText.Caption.copy(color = cs.onSurfaceVariant)
-                if (rate != null && maxWidth < 280.dp * LocalDensity.current.fontScale) {
-                    Column(verticalArrangement = Arrangement.spacedBy(4.dp)) {
-                        node(Modifier.fillMaxWidth())
-                        Text(text = rate, style = rateStyle, modifier = Modifier.align(Alignment.End))
-                    }
-                } else {
-                    Row(
-                        modifier = Modifier.fillMaxWidth(),
-                        verticalAlignment = Alignment.CenterVertically,
-                        horizontalArrangement = Arrangement.SpaceBetween,
-                    ) {
-                        node(Modifier.weight(1f))
-                        if (rate != null) {
-                            Spacer(Modifier.width(8.dp))
-                            Text(
-                                text = rate,
-                                style = rateStyle,
-                                modifier = Modifier.weight(0.85f, fill = false),
-                                textAlign = TextAlign.End,
-                                maxLines = 2,
-                                overflow = TextOverflow.Ellipsis,
-                            )
-                        }
-                    }
+                if (rate != null) {
+                    Spacer(Modifier.width(10.dp))
+                    Text(
+                        text = rate,
+                        style = TideText.MonoCaption.copy(color = cs.onSurfaceVariant),
+                        textAlign = TextAlign.End,
+                        maxLines = 1,
+                        softWrap = false,
+                    )
                 }
-            }
-
-            if (isStandby) {
-                Row(
-                    modifier = Modifier.fillMaxWidth(),
-                    horizontalArrangement = Arrangement.End,
-                ) {
-                    FilledTonalButton(
-                        onClick = onExitStandby,
-                        enabled = !isStarting,
-                        shape = TideRadii.Pill,
-                        contentPadding = PaddingValues(horizontal = 14.dp, vertical = 6.dp),
-                        colors = ButtonDefaults.filledTonalButtonColors(
-                            containerColor = cs.surfaceContainerHigh,
-                            contentColor = cs.onSurface,
-                        ),
-                    ) {
-                        Text(text = "退出待机", style = TideText.LabelMedium.copy(color = cs.onSurface))
-                    }
-                }
-            }
-
-            if (isStarting) {
-                LinearProgressIndicator(
-                    modifier = Modifier
-                        .fillMaxWidth()
-                        .height(2.dp)
-                        .clip(TideRadii.Pill),
-                    color = cs.primary,
-                    trackColor = cs.surfaceContainerHigh,
-                )
             }
         }
     }
 }
 
-@Composable
-private fun CompactLatencyPill(delayMs: Int?, historyLabel: String?) {
-    val cs = MaterialTheme.colorScheme
-    val (fg, bg, text) = when {
-        delayMs == null -> Triple(cs.onSurfaceVariant, cs.surfaceContainerHigh, historyLabel ?: "—")
-        delayMs <= 0 -> Triple(TideColors.Danger, TideColors.DangerContainer, "超时")
-        delayMs < 80 -> Triple(TideColors.Success, TideColors.SuccessContainer, "${delayMs} ms")
-        delayMs <= 200 -> Triple(TideColors.Warning, TideColors.WarningContainer, "${delayMs} ms")
-        else -> Triple(TideColors.Danger, TideColors.DangerContainer, "${delayMs} ms")
-    }
+private const val WAVEFORM_SLOTS = 36
+private const val WAVEFORM_MIN_CEILING = 4096f
 
-    Surface(
-        shape = TideRadii.Pill,
-        color = bg,
-        tonalElevation = 0.dp,
-    ) {
-        Text(
-            text = text,
-            style = TideText.Caption.copy(color = fg, fontWeight = FontWeight.Medium),
-            modifier = Modifier.padding(horizontal = 8.dp, vertical = 2.dp),
-            maxLines = 1,
+@Composable
+private fun QuietTideWaveform(
+    downHistory: List<Long>,
+    upHistory: List<Long>,
+    isRunning: Boolean,
+    modifier: Modifier = Modifier,
+) {
+    val cs = MaterialTheme.colorScheme
+    val windowDown = remember(downHistory) { downHistory.takeLast(WAVEFORM_SLOTS) }
+    val windowUp = remember(upHistory) { upHistory.takeLast(WAVEFORM_SLOTS) }
+    val targetMax = remember(windowDown, windowUp) {
+        maxOf(
+            windowDown.maxOrNull() ?: 0L,
+            windowUp.maxOrNull() ?: 0L,
+        ).toFloat().coerceAtLeast(WAVEFORM_MIN_CEILING)
+    }
+    val animatedMax by animateFloatAsState(
+        targetValue = targetMax,
+        animationSpec = tween(
+            durationMillis = 420,
+            easing = TideMotion.EmphasizedDecelerate,
+        ),
+        label = "tideWaveMax",
+    )
+    val activeProgress by animateFloatAsState(
+        targetValue = if (isRunning) 1f else 0f,
+        animationSpec = tween(
+            durationMillis = 280,
+            easing = TideMotion.EmphasizedDecelerate,
+        ),
+        label = "tideWaveActive",
+    )
+
+    val upColor = cs.onSurfaceVariant.copy(alpha = 0.42f * activeProgress)
+    val primaryColor = cs.primary
+
+    Canvas(modifier = modifier) {
+        val w = size.width
+        val h = size.height
+        val padTop = 4.dp.toPx()
+        val padBottom = 4.dp.toPx()
+        val padEnd = 3.dp.toPx()
+        val baseY = h - padBottom
+        val usableH = (h - padTop - padBottom).coerceAtLeast(1f)
+        val drawW = (w - padEnd).coerceAtLeast(1f)
+        val stepX = drawW / (WAVEFORM_SLOTS - 1)
+        val ceiling = animatedMax.coerceAtLeast(WAVEFORM_MIN_CEILING)
+
+        fun sampleOffsets(samples: List<Long>): List<Offset> {
+            return List(WAVEFORM_SLOTS) { i ->
+                val idx = samples.size - WAVEFORM_SLOTS + i
+                val raw = if (idx >= 0) samples[idx] else 0L
+                val normalized = (raw.toFloat() / ceiling).coerceIn(0f, 1f)
+                val curved = sqrt(normalized) * activeProgress
+                Offset(i * stepX, baseY - curved * usableH)
+            }
+        }
+
+        fun buildSmoothPath(points: List<Offset>): Path {
+            val path = Path()
+            if (points.isEmpty()) return path
+            path.moveTo(points[0].x, points[0].y)
+            for (i in 0 until points.size - 1) {
+                val p0 = points[i]
+                val p1 = points[i + 1]
+                val midX = (p0.x + p1.x) / 2f
+                path.cubicTo(midX, p0.y, midX, p1.y, p1.x, p1.y)
+            }
+            return path
+        }
+
+        val upPts = sampleOffsets(windowUp)
+        val downPts = sampleOffsets(windowDown)
+        val downPath = buildSmoothPath(downPts)
+
+        if (activeProgress > 0.01f && downPts.isNotEmpty()) {
+            val fillPath = Path().apply {
+                addPath(downPath)
+                lineTo(downPts.last().x, baseY)
+                lineTo(downPts.first().x, baseY)
+                close()
+            }
+            drawPath(
+                path = fillPath,
+                brush = Brush.verticalGradient(
+                    colors = listOf(
+                        primaryColor.copy(alpha = 0.14f * activeProgress),
+                        Color.Transparent,
+                    ),
+                    startY = padTop,
+                    endY = baseY,
+                ),
+            )
+            drawPath(
+                path = buildSmoothPath(upPts),
+                color = upColor,
+                style = Stroke(
+                    width = 1.dp.toPx(),
+                    cap = StrokeCap.Round,
+                    join = StrokeJoin.Round,
+                    pathEffect = PathEffect.dashPathEffect(floatArrayOf(5f, 9f), 0f),
+                ),
+            )
+        }
+
+        drawPath(
+            path = downPath,
+            color = primaryColor,
+            style = Stroke(
+                width = 1.5.dp.toPx(),
+                cap = StrokeCap.Round,
+                join = StrokeJoin.Round,
+            ),
         )
+
+        if (downPts.isNotEmpty()) {
+            drawCircle(
+                color = primaryColor,
+                radius = 2.4.dp.toPx(),
+                center = downPts.last(),
+            )
+        }
     }
 }
 
@@ -568,6 +666,14 @@ private fun ServiceConnectivityCard(
         }
     }
     val visibleEntries = if (expanded) allEntries else allEntries.take(2)
+    val arrowRotation by animateFloatAsState(
+        targetValue = if (expanded) 180f else 0f,
+        animationSpec = tween(
+            durationMillis = TideMotion.MicroDurationMs,
+            easing = TideMotion.EmphasizedDecelerate,
+        ),
+        label = "serviceExpandArrow",
+    )
 
     Surface(
         onClick = { expanded = !expanded },
@@ -589,10 +695,35 @@ private fun ServiceConnectivityCard(
                 .padding(16.dp),
             verticalArrangement = Arrangement.spacedBy(12.dp),
         ) {
-            Text(
-                text = if (probingServices) "服务连通性 · 探测中" else "服务连通性",
-                style = TideText.TitleMedium.copy(color = cs.onSurface),
-            )
+            Row(
+                modifier = Modifier.fillMaxWidth(),
+                verticalAlignment = Alignment.CenterVertically,
+                horizontalArrangement = Arrangement.SpaceBetween,
+            ) {
+                Text(
+                    text = "服务连通性",
+                    style = TideText.TitleMedium.copy(color = cs.onSurface),
+                )
+                if (allEntries.size > 2) {
+                    Row(
+                        verticalAlignment = Alignment.CenterVertically,
+                        horizontalArrangement = Arrangement.spacedBy(4.dp),
+                    ) {
+                        Text(
+                            text = "${visibleEntries.size}/${allEntries.size}",
+                            style = TideText.MonoCaption.copy(color = cs.onSurfaceVariant),
+                        )
+                        Icon(
+                            imageVector = Icons.Outlined.KeyboardArrowDown,
+                            contentDescription = if (expanded) "收起" else "展开",
+                            tint = cs.onSurfaceVariant,
+                            modifier = Modifier
+                                .size(18.dp)
+                                .rotate(arrowRotation),
+                        )
+                    }
+                }
+            }
 
             val rows = visibleEntries.chunked(2)
             Column(verticalArrangement = Arrangement.spacedBy(8.dp)) {
@@ -626,6 +757,7 @@ private fun ServiceCell(
     modifier: Modifier = Modifier,
 ) {
     val cs = MaterialTheme.colorScheme
+    val semantic = TideTheme.semantic
     val item = (entry as? ServiceDisplayEntry.Probed)?.item
     val isRestricted = item != null && (item.status == "originals-only" || item.status == "restricted")
     val isUnreachable = item != null && !item.ok && !isRestricted
@@ -634,17 +766,17 @@ private fun ServiceCell(
         item == null -> Triple(cs.onSurfaceVariant, cs.surfaceContainerHigh, if (probing) "探测中…" else "—")
         probing -> Triple(cs.onSurfaceVariant, cs.surfaceContainerHigh,
             item.latencyMs?.let { "$it ms · 探测中…" } ?: "探测中…")
-        isRestricted -> Triple(TideColors.Warning, TideColors.WarningContainer, "受限")
+        isRestricted -> Triple(semantic.warning, semantic.warningContainer, "受限")
         item.ok && item.latencyMs != null -> {
             val ms = item.latencyMs
             when {
-                ms < 80 -> Triple(TideColors.Success, TideColors.SuccessContainer, "${ms} ms")
-                ms <= 200 -> Triple(TideColors.Warning, TideColors.WarningContainer, "${ms} ms")
-                else -> Triple(TideColors.Danger, TideColors.DangerContainer, "${ms} ms")
+                ms < 80 -> Triple(semantic.success, semantic.successContainer, "${ms} ms")
+                ms <= 200 -> Triple(semantic.warning, semantic.warningContainer, "${ms} ms")
+                else -> Triple(cs.error, cs.errorContainer, "${ms} ms")
             }
         }
-        item.ok -> Triple(TideColors.Success, TideColors.SuccessContainer, "可用")
-        else -> Triple(TideColors.Danger, TideColors.DangerContainer, "不可达")
+        item.ok -> Triple(semantic.success, semantic.successContainer, "可用")
+        else -> Triple(cs.error, cs.errorContainer, "不可达")
     }
 
     Surface(
@@ -676,7 +808,7 @@ private fun ServiceCell(
             ) {
                 Text(
                     text = valueText,
-                    style = TideText.Caption.copy(color = pillFg, fontWeight = FontWeight.Medium),
+                    style = TideText.MonoCaption.copy(color = pillFg, fontWeight = FontWeight.Medium),
                     modifier = Modifier.padding(horizontal = 7.dp, vertical = 2.dp),
                     maxLines = 1,
                 )

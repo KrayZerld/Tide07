@@ -37,7 +37,14 @@ internal object VpnCoreCoordinator {
     )
     private lateinit var app: Context
     private var home: File? = null
-    private var ready = false
+    @Volatile private var ready = false
+    private val stopGate = StopGate { stopping, generation ->
+        // Local admission signal only. No RPC, storage or waiting for a transaction.
+        if (ready || !stopping) {
+            Native.nativeDispatch("""{"cmd":"setStopping","stopping":$stopping,"generation":$generation}""")
+        }
+    }
+    private val slowWrites = setOf("importSubscription", "refreshSubscription", "checkAndUpdateGeo")
     private var cleanupRequired = false
     @Volatile private var owner: TideVpnService.Run? = null
     private var monitor: UnderlyingNetworkMonitor? = null
@@ -53,9 +60,14 @@ internal object VpnCoreCoordinator {
         owner?.service?.updateNotification(content)
     }
 
-    fun requestStopAsync() {
-        handler.post {
-            if (owner != null) cleanup()
+    fun requestStopAsync(run: TideVpnService.Run) {
+        stopGate.request()
+        handler.postAtFrontOfQueue {
+            try {
+                if (owner === run) cleanup()
+            } finally {
+                stopGate.complete()
+            }
         }
     }
 
@@ -65,7 +77,7 @@ internal object VpnCoreCoordinator {
     }
     @Volatile private var pending: Launch? = null
 
-    fun expected(token: String) = pending?.token == token
+    fun expected(token: String) = pending?.let { it.token == token && !it.result.isDone } == true
 
     fun attach(token: String, run: TideVpnService.Run?): Boolean =
         pending?.takeIf { it.token == token }?.result?.complete(run) == true
@@ -140,19 +152,22 @@ internal object VpnCoreCoordinator {
         if (raw.bounded() == INVALID) return INVALID
         val command = runCatching { JSONObject(raw) }.getOrNull() ?: return INVALID
         val cmd = command.optString("cmd")
-        if (cmd in setOf("bootstrap", "networkUpdate", "refreshGeoMetadata")) return INVALID
+        if (cmd in setOf("bootstrap", "networkUpdate", "refreshGeoMetadata", "setStopping")) return INVALID
+        val ticket = stopGate.ticket()
+        if (cmd in slowWrites) command.put("ticket", ticket ?: return CONFLICT)
         val serialized = command.toString()
         if (cmd in OFFLOAD_CMDS) {
             if (!networkPermits.tryAcquire()) return CONFLICT
             return try {
                 val readyErr = call { """{"ok":true}""" }
                 if (!readyErr.ok()) return readyErr
+                val groupVersion = notificationTracker.groupVersion()
                 val future = networkIo.submit<String> { safe { Native.nativeDispatch(serialized) } }
                 try {
                     val reply = future.get(60, TimeUnit.SECONDS)
                     if (cmd == "getProxyGroups") {
                         runCatching { JSONObject(reply) }.getOrNull()
-                            ?.let { notificationTracker.applyProxyGroupsReply(it) }
+                            ?.let { notificationTracker.applyProxyGroupsReply(it, groupVersion) }
                             ?.let { owner?.service?.updateNotification(it) }
                     }
                     reply
@@ -167,30 +182,35 @@ internal object VpnCoreCoordinator {
             }
         }
         // Serialize the validated object so duplicate fields cannot bypass the command guard.
-        val reply = call { Native.nativeDispatch(serialized) }
-        if (cmd == "selectProxy" && reply.ok()) {
-            val group = command.optString("group")
-            val proxy = command.optString("proxy")
-            notificationTracker.applySelectProxy(group, proxy)?.let {
-                owner?.service?.updateNotification(it)
+        return call {
+            if (ticket == null || ticket != stopGate.ticket()) return@call CONFLICT
+            val reply = Native.nativeDispatch(serialized)
+            if (reply.ok()) {
+                notificationTracker.applySelectionCommand(command)?.let {
+                    owner?.service?.updateNotification(it)
+                }
             }
+            reply
         }
-        return reply
     }
 
-    fun standby() = call {
-        if (owner != null || cleanupRequired) return@call CONFLICT
-        startChecked {
-            val compiled = Native.nativeDispatch(COMPILE)
-            if (!compiled.ok()) compiled else Native.nativeStartStandby()
+    fun standby(): String {
+        val ticket = stopGate.ticket() ?: return CONFLICT
+        return call {
+            if (owner != null || cleanupRequired || stopGate.ticket() != ticket) return@call CONFLICT
+            startChecked {
+                val compiled = Native.nativeDispatch(COMPILE)
+                if (!compiled.ok()) compiled else Native.nativeStartStandby()
+            }
         }
     }
 
     fun start(raw: String?): String {
+        val ticket = stopGate.ticket() ?: return CONFLICT
         if (raw?.bounded() == INVALID) return INVALID
         val requested = runCatching { TunPlan.parse(raw) }.getOrNull() ?: return INVALID
         return call {
-            if (owner != null || cleanupRequired) return@call CONFLICT
+            if (owner != null || cleanupRequired || stopGate.ticket() != ticket) return@call CONFLICT
             val plan = runCatching { requested.excludingSelf(app.packageName) }.getOrNull()
                 ?: return@call INVALID
             if (VpnService.prepare(app) != null) return@call DENIED
@@ -245,11 +265,22 @@ internal object VpnCoreCoordinator {
         return reply
     }
 
-    fun stop() = call { cleanup() }
+    fun stop() = stopGate.stopping {
+        val task = FutureTask<String> {
+            safe { if (ready) cleanup() else ensureReady() ?: cleanup() }
+        }
+        if (ready) handler.postAtFrontOfQueue(task) else handler.post(task)
+        task.get()
+    }
 
     fun revoke(run: TideVpnService.Run) {
+        stopGate.request()
         handler.postAtFrontOfQueue {
-            if (owner === run) cleanup(forceFinishOnFailure = true) else run.service.finish(run)
+            try {
+                if (owner === run) cleanup(forceFinishOnFailure = true) else run.service.finish(run)
+            } finally {
+                stopGate.complete()
+            }
         }
     }
 
@@ -269,7 +300,7 @@ internal object VpnCoreCoordinator {
         monitor = null
         val run = owner
         run?.revoked = true
-        val result = safe { stopWithRetry() }
+        val result = stopGate.stopping { safe { stopWithRetry() } }
         cleanupRequired = !result.ok()
         if (!cleanupRequired || forceFinishOnFailure) {
             owner = null
