@@ -1,0 +1,14 @@
+<vector xmlns:android="http://schemas.android.com/apk/res/android"
+    android:width="24dp"
+    android:height="24dp"
+    android:viewportWidth="24"
+    android:viewportHeight="24">
+    <!-- Centered monochrome 07 status bar icon -->
+    <path
+        android:fillColor="#FFFFFF"
+        android:fillType="evenOdd"
+        android:pathData="M6.50,4.44H6.84A4.03,4.03 0,0 1,10.87 8.47V15.53A4.03,4.03 0,0 1,6.84 19.56H6.50A4.03,4.03 0,0 1,2.47 15.53V8.47A4.03,4.03 0,0 1,6.50 4.44ZM6.58,6.79H6.75A1.76,1.76 0,0 1,8.51 8.55V15.45A1.76,1.76 0,0 1,6.75 17.21H6.58A1.76,1.76 0,0 1,4.82 15.45V8.55A1.76,1.76 0,0 1,6.58 6.79Z" />
+    <path
+        android:fillColor="#FFFFFF"
+        android:pathData="M12.63,4.44H21.53V6.79L17.33,19.56H14.73L18.76,6.88H14.94V8.72H12.63V4.44Z" />
+</vector>

@@ -3,30 +3,54 @@ package com.kray7erld.tide07.vpn
 import android.app.Notification
 import android.app.NotificationChannel
 import android.app.NotificationManager
+import android.app.PendingIntent
 import android.content.Intent
 import android.net.ConnectivityManager
 import android.net.InetAddresses
 import android.net.VpnService
 import android.os.ParcelFileDescriptor
+import com.kray7erld.tide07.MainActivity
+import com.kray7erld.tide07.R
 import java.net.InetSocketAddress
 
 class TideVpnService : VpnService() {
+    companion object {
+        private const val CHANNEL_ID = "vpn"
+        private const val NOTIFICATION_ID = 7001
+        private const val BRAND_BLUE = 0xFF0284C7.toInt()
+        internal const val ACTION_STOP_VPN = "com.kray7erld.tide07.action.STOP_VPN"
+    }
+
     internal class Run(val service: TideVpnService, val startId: Int) {
         @Volatile var revoked = false
     }
 
     @Volatile private var current: Run? = null
+    private var lastNotification: VpnNotificationContent? = null
     private lateinit var connectivity: ConnectivityManager
+    private lateinit var notificationManager: NotificationManager
 
     override fun onCreate() {
         super.onCreate()
         connectivity = getSystemService(ConnectivityManager::class.java)!!
-        getSystemService(NotificationManager::class.java)!!.createNotificationChannel(
-            NotificationChannel("vpn", "Tide07 VPN", NotificationManager.IMPORTANCE_LOW)
+        notificationManager = getSystemService(NotificationManager::class.java)!!
+        notificationManager.createNotificationChannel(
+            NotificationChannel(CHANNEL_ID, "Tide07 VPN", NotificationManager.IMPORTANCE_LOW).apply {
+                setShowBadge(false)
+            }
         )
     }
 
     override fun onStartCommand(intent: Intent?, flags: Int, startId: Int): Int {
+        if (intent?.action == ACTION_STOP_VPN) {
+            if (current != null) {
+                updateNotification(VpnCoreCoordinator.markStoppingNotification())
+                VpnCoreCoordinator.requestStopAsync()
+            } else {
+                stopSelfResult(startId)
+            }
+            return START_NOT_STICKY
+        }
         val run = Run(this, startId)
         val token = intent?.getStringExtra("token")
         if (token == null || !VpnCoreCoordinator.expected(token)) {
@@ -35,11 +59,9 @@ class TideVpnService : VpnService() {
         }
         current = run
         try {
-            startForeground(7001, Notification.Builder(this, "vpn")
-                .setContentTitle("Tide07 VPN")
-                .setContentText("VPN service active")
-                .setSmallIcon(android.R.drawable.ic_lock_lock)
-                .setOngoing(true).build())
+            val initial = VpnCoreCoordinator.currentNotification()
+            lastNotification = initial
+            startForeground(NOTIFICATION_ID, buildNotification(initial))
             if (!VpnCoreCoordinator.attach(token, run)) finish(run)
         } catch (_: Exception) {
             VpnCoreCoordinator.attach(token, null)
@@ -48,11 +70,67 @@ class TideVpnService : VpnService() {
         return START_NOT_STICKY
     }
 
+    internal fun updateNotification(content: VpnNotificationContent) {
+        mainExecutor.execute {
+            if (current == null || current?.revoked == true) return@execute
+            if (lastNotification == content) return@execute
+            lastNotification = content
+            runCatching {
+                notificationManager.notify(NOTIFICATION_ID, buildNotification(content))
+            }
+        }
+    }
+
+    private fun buildNotification(content: VpnNotificationContent): Notification {
+        val openAppIntent = Intent(this, MainActivity::class.java).apply {
+            addFlags(
+                Intent.FLAG_ACTIVITY_NEW_TASK or
+                    Intent.FLAG_ACTIVITY_SINGLE_TOP or
+                    Intent.FLAG_ACTIVITY_CLEAR_TOP
+            )
+        }
+        val openAppPendingIntent = PendingIntent.getActivity(
+            this,
+            1,
+            openAppIntent,
+            PendingIntent.FLAG_UPDATE_CURRENT or PendingIntent.FLAG_IMMUTABLE,
+        )
+
+        val builder = Notification.Builder(this, CHANNEL_ID)
+            .setContentTitle(content.title)
+            .setContentText(content.text)
+            .setSmallIcon(R.drawable.ic_stat_tide07)
+            .setColor(BRAND_BLUE)
+            .setCategory(Notification.CATEGORY_SERVICE)
+            .setContentIntent(openAppPendingIntent)
+            .setShowWhen(false)
+            .setOnlyAlertOnce(true)
+            .setOngoing(true)
+
+        if (content.showStopAction) {
+            val stopIntent = Intent(this, TideVpnService::class.java).apply {
+                action = ACTION_STOP_VPN
+            }
+            val stopPendingIntent = PendingIntent.getService(
+                this,
+                2,
+                stopIntent,
+                PendingIntent.FLAG_UPDATE_CURRENT or PendingIntent.FLAG_IMMUTABLE,
+            )
+            builder.addAction(
+                Notification.Action.Builder(null, "断开", stopPendingIntent).build()
+            )
+        }
+
+        return builder.build()
+    }
+
     internal fun finish(run: Run) {
         run.revoked = true
         mainExecutor.execute {
             if (current === run) {
                 current = null
+                lastNotification = null
                 stopForeground(STOP_FOREGROUND_REMOVE)
                 stopSelfResult(run.startId)
             }
@@ -70,6 +148,7 @@ class TideVpnService : VpnService() {
     override fun onDestroy() {
         invalidate()
         current = null
+        lastNotification = null
         super.onDestroy()
     }
 

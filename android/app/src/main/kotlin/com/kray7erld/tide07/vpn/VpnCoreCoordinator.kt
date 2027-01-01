@@ -39,8 +39,25 @@ internal object VpnCoreCoordinator {
     private var home: File? = null
     private var ready = false
     private var cleanupRequired = false
-    private var owner: TideVpnService.Run? = null
+    @Volatile private var owner: TideVpnService.Run? = null
     private var monitor: UnderlyingNetworkMonitor? = null
+    private val notificationTracker = VpnNotificationTracker()
+
+    fun currentNotification(): VpnNotificationContent = notificationTracker.current()
+
+    fun markStoppingNotification(): VpnNotificationContent = notificationTracker.markStopping()
+
+    fun onStateJson(payloadJson: String) {
+        val json = runCatching { JSONObject(payloadJson) }.getOrNull() ?: return
+        val content = notificationTracker.applyStateJson(json)
+        owner?.service?.updateNotification(content)
+    }
+
+    fun requestStopAsync() {
+        handler.post {
+            if (owner != null) cleanup()
+        }
+    }
 
     private class Launch {
         val token = UUID.randomUUID().toString()
@@ -132,7 +149,13 @@ internal object VpnCoreCoordinator {
                 if (!readyErr.ok()) return readyErr
                 val future = networkIo.submit<String> { safe { Native.nativeDispatch(serialized) } }
                 try {
-                    future.get(60, TimeUnit.SECONDS)
+                    val reply = future.get(60, TimeUnit.SECONDS)
+                    if (cmd == "getProxyGroups") {
+                        runCatching { JSONObject(reply) }.getOrNull()
+                            ?.let { notificationTracker.applyProxyGroupsReply(it) }
+                            ?.let { owner?.service?.updateNotification(it) }
+                    }
+                    reply
                 } catch (_: TimeoutException) {
                     future.cancel(true)
                     UNAVAILABLE
@@ -144,7 +167,15 @@ internal object VpnCoreCoordinator {
             }
         }
         // Serialize the validated object so duplicate fields cannot bypass the command guard.
-        return call { Native.nativeDispatch(serialized) }
+        val reply = call { Native.nativeDispatch(serialized) }
+        if (cmd == "selectProxy" && reply.ok()) {
+            val group = command.optString("group")
+            val proxy = command.optString("proxy")
+            notificationTracker.applySelectProxy(group, proxy)?.let {
+                owner?.service?.updateNotification(it)
+            }
+        }
+        return reply
     }
 
     fun standby() = call {
@@ -164,6 +195,7 @@ internal object VpnCoreCoordinator {
                 ?: return@call INVALID
             if (VpnService.prepare(app) != null) return@call DENIED
             startChecked {
+                notificationTracker.prepareForStart(runCatching { state() }.getOrNull())
                 val run = launch() ?: return@startChecked UNAVAILABLE
                 owner = run
                 val service = run.service
@@ -195,6 +227,9 @@ internal object VpnCoreCoordinator {
                         if (!response.ok()) CoreEventBridge.onCoreEvent("error", response)
                     }
                     monitor!!.start()
+                    runCatching { notificationTracker.applyStateJson(state()) }
+                        .getOrNull()
+                        ?.let { service.updateNotification(it) }
                 }
                 result
             }

@@ -82,6 +82,9 @@ internal object CoreEventBridge {
             }
             if (next == null) return
             val (name, payload) = next
+            if (name == "state") {
+                runCatching { VpnCoreCoordinator.onStateJson(payload) }
+            }
             val count = callbacks.beginBroadcast()
             try {
                 repeat(count) { index ->
