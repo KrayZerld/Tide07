@@ -271,6 +271,7 @@ pub struct NetworkTuning {
     pub ipv6_enabled: bool,
     pub direct_rules: Vec<String>,
     pub proxy_rules: Vec<String>,
+    pub always_proxy_apps: Vec<String>,
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
@@ -1022,6 +1023,7 @@ pub fn compose_pool_yaml_for_platform(
             base_rules,
             &tuning.direct_rules,
             &tuning.proxy_rules,
+            &tuning.always_proxy_apps,
         ),
     );
 
@@ -1355,6 +1357,49 @@ fn personal_rule_specificity(norm: &str) -> (u8, usize) {
     (1, norm.len())
 }
 
+/// Validates, deduplicates, and sorts Android package names for always-PROXY
+/// `PROCESS-NAME,<pkg>,PROXY` rules.
+pub fn sanitize_always_proxy_apps(raw: &[String]) -> AppResult<Vec<String>> {
+    let mut seen = HashSet::new();
+    let mut out = Vec::new();
+    for entry in raw {
+        let pkg = entry.trim();
+        if pkg.is_empty() {
+            continue;
+        }
+        if pkg.len() > 128
+            || !pkg
+                .bytes()
+                .all(|b| b.is_ascii_alphanumeric() || matches!(b, b'.' | b'_' | b'-'))
+        {
+            return Err(AppError::InvalidInput(format!("无效的应用包名: {pkg}")));
+        }
+        if seen.insert(pkg.to_string()) {
+            out.push(pkg.to_string());
+        }
+    }
+    if out.len() > MAX_PERSONAL_RULES_PER_LIST {
+        return Err(AppError::InvalidInput(format!(
+            "始终代理应用最多支持 {MAX_PERSONAL_RULES_PER_LIST} 个"
+        )));
+    }
+    out.sort();
+    Ok(out)
+}
+
+fn compile_always_proxy_app_rules(apps: &[String], proxy_target: Option<&str>) -> Vec<String> {
+    let Some(target) = proxy_target else {
+        return Vec::new();
+    };
+    let Ok(clean) = sanitize_always_proxy_apps(apps) else {
+        return Vec::new();
+    };
+    clean
+        .into_iter()
+        .map(|pkg| format!("PROCESS-NAME,{pkg},{target}"))
+        .collect()
+}
+
 /// Compiles and orders personal DIRECT + PROXY rules by descending specificity
 /// (exact DOMAIN > longer IP/CIDR > deeper DOMAIN-SUFFIX; stable within ties).
 fn compile_ordered_personal_rules(
@@ -1405,7 +1450,20 @@ pub fn apply_single_profile_tuning_for_platform(
 
 fn rule_contains_windows_process_condition(rule: &str) -> bool {
     let upper = rule.to_ascii_uppercase();
-    upper.contains("PROCESS-NAME,") && upper.contains(".EXE")
+    let mut rest = upper.as_str();
+    while let Some(idx) = rest.find("PROCESS-NAME,") {
+        let after = &rest[idx + "PROCESS-NAME,".len()..];
+        let payload = after
+            .split([',', ')'])
+            .next()
+            .unwrap_or_default()
+            .trim();
+        if payload.ends_with(".EXE") {
+            return true;
+        }
+        rest = after;
+    }
+    false
 }
 
 /// Adapts a compiled Clash/Concord YAML document for Android TUN execution:
@@ -1513,13 +1571,20 @@ pub fn apply_single_profile_tuning(raw_yaml: &str, tuning: &NetworkTuning) -> Ap
         ensure_dns_enhancements(dns_map, tuning.ipv6_enabled);
     }
 
-    if !tuning.direct_rules.is_empty() || !tuning.proxy_rules.is_empty() {
+    if !tuning.direct_rules.is_empty()
+        || !tuning.proxy_rules.is_empty()
+        || !tuning.always_proxy_apps.is_empty()
+    {
         let primary_proxy_group = find_primary_proxy_group(map);
-        let compiled = compile_ordered_personal_rules(
+        let mut compiled = compile_ordered_personal_rules(
             &tuning.direct_rules,
             &tuning.proxy_rules,
             primary_proxy_group.as_deref(),
         );
+        compiled.extend(compile_always_proxy_app_rules(
+            &tuning.always_proxy_apps,
+            primary_proxy_group.as_deref(),
+        ));
         if !compiled.is_empty() {
             let mut injected: Vec<Yaml> = compiled.into_iter().map(Yaml::String).collect();
             let existing = map
@@ -1672,6 +1737,7 @@ fn build_preset_rules(
     base_rules: Option<&[String]>,
     direct_rules: &[String],
     proxy_rules: &[String],
+    always_proxy_apps: &[String],
 ) -> Yaml {
     match preset {
         RulesetPreset::BuiltinV1 => {
@@ -1683,11 +1749,15 @@ fn build_preset_rules(
                     &owned_default
                 }
             };
-            let personal = compile_ordered_personal_rules(
+            let mut personal = compile_ordered_personal_rules(
                 direct_rules,
                 proxy_rules,
                 Some(UNIFIED_PROXY_GROUP),
             );
+            personal.extend(compile_always_proxy_app_rules(
+                always_proxy_apps,
+                Some(UNIFIED_PROXY_GROUP),
+            ));
             let mut combined = Vec::with_capacity(personal.len() + effective_rules.len());
             // Personal routing overrides always take highest precedence at the very top.
             for rule in personal {
@@ -2088,6 +2158,7 @@ proxies:
                 ipv6_enabled: false,
                 direct_rules: vec![],
                 proxy_rules: vec![],
+                always_proxy_apps: vec![],
             },
         )
         .unwrap();
@@ -2166,6 +2237,7 @@ proxies:
                 ipv6_enabled: true,
                 direct_rules: vec![],
                 proxy_rules: vec![],
+                always_proxy_apps: vec![],
             },
         )
         .unwrap();
@@ -2230,6 +2302,7 @@ proxies:
             ipv6_enabled: false,
             direct_rules: direct,
             proxy_rules: proxy,
+            always_proxy_apps: vec!["com.example.alwaysproxy".into()],
         };
 
         // Pool mode precedence: after private/NCSI, before AI/Steam/CN
@@ -2317,7 +2390,7 @@ rules:
 
     #[test]
     fn builtin_rules_order_domestic_microsoft_and_ocsp_before_geolocation_not_cn() {
-        let rules_yaml = build_preset_rules(RulesetPreset::BuiltinV1, None, &[], &[]);
+        let rules_yaml = build_preset_rules(RulesetPreset::BuiltinV1, None, &[], &[], &[]);
         let rules: Vec<&str> = rules_yaml
             .as_vec()
             .unwrap()
@@ -2542,6 +2615,15 @@ proxies:
 
         assert!(!composed.yaml.contains("steam.exe"));
         assert!(!composed.yaml.contains("steamwebhelper.exe"));
+        assert!(!rule_contains_windows_process_condition(
+            "PROCESS-NAME,com.executor.client,PROXY"
+        ));
+        assert!(rule_contains_windows_process_condition(
+            "PROCESS-NAME,steam.exe,STEAM"
+        ));
+        assert!(rule_contains_windows_process_condition(
+            "AND,((PROCESS-NAME,steamwebhelper.exe),(DOMAIN,store.steampowered.com)),STEAM"
+        ));
         assert!(composed.yaml.contains("find-process-mode: always"));
         assert!(composed.yaml.contains("enhanced-mode: fake-ip"));
         assert!(composed.yaml.contains("198.18.0.1/16"));

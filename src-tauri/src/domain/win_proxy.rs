@@ -187,11 +187,22 @@ fn loopback_listener_matches(port: u16, expected_pid: Option<u32>) -> AppResult<
     }
 }
 
+#[derive(Debug)]
 pub(crate) enum ProxyGuard {
     Manual,
     Strict,
     Silent(ProxySnapshot),
+    SilentDeadLoopback {
+        initial: ProxySnapshot,
+        ports: Vec<u16>,
+    },
     Resume(Box<ProxyRecoveryRecord>, u16),
+}
+
+#[derive(Debug)]
+pub(crate) enum SilentBootCheck {
+    Allow(ProxyGuard),
+    Skip(String),
 }
 
 fn manual_server(snapshot: &ProxySnapshot) -> Option<&str> {
@@ -201,10 +212,69 @@ fn manual_server(snapshot: &ProxySnapshot) -> Option<&str> {
         .filter(|s| snapshot.proxy_enable != 0 && !s.trim().is_empty())
 }
 
+/// Extracts unique IPv4 loopback proxy ports when `server` points strictly to
+/// explicit `127.0.0.1:<port>` entries (including WinINet per-scheme lists such
+/// as `http=127.0.0.1:7890;https=127.0.0.1:7890`).
+///
+/// Intentionally excludes `localhost` because Windows `GetExtendedTcpTable(AF_INET)`
+/// cannot observe IPv6-only `[::1]` listeners, and restricts scheme keys/prefixes to
+/// known WinINet proxy protocols so unknown syntax fails closed.
+fn parse_loopback_proxy_ports(server: &str) -> Option<Vec<u16>> {
+    let mut ports = Vec::new();
+    for raw_entry in server.split(';') {
+        let entry = raw_entry.trim();
+        if entry.is_empty() {
+            continue;
+        }
+        let endpoint = match entry.split_once('=') {
+            Some((proto, rhs)) => {
+                let p = proto.trim();
+                if !matches!(
+                    p.to_ascii_lowercase().as_str(),
+                    "http" | "https" | "socks" | "socks5" | "ftp"
+                ) {
+                    return None;
+                }
+                rhs.trim()
+            }
+            None => entry,
+        };
+        let without_scheme = match endpoint.split_once("://") {
+            Some((scheme, rest)) => {
+                if !matches!(
+                    scheme.trim().to_ascii_lowercase().as_str(),
+                    "http" | "https" | "socks" | "socks5"
+                ) {
+                    return None;
+                }
+                rest
+            }
+            None => endpoint,
+        }
+        .trim_end_matches('/');
+        let (host, port_str) = without_scheme.rsplit_once(':')?;
+        if host != "127.0.0.1" {
+            return None;
+        }
+        let port = port_str.parse::<u16>().ok()?;
+        if port == 0 {
+            return None;
+        }
+        if !ports.contains(&port) {
+            ports.push(port);
+        }
+    }
+    if ports.is_empty() {
+        None
+    } else {
+        Some(ports)
+    }
+}
+
 pub(crate) fn silent_boot_guard(
     backup_path: &Path,
     ports: std::ops::RangeInclusive<u16>,
-) -> AppResult<Option<ProxyGuard>> {
+) -> AppResult<SilentBootCheck> {
     let current = read_current_proxy()?;
     let record = if manual_server(&current).is_some() {
         fs::read(backup_path)
@@ -227,56 +297,111 @@ fn silent_candidate(
     ports: std::ops::RangeInclusive<u16>,
     record: Option<ProxyRecoveryRecord>,
     identity: impl FnOnce() -> AppResult<(String, String)>,
-    listening: impl FnOnce(u16) -> AppResult<bool>,
-) -> AppResult<Option<ProxyGuard>> {
+    mut listening: impl FnMut(u16) -> AppResult<bool>,
+) -> AppResult<SilentBootCheck> {
     if current
         .auto_config_url
         .as_deref()
         .is_some_and(|s| !s.trim().is_empty())
     {
-        return Ok(None);
+        return Ok(SilentBootCheck::Skip(
+            "静默启动未自动连接：检测到系统已配置 PAC 自动代理脚本。".to_string(),
+        ));
     }
     if let Some(server) = manual_server(&current) {
-        let Some(record) = record else {
-            return Ok(None);
-        };
-        let (sid, machine) = identity()?;
-        if record.version != 1
-            || record.session_id.trim().is_empty()
-            || record.owner_sid != sid
-            || record.machine_id != machine
-            || !matches!(
-                record.phase,
-                RecoveryPhase::Applying | RecoveryPhase::Applied
-            )
-            || record.applied != current
-            || evaluate_recovery_decision(&record, &current) != RecoveryDecision::RestoreToBefore
-        {
-            return Ok(None);
+        if let Some(record) = record {
+            let (sid, machine) = identity()?;
+            let valid_resume = record.version == 1
+                && !record.session_id.trim().is_empty()
+                && record.owner_sid == sid
+                && record.machine_id == machine
+                && matches!(
+                    record.phase,
+                    RecoveryPhase::Applying | RecoveryPhase::Applied
+                )
+                && record.applied == current
+                && evaluate_recovery_decision(&record, &current)
+                    == RecoveryDecision::RestoreToBefore;
+            if valid_resume {
+                if let Some(port) = ports
+                    .into_iter()
+                    .find(|p| server == format!("127.0.0.1:{p}"))
+                {
+                    if listening(port)? {
+                        return Ok(SilentBootCheck::Skip(format!(
+                            "静默启动未自动连接：本机代理端口 {port} 已被其他程序占用。"
+                        )));
+                    }
+                    return Ok(SilentBootCheck::Allow(ProxyGuard::Resume(
+                        Box::new(record),
+                        port,
+                    )));
+                }
+            }
+            return Ok(SilentBootCheck::Skip(
+                "静默启动未自动连接：检测到残留的系统代理恢复记录与当前状态不一致。".to_string(),
+            ));
         }
-        let Some(port) = ports
-            .into_iter()
-            .find(|p| server == format!("127.0.0.1:{p}"))
-        else {
-            return Ok(None);
-        };
-        if listening(port)? {
-            return Ok(None);
+
+        // No active Tide07 recovery record: allow taking over dead loopback proxy
+        // entries (e.g. stale `127.0.0.1:7890` left by a previous proxy tool)
+        // only when none of the referenced loopback ports has an active listener.
+        if let Some(loopback_ports) = parse_loopback_proxy_ports(server) {
+            for &port in &loopback_ports {
+                if listening(port)? {
+                    return Ok(SilentBootCheck::Skip(format!(
+                        "静默启动未自动连接：检测到本机代理端口 {port} 正在运行。"
+                    )));
+                }
+            }
+            tracing::info!(
+                ports = ?loopback_ports,
+                "taking over dead loopback system proxy on silent boot (no active listener)"
+            );
+            return Ok(SilentBootCheck::Allow(ProxyGuard::SilentDeadLoopback {
+                initial: current,
+                ports: loopback_ports,
+            }));
         }
-        return Ok(Some(ProxyGuard::Resume(Box::new(record), port)));
+
+        return Ok(SilentBootCheck::Skip(
+            "静默启动未自动连接：检测到外部系统代理已启用。".to_string(),
+        ));
     }
-    Ok(Some(ProxyGuard::Silent(current)))
+    Ok(SilentBootCheck::Allow(ProxyGuard::Silent(current)))
 }
 
 impl ProxyGuard {
-    // The caller has verified the sidecar PID for this exact port.
+    // The caller has verified the sidecar PID for `port`.
     fn allows(&self, current: &ProxySnapshot, port: u16) -> bool {
         match self {
             Self::Manual => true,
             Self::Strict => manual_server(current).is_none(),
             Self::Silent(initial) => current == initial,
+            Self::SilentDeadLoopback { initial, .. } => current == initial,
             Self::Resume(record, required) => current == &record.applied && *required == port,
         }
+    }
+
+    fn verify_dead_ports_before_commit(
+        &self,
+        owned_port: u16,
+        mut listening: impl FnMut(u16) -> AppResult<bool>,
+    ) -> AppResult<()> {
+        if let Self::SilentDeadLoopback { ports, .. } = self {
+            for &p in ports {
+                // `owned_port` is already verified by the caller to belong to our Concord sidecar.
+                if p == owned_port {
+                    continue;
+                }
+                if listening(p)? {
+                    return Err(AppError::Conflict(format!(
+                        "检测到外部代理已在端口 {p} 启动，已取消静默接管。"
+                    )));
+                }
+            }
+        }
+        Ok(())
     }
 }
 
@@ -392,7 +517,7 @@ pub(crate) fn apply_system_proxy_before_write(
     write_bytes_atomic(backup_path, &bytes)?;
 
     // Narrow cross-process TOCTOU window (e.g. concurrent FlClash startup): re-check
-    // current proxy snapshot immediately before writing the registry.
+    // current proxy snapshot AND verify dead loopback ports are still idle before writing.
     if !matches!(guard, ProxyGuard::Manual) {
         let recheck = read_current_proxy()?;
         if recheck != record.before {
@@ -400,6 +525,12 @@ pub(crate) fn apply_system_proxy_before_write(
             return Err(AppError::Conflict(
                 "检测到外部系统代理在提交前发生变化，已取消开机静默自动连接。".to_string(),
             ));
+        }
+        if let Err(err) =
+            guard.verify_dead_ports_before_commit(port, |p| loopback_listener_matches(p, None))
+        {
+            let _ = fs::remove_file(backup_path);
+            return Err(err);
         }
     }
 
@@ -736,8 +867,8 @@ mod tests {
             auto_config_url: None,
         };
         let record = sample_record(RecoveryPhase::Applied);
-        let candidate = |s: &ProxySnapshot, history, busy| {
-            silent_candidate(
+        let candidate = |s: &ProxySnapshot, history, busy| -> Option<ProxyGuard> {
+            match silent_candidate(
                 s.clone(),
                 7890..=7910,
                 history,
@@ -745,10 +876,47 @@ mod tests {
                 |_| Ok(busy),
             )
             .unwrap()
+            {
+                SilentBootCheck::Allow(guard) => Some(guard),
+                SilentBootCheck::Skip(_) => None,
+            }
         };
-        assert!(candidate(&s, None, false).is_none());
+        // Dead loopback proxy (no active listener, no recovery record) can be taken over safely.
+        assert!(candidate(&s, None, true).is_none());
+        let dead_guard = candidate(&s, None, false).unwrap();
+        assert!(dead_guard.allows(&s, 7890));
+        // If another proxy (e.g. FlClash) grabs 7890 before commit while Tide07 picked 7891, abort!
+        assert!(dead_guard
+            .verify_dead_ports_before_commit(7891, |p| Ok(p == 7890))
+            .is_err());
+        // If Tide07 itself bound 7890 (owned_port == 7890), commit is allowed.
+        assert!(dead_guard
+            .verify_dead_ports_before_commit(7890, |p| Ok(p == 7890))
+            .is_ok());
+        // Per-scheme dead loopback proxy is accepted for explicit 127.0.0.1, rejected for localhost/unknown scheme.
+        let per_scheme = ProxySnapshot {
+            proxy_server: Some("http=127.0.0.1:7890;https=127.0.0.1:7891".into()),
+            ..s.clone()
+        };
+        assert!(candidate(&per_scheme, None, false).is_some());
+        assert!(candidate(&per_scheme, None, true).is_none());
+        for rejected in [
+            "localhost:7890",
+            "unknown=127.0.0.1:7890",
+            "garbage://127.0.0.1:7890",
+            "192.168.0.1:7890",
+        ] {
+            let bad_snap = ProxySnapshot {
+                proxy_server: Some(rejected.into()),
+                ..s.clone()
+            };
+            assert!(
+                candidate(&bad_snap, None, false).is_none(),
+                "expected skip for {rejected}"
+            );
+        }
+
         s = record.applied.clone();
-        assert!(candidate(&s, None, false).is_none());
         for bad in [
             ProxyRecoveryRecord {
                 owner_sid: "foreign".into(),

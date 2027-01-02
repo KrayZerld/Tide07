@@ -4,12 +4,19 @@ import android.content.Context
 import android.content.Intent
 import android.content.pm.ApplicationInfo
 import android.content.pm.PackageManager
+import android.graphics.Bitmap
+import android.graphics.Canvas
 import android.net.Uri
 import android.os.Build
+import android.os.PowerManager
 import android.provider.Settings
+import android.util.LruCache
+import androidx.activity.compose.rememberLauncherForActivityResult
+import androidx.activity.result.contract.ActivityResultContracts
 import androidx.compose.animation.animateColorAsState
 import androidx.compose.animation.core.animateDpAsState
 import androidx.compose.animation.core.tween
+import androidx.compose.foundation.Image
 import androidx.compose.foundation.background
 import androidx.compose.foundation.clickable
 import androidx.compose.foundation.interaction.MutableInteractionSource
@@ -26,7 +33,6 @@ import androidx.compose.foundation.layout.fillMaxHeight
 import androidx.compose.foundation.layout.fillMaxSize
 import androidx.compose.foundation.layout.fillMaxWidth
 import androidx.compose.foundation.layout.height
-import androidx.compose.foundation.layout.heightIn
 import androidx.compose.foundation.layout.imePadding
 import androidx.compose.foundation.layout.navigationBars
 import androidx.compose.foundation.layout.navigationBarsPadding
@@ -48,20 +54,25 @@ import androidx.compose.material3.ButtonDefaults
 import androidx.compose.material3.Checkbox
 import androidx.compose.material3.CheckboxDefaults
 import androidx.compose.material3.CircularProgressIndicator
+import androidx.compose.material3.ExperimentalMaterial3Api
 import androidx.compose.material3.FilledTonalButton
 import androidx.compose.material3.HorizontalDivider
 import androidx.compose.material3.Icon
 import androidx.compose.material3.MaterialTheme
+import androidx.compose.material3.ModalBottomSheet
 import androidx.compose.material3.Surface
 import androidx.compose.material3.Switch
 import androidx.compose.material3.SwitchDefaults
 import androidx.compose.material3.Text
 import androidx.compose.material3.TextButton
+import androidx.compose.material3.rememberModalBottomSheetState
 import androidx.compose.runtime.Composable
+import androidx.compose.runtime.DisposableEffect
 import androidx.compose.runtime.LaunchedEffect
 import androidx.compose.runtime.derivedStateOf
 import androidx.compose.runtime.getValue
 import androidx.compose.runtime.mutableStateOf
+import androidx.compose.runtime.produceState
 import androidx.compose.runtime.remember
 import androidx.compose.runtime.saveable.Saver
 import androidx.compose.runtime.saveable.rememberSaveable
@@ -70,15 +81,21 @@ import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.draw.clip
 import androidx.compose.ui.graphics.Color
+import androidx.compose.ui.graphics.ImageBitmap
 import androidx.compose.ui.graphics.SolidColor
+import androidx.compose.ui.graphics.asImageBitmap
 import androidx.compose.ui.hapticfeedback.HapticFeedbackType
 import androidx.compose.ui.platform.LocalContext
+import androidx.compose.ui.platform.LocalDensity
 import androidx.compose.ui.platform.LocalHapticFeedback
 import androidx.compose.ui.semantics.Role
 import androidx.compose.ui.text.font.FontWeight
 import androidx.compose.ui.text.style.TextOverflow
 import androidx.compose.ui.unit.dp
 import androidx.compose.ui.window.Dialog
+import androidx.lifecycle.Lifecycle
+import androidx.lifecycle.LifecycleEventObserver
+import androidx.lifecycle.compose.LocalLifecycleOwner
 import androidx.lifecycle.compose.collectAsStateWithLifecycle
 import com.kray7erld.tide07.ui.components.M3FilterChip
 import com.kray7erld.tide07.ui.components.M3SearchField
@@ -87,6 +104,7 @@ import com.kray7erld.tide07.ui.model.PerAppProxyMode
 import com.kray7erld.tide07.ui.model.ThemeMode
 import com.kray7erld.tide07.ui.model.TideFormat
 import com.kray7erld.tide07.ui.shell.FloatingNavClearance
+import com.kray7erld.tide07.ui.state.AppUpdateInfo
 import com.kray7erld.tide07.ui.state.TideViewModel
 import com.kray7erld.tide07.ui.theme.TideMotion
 import com.kray7erld.tide07.ui.theme.TideRadii
@@ -107,23 +125,43 @@ fun ConfigsChannel(
     val haptic = LocalHapticFeedback.current
     val snapshot by viewModel.snapshot.collectAsStateWithLifecycle()
     val savingRules by viewModel.savingRules.collectAsStateWithLifecycle()
+    val savingPerApp by viewModel.savingPerApp.collectAsStateWithLifecycle()
     val perAppConfig by viewModel.perAppConfig.collectAsStateWithLifecycle()
     val appearance by viewModel.appearance.collectAsStateWithLifecycle()
     val updating by viewModel.updatingGeo.collectAsStateWithLifecycle()
+    val exportingLogs by viewModel.exportingLogs.collectAsStateWithLifecycle()
+    val checkingUpdate by viewModel.checkingUpdate.collectAsStateWithLifecycle()
+    val appUpdate by viewModel.appUpdate.collectAsStateWithLifecycle()
     val context = LocalContext.current
-
-    var installedSelection by remember(perAppConfig.packages) { mutableStateOf(emptySet<String>()) }
-    LaunchedEffect(perAppConfig.packages) {
-        if (perAppConfig.packages.isNotEmpty()) {
-            installedSelection = withContext(Dispatchers.IO) {
-                context.selectableApps().map { it.packageName }.intersect(perAppConfig.packages)
+    val lifecycleOwner = LocalLifecycleOwner.current
+    var batteryUnrestricted by remember(context) {
+        mutableStateOf(context.isBatteryOptimizationIgnored())
+    }
+    DisposableEffect(lifecycleOwner, context) {
+        val observer = LifecycleEventObserver { _, event ->
+            if (event == Lifecycle.Event.ON_RESUME) {
+                batteryUnrestricted = context.isBatteryOptimizationIgnored()
             }
         }
+        lifecycleOwner.lifecycle.addObserver(observer)
+        onDispose { lifecycleOwner.lifecycle.removeObserver(observer) }
+    }
+    val currentVersion = remember(context, snapshot.appVersion) {
+        snapshot.appVersion.ifBlank {
+            runCatching {
+                context.packageManager.getPackageInfo(context.packageName, 0).versionName.orEmpty()
+            }.getOrDefault("")
+        }
+    }
+    val exportLogsLauncher = rememberLauncherForActivityResult(
+        contract = ActivityResultContracts.CreateDocument("text/plain"),
+    ) { uri ->
+        if (uri != null) viewModel.exportLogsToUri(uri)
     }
 
     var showRulesDialog by rememberSaveable { mutableStateOf(false) }
     var showPerAppDialog by rememberSaveable { mutableStateOf(false) }
-    var pendingPerAppMode by rememberSaveable { mutableStateOf<PerAppProxyMode?>(null) }
+    var activePerAppTab by rememberSaveable { mutableStateOf(PerAppProxyMode.BYPASS) }
 
     val listState = rememberLazyListState()
     val isScrolled by remember {
@@ -191,7 +229,7 @@ fun ConfigsChannel(
             }
         }
 
-        // 02. Per-App Proxy Group
+        // 02. Per-App Proxy Group (Both bypass and always-proxy lists are active simultaneously)
         item(key = "per_app") {
             ConfigSectionCard(title = "分应用代理") {
                 Box(
@@ -200,31 +238,46 @@ fun ConfigsChannel(
                         .padding(horizontal = 16.dp, vertical = 12.dp),
                 ) {
                     PerAppSegmentedPill(
-                        selected = perAppConfig.mode,
+                        selected = activePerAppTab,
                         onSelect = { mode ->
+                            if (mode == activePerAppTab) return@PerAppSegmentedPill
                             haptic.performHapticFeedback(HapticFeedbackType.TextHandleMove)
-                            if (mode == PerAppProxyMode.ONLY && installedSelection.isEmpty()) {
-                                pendingPerAppMode = PerAppProxyMode.ONLY
-                                showPerAppDialog = true
-                            } else {
-                                val packages = if (mode == PerAppProxyMode.ONLY) installedSelection else perAppConfig.packages
-                                viewModel.updatePerAppConfig(perAppConfig.copy(mode = mode, packages = packages))
-                                viewModel.toast("重连 VPN 后生效")
-                            }
+                            activePerAppTab = mode
                         },
                     )
                 }
 
-                if (perAppConfig.mode != PerAppProxyMode.ALL) {
+                HorizontalDivider(
+                    modifier = Modifier.padding(horizontal = 16.dp),
+                    thickness = 1.dp,
+                    color = cs.outlineVariant,
+                )
+                val activeBypass = snapshot.settings.bypassApps.ifEmpty {
+                    perAppConfig.bypassPackages.toList()
+                }
+                val activeCount = when (activePerAppTab) {
+                    PerAppProxyMode.BYPASS -> activeBypass.size
+                    PerAppProxyMode.ONLY -> snapshot.settings.alwaysProxyApps.size
+                }
+                ConfigNavRow(
+                    title = "应用名单",
+                    value = when {
+                        savingPerApp -> "保存中…"
+                        activeCount > 0 -> "已选 $activeCount 个"
+                        else -> "未配置"
+                    },
+                    onClick = { if (!savingPerApp) showPerAppDialog = true },
+                )
+                if (perAppConfig.legacyOnlyMode) {
                     HorizontalDivider(
                         modifier = Modifier.padding(horizontal = 16.dp),
                         thickness = 1.dp,
                         color = cs.outlineVariant,
                     )
-                    ConfigNavRow(
-                        title = "应用名单",
-                        value = "已选 ${perAppConfig.packages.size} 个",
-                        onClick = { showPerAppDialog = true },
+                    Text(
+                        text = "当前兼容旧版「仅代理所选」白名单，保存任一名单后将切换为双名单规则",
+                        style = TideText.LabelMedium.copy(color = cs.onSurfaceVariant),
+                        modifier = Modifier.padding(horizontal = 16.dp, vertical = 10.dp),
                     )
                 }
             }
@@ -349,8 +402,14 @@ fun ConfigsChannel(
             ConfigSectionCard(title = "系统") {
                 ConfigNavRow(
                     title = "电池优化设置",
-                    value = "",
-                    onClick = { openBatteryOptimizationSettings(context) },
+                    value = if (batteryUnrestricted) "不受限制" else "未豁免",
+                    onClick = {
+                        if (batteryUnrestricted) {
+                            openAppDetailsSettings(context)
+                        } else {
+                            requestIgnoreBatteryOptimization(context)
+                        }
+                    },
                 )
                 HorizontalDivider(
                     modifier = Modifier.padding(horizontal = 16.dp),
@@ -372,6 +431,38 @@ fun ConfigsChannel(
                     value = "",
                     onClick = { openNotificationSettings(context) },
                 )
+                HorizontalDivider(
+                    modifier = Modifier.padding(horizontal = 16.dp),
+                    thickness = 1.dp,
+                    color = cs.outlineVariant,
+                )
+                ConfigNavRow(
+                    title = "导出日志",
+                    value = if (exportingLogs) "导出中…" else "",
+                    onClick = {
+                        if (!exportingLogs) {
+                            val stamp = SimpleDateFormat("yyyyMMdd-HHmmss", Locale.US).format(Date())
+                            exportLogsLauncher.launch("tide07-android-$stamp.log")
+                        }
+                    },
+                )
+                HorizontalDivider(
+                    modifier = Modifier.padding(horizontal = 16.dp),
+                    thickness = 1.dp,
+                    color = cs.outlineVariant,
+                )
+                ConfigNavRow(
+                    title = "检查更新",
+                    value = when {
+                        checkingUpdate -> "检查中…"
+                        appUpdate?.hasUpdate == true -> "发现 v${appUpdate!!.latestVersion}"
+                        currentVersion.isNotBlank() -> "v$currentVersion"
+                        else -> ""
+                    },
+                    onClick = {
+                        if (!checkingUpdate) viewModel.checkAppUpdate()
+                    },
+                )
             }
         }
     }
@@ -389,18 +480,50 @@ fun ConfigsChannel(
     }
 
     if (showPerAppDialog) {
-        val editingConfig = pendingPerAppMode?.let { perAppConfig.copy(mode = it) } ?: perAppConfig
-        PerAppSelectorDialog(
-            config = editingConfig,
-            onDismiss = {
-                pendingPerAppMode = null
-                showPerAppDialog = false
-            },
+        val currentBypass = snapshot.settings.bypassApps.ifEmpty {
+            perAppConfig.bypassPackages.toList()
+        }.toSet()
+        val currentSelection = when (activePerAppTab) {
+            PerAppProxyMode.BYPASS -> currentBypass
+            PerAppProxyMode.ONLY -> snapshot.settings.alwaysProxyApps.toSet()
+        }
+        PerAppSelectorSheet(
+            mode = activePerAppTab,
+            initialSelected = currentSelection,
+            saving = savingPerApp,
+            onDismiss = { if (!savingPerApp) showPerAppDialog = false },
             onSave = { updated ->
-                viewModel.updatePerAppConfig(updated)
-                pendingPerAppMode = null
-                showPerAppDialog = false
-                viewModel.toast("已保存 ${updated.packages.size} 个应用，重连生效")
+                when (activePerAppTab) {
+                    PerAppProxyMode.BYPASS -> {
+                        viewModel.setBypassApps(updated) { ok ->
+                            if (ok) showPerAppDialog = false
+                        }
+                    }
+                    PerAppProxyMode.ONLY -> {
+                        viewModel.setAlwaysProxyApps(updated) { ok ->
+                            if (ok) showPerAppDialog = false
+                        }
+                    }
+                }
+            },
+        )
+    }
+
+    val updateInfo = appUpdate
+    if (updateInfo != null && updateInfo.hasUpdate) {
+        AppUpdateDialog(
+            info = updateInfo,
+            onDismiss = viewModel::dismissAppUpdate,
+            onOpenRelease = { url ->
+                viewModel.dismissAppUpdate()
+                runCatching {
+                    context.startActivity(
+                        Intent(Intent.ACTION_VIEW, Uri.parse(url))
+                            .addFlags(Intent.FLAG_ACTIVITY_NEW_TASK),
+                    )
+                }.onFailure {
+                    viewModel.toast("无法打开浏览器", isError = true)
+                }
             },
         )
     }
@@ -553,11 +676,7 @@ private fun PerAppSegmentedPill(
             Row(modifier = Modifier.fillMaxSize()) {
                 modes.forEach { mode ->
                     val active = mode == selected
-                    val shortLabel = when (mode) {
-                        PerAppProxyMode.ALL -> "全部"
-                        PerAppProxyMode.BYPASS -> "绕过所选"
-                        PerAppProxyMode.ONLY -> "仅代理所选"
-                    }
+                    val shortLabel = mode.label
                     val textColor by animateColorAsState(
                         targetValue = if (active) cs.onPrimary else cs.onSurfaceVariant,
                         animationSpec = tween(TideMotion.MicroDurationMs, easing = TideMotion.EmphasizedDecelerate),
@@ -814,8 +933,14 @@ private fun M3MultiLineField(
 private data class InstalledAppEntry(
     val packageName: String,
     val label: String,
-    val isSystem: Boolean,
+    val isSystemComponent: Boolean,
 )
+
+private object PerAppCatalogCache {
+    @Volatile
+    var apps: List<InstalledAppEntry>? = null
+    val icons = LruCache<String, ImageBitmap>(160)
+}
 
 private fun Context.selectableApps(): List<ApplicationInfo> {
     val installed = if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.TIRAMISU) {
@@ -827,189 +952,313 @@ private fun Context.selectableApps(): List<ApplicationInfo> {
     return installed.filter { it.packageName != packageName }
 }
 
+private fun Context.loadInstalledAppCatalog(): List<InstalledAppEntry> {
+    val pm = packageManager
+    return selectableApps().asSequence()
+        .map { info ->
+            val isSystemFlag = (info.flags and ApplicationInfo.FLAG_SYSTEM) != 0
+            val launchable = !isSystemFlag || pm.getLaunchIntentForPackage(info.packageName) != null
+            InstalledAppEntry(
+                packageName = info.packageName,
+                label = runCatching { pm.getApplicationLabel(info).toString() }
+                    .getOrDefault(info.packageName),
+                isSystemComponent = isSystemFlag && !launchable,
+            )
+        }
+        .sortedBy { it.label.lowercase() }
+        .toList()
+}
+
+private fun Context.loadScaledAppIcon(packageName: String, sizePx: Int): ImageBitmap? {
+    PerAppCatalogCache.icons.get(packageName)?.let { return it }
+    return runCatching {
+        val drawable = packageManager.getApplicationIcon(packageName)
+        val dim = sizePx.coerceAtLeast(32)
+        val bitmap = Bitmap.createBitmap(dim, dim, Bitmap.Config.ARGB_8888)
+        val canvas = Canvas(bitmap)
+        drawable.setBounds(0, 0, dim, dim)
+        drawable.draw(canvas)
+        bitmap.asImageBitmap().also { PerAppCatalogCache.icons.put(packageName, it) }
+    }.getOrNull()
+}
+
 @Composable
-private fun PerAppSelectorDialog(
-    config: PerAppProxyConfig,
+private fun AppIconThumb(packageName: String, modifier: Modifier = Modifier) {
+    val cs = MaterialTheme.colorScheme
+    val context = LocalContext.current
+    val sizePx = with(LocalDensity.current) { 36.dp.roundToPx() }
+    val cached = remember(packageName) { PerAppCatalogCache.icons.get(packageName) }
+    val icon by produceState<ImageBitmap?>(initialValue = cached, packageName, sizePx) {
+        if (value == null) {
+            value = withContext(Dispatchers.IO) {
+                context.loadScaledAppIcon(packageName, sizePx)
+            }
+        }
+    }
+    Box(
+        modifier = modifier
+            .size(36.dp)
+            .clip(TideRadii.Control)
+            .background(cs.surfaceContainerHigh),
+        contentAlignment = Alignment.Center,
+    ) {
+        val bmp = icon
+        if (bmp != null) {
+            Image(
+                bitmap = bmp,
+                contentDescription = null,
+                modifier = Modifier.fillMaxSize(),
+            )
+        }
+    }
+}
+
+@OptIn(ExperimentalMaterial3Api::class)
+@Composable
+private fun PerAppSelectorSheet(
+    mode: PerAppProxyMode,
+    initialSelected: Set<String>,
+    saving: Boolean,
     onDismiss: () -> Unit,
-    onSave: (PerAppProxyConfig) -> Unit,
+    onSave: (Set<String>) -> Unit,
 ) {
     val cs = MaterialTheme.colorScheme
     val context = LocalContext.current
-    var apps by remember { mutableStateOf<List<InstalledAppEntry>>(emptyList()) }
+    var apps by remember { mutableStateOf(PerAppCatalogCache.apps.orEmpty()) }
     var search by rememberSaveable { mutableStateOf("") }
-    var showSystem by rememberSaveable { mutableStateOf(false) }
+    var showSystemComponents by rememberSaveable { mutableStateOf(false) }
     var selected by rememberSaveable(
         stateSaver = Saver<Set<String>, ArrayList<String>>(
             save = { ArrayList(it) },
             restore = { it.toSet() },
         ),
-    ) { mutableStateOf(config.packages) }
-    var loaded by remember { mutableStateOf(false) }
+    ) { mutableStateOf(initialSelected) }
+    // Lock pinned ordering to the initial selection when opened so toggling never jumps rows.
+    val initialPinned = remember { initialSelected }
+    var loaded by remember { mutableStateOf(PerAppCatalogCache.apps != null) }
 
     LaunchedEffect(Unit) {
-        apps = withContext(Dispatchers.IO) {
-            val pm = context.packageManager
-            context.selectableApps().asSequence()
-                .map { info ->
-                    InstalledAppEntry(
-                        packageName = info.packageName,
-                        label = runCatching { pm.getApplicationLabel(info).toString() }.getOrDefault(info.packageName),
-                        isSystem = (info.flags and ApplicationInfo.FLAG_SYSTEM) != 0,
-                    )
-                }
-                .sortedBy { it.label.lowercase() }
-                .toList()
-        }
-        selected = selected.intersect(apps.map { it.packageName }.toSet())
+        val fresh = withContext(Dispatchers.IO) { context.loadInstalledAppCatalog() }
+        PerAppCatalogCache.apps = fresh
+        apps = fresh
+        val valid = fresh.mapTo(HashSet(fresh.size)) { it.packageName }
+        selected = selected.intersect(valid)
         loaded = true
     }
 
-    val visible = remember(apps, search, showSystem, selected) {
+    val visible = remember(apps, search, showSystemComponents, initialPinned) {
         val q = search.trim()
         apps.filter { app ->
-            val matchSys = showSystem || !app.isSystem || selected.contains(app.packageName)
+            val matchSys = showSystemComponents || !app.isSystemComponent ||
+                initialPinned.contains(app.packageName)
             val matchQuery = q.isEmpty() ||
                 app.label.contains(q, ignoreCase = true) ||
                 app.packageName.contains(q, ignoreCase = true)
             matchSys && matchQuery
         }.sortedWith(
-            compareByDescending<InstalledAppEntry> { selected.contains(it.packageName) }
+            compareByDescending<InstalledAppEntry> { initialPinned.contains(it.packageName) }
                 .thenBy { it.label.lowercase() },
         )
     }
 
-    val allowSave = loaded && (config.mode != PerAppProxyMode.ONLY || selected.isNotEmpty())
+    val allowSave = loaded && !saving
+    val sheetState = rememberModalBottomSheetState(skipPartiallyExpanded = true)
+
+    ModalBottomSheet(
+        onDismissRequest = onDismiss,
+        sheetState = sheetState,
+        containerColor = cs.surfaceContainer,
+        tonalElevation = 0.dp,
+    ) {
+        Column(
+            modifier = Modifier
+                .fillMaxWidth()
+                .fillMaxHeight(0.82f)
+                .navigationBarsPadding()
+                .imePadding()
+                .padding(horizontal = 20.dp)
+                .padding(bottom = 16.dp),
+            verticalArrangement = Arrangement.spacedBy(10.dp),
+        ) {
+            Text(
+                text = "${mode.label}（${selected.size}）",
+                style = TideText.TitleMedium.copy(color = cs.onSurface),
+            )
+
+            M3SearchField(
+                value = search,
+                onValueChange = { search = it },
+                placeholder = "搜索应用名或包名…",
+            )
+
+            Row(
+                modifier = Modifier.fillMaxWidth(),
+                horizontalArrangement = Arrangement.SpaceBetween,
+                verticalAlignment = Alignment.CenterVertically,
+            ) {
+                M3FilterChip(
+                    label = if (showSystemComponents) "隐藏系统组件" else "显示系统组件",
+                    selected = showSystemComponents,
+                    onClick = { showSystemComponents = !showSystemComponents },
+                )
+                TextButton(
+                    onClick = { selected = emptySet() },
+                    enabled = selected.isNotEmpty(),
+                ) {
+                    Text(
+                        text = "清空",
+                        style = TideText.LabelMedium.copy(
+                            color = if (selected.isNotEmpty()) cs.primary else cs.onSurfaceVariant.copy(alpha = 0.4f),
+                        ),
+                    )
+                }
+            }
+
+            val appListState = rememberLazyListState()
+            LaunchedEffect(search, showSystemComponents) { appListState.scrollToItem(0) }
+
+            if (!loaded) {
+                Box(
+                    modifier = Modifier
+                        .weight(1f)
+                        .fillMaxWidth(),
+                    contentAlignment = Alignment.Center,
+                ) {
+                    CircularProgressIndicator(
+                        modifier = Modifier.size(24.dp),
+                        strokeWidth = 2.2.dp,
+                        color = cs.primary,
+                    )
+                }
+            } else {
+                LazyColumn(
+                    state = appListState,
+                    modifier = Modifier
+                        .weight(1f)
+                        .fillMaxWidth(),
+                    verticalArrangement = Arrangement.spacedBy(6.dp),
+                ) {
+                    items(visible, key = { it.packageName }) { app ->
+                        val checked = selected.contains(app.packageName)
+                        Row(
+                            modifier = Modifier
+                                .fillMaxWidth()
+                                .clip(TideRadii.Control)
+                                .background(cs.surfaceContainerLow)
+                                .clickable {
+                                    selected = if (checked) selected - app.packageName else selected + app.packageName
+                                }
+                                .padding(start = 10.dp, end = 6.dp, top = 8.dp, bottom = 8.dp),
+                            verticalAlignment = Alignment.CenterVertically,
+                            horizontalArrangement = Arrangement.spacedBy(12.dp),
+                        ) {
+                            AppIconThumb(packageName = app.packageName)
+                            Column(modifier = Modifier.weight(1f)) {
+                                Text(
+                                    text = app.label,
+                                    style = TideText.BodyMedium.copy(color = cs.onSurface),
+                                    maxLines = 1,
+                                    overflow = TextOverflow.Ellipsis,
+                                )
+                                Text(
+                                    text = app.packageName,
+                                    style = TideText.MonoCaption.copy(color = cs.onSurfaceVariant),
+                                    maxLines = 1,
+                                    overflow = TextOverflow.Ellipsis,
+                                )
+                            }
+                            Checkbox(
+                                checked = checked,
+                                onCheckedChange = {
+                                    selected = if (it) selected + app.packageName else selected - app.packageName
+                                },
+                                colors = CheckboxDefaults.colors(
+                                    checkedColor = cs.primary,
+                                    checkmarkColor = cs.onPrimary,
+                                    uncheckedColor = cs.onSurfaceVariant,
+                                ),
+                            )
+                        }
+                    }
+                }
+            }
+
+            Row(
+                modifier = Modifier.fillMaxWidth(),
+                horizontalArrangement = Arrangement.spacedBy(8.dp, Alignment.End),
+            ) {
+                TextButton(onClick = onDismiss) {
+                    Text(text = "取消", style = TideText.LabelMedium.copy(color = cs.onSurfaceVariant))
+                }
+                FilledTonalButton(
+                    onClick = { if (allowSave) onSave(selected) },
+                    enabled = allowSave,
+                    shape = TideRadii.Pill,
+                    colors = ButtonDefaults.filledTonalButtonColors(
+                        containerColor = cs.primary,
+                        contentColor = cs.onPrimary,
+                        disabledContainerColor = cs.surfaceContainerHigh,
+                        disabledContentColor = cs.onSurfaceVariant,
+                    ),
+                ) {
+                    Text(
+                        text = "保存",
+                        style = TideText.LabelMedium.copy(
+                            color = if (allowSave) cs.onPrimary else cs.onSurfaceVariant,
+                            fontWeight = FontWeight.SemiBold,
+                        ),
+                    )
+                }
+            }
+        }
+    }
+}
+
+@Composable
+private fun AppUpdateDialog(
+    info: AppUpdateInfo,
+    onDismiss: () -> Unit,
+    onOpenRelease: (String) -> Unit,
+) {
+    val cs = MaterialTheme.colorScheme
     Dialog(onDismissRequest = onDismiss) {
         Surface(
-            modifier = Modifier.fillMaxWidth().navigationBarsPadding().imePadding(),
+            modifier = Modifier.fillMaxWidth(),
             shape = TideRadii.Modal,
             color = cs.surfaceContainer,
             tonalElevation = 0.dp,
         ) {
             Column(
                 modifier = Modifier.padding(20.dp),
-                verticalArrangement = Arrangement.spacedBy(10.dp),
+                verticalArrangement = Arrangement.spacedBy(12.dp),
             ) {
                 Text(
-                    text = "${config.mode.label}（${selected.size}）",
+                    text = "发现新版本 v${info.latestVersion}",
                     style = TideText.TitleMedium.copy(color = cs.onSurface),
                 )
-
-                M3SearchField(
-                    value = search,
-                    onValueChange = { search = it },
-                    placeholder = "搜索应用…",
+                Text(
+                    text = "当前版本 v${info.currentVersion}，是否前往 GitHub Release 页面下载最新版 APK？",
+                    style = TideText.BodyMedium.copy(color = cs.onSurfaceVariant),
                 )
-
-                Row(
-                    modifier = Modifier.fillMaxWidth(),
-                    horizontalArrangement = Arrangement.SpaceBetween,
-                    verticalAlignment = Alignment.CenterVertically,
-                ) {
-                    M3FilterChip(
-                        label = if (showSystem) "隐藏系统" else "显示系统",
-                        selected = showSystem,
-                        onClick = { showSystem = !showSystem },
-                    )
-                    TextButton(
-                        onClick = { selected = emptySet() },
-                        enabled = selected.isNotEmpty(),
-                    ) {
-                        Text(
-                            text = "清空",
-                            style = TideText.LabelMedium.copy(
-                                color = if (selected.isNotEmpty()) cs.primary else cs.onSurfaceVariant.copy(alpha = 0.4f),
-                            ),
-                        )
-                    }
-                }
-
-                val appListState = rememberLazyListState()
-                LaunchedEffect(search, showSystem) { appListState.scrollToItem(0) }
-                if (!loaded) {
-                    Box(
-                        modifier = Modifier
-                            .fillMaxWidth()
-                            .height(160.dp),
-                        contentAlignment = Alignment.Center,
-                    ) {
-                        CircularProgressIndicator(
-                            modifier = Modifier.size(24.dp),
-                            strokeWidth = 2.2.dp,
-                            color = cs.primary,
-                        )
-                    }
-                } else {
-                    LazyColumn(
-                        state = appListState,
-                        modifier = Modifier.weight(1f, fill = false).heightIn(max = 300.dp).fillMaxWidth(),
-                        verticalArrangement = Arrangement.spacedBy(4.dp),
-                    ) {
-                        items(visible, key = { it.packageName }) { app ->
-                            val checked = selected.contains(app.packageName)
-                            Row(
-                                modifier = Modifier
-                                    .fillMaxWidth()
-                                    .clip(TideRadii.Control)
-                                    .background(cs.surfaceContainerLow)
-                                    .clickable {
-                                        selected = if (checked) selected - app.packageName else selected + app.packageName
-                                    }
-                                    .padding(horizontal = 8.dp, vertical = 6.dp),
-                                verticalAlignment = Alignment.CenterVertically,
-                            ) {
-                                Checkbox(
-                                    checked = checked,
-                                    onCheckedChange = {
-                                        selected = if (it) selected + app.packageName else selected - app.packageName
-                                    },
-                                    colors = CheckboxDefaults.colors(
-                                        checkedColor = cs.primary,
-                                        checkmarkColor = cs.onPrimary,
-                                        uncheckedColor = cs.onSurfaceVariant,
-                                    ),
-                                )
-                                Column(modifier = Modifier.weight(1f)) {
-                                    Text(
-                                        text = app.label,
-                                        style = TideText.BodyMedium.copy(color = cs.onSurface),
-                                        maxLines = 1,
-                                        overflow = TextOverflow.Ellipsis,
-                                    )
-                                    Text(
-                                        text = app.packageName,
-                                        style = TideText.MonoCaption.copy(color = cs.onSurfaceVariant),
-                                        maxLines = 1,
-                                        overflow = TextOverflow.Ellipsis,
-                                    )
-                                }
-                            }
-                        }
-                    }
-                }
-
                 Row(
                     modifier = Modifier.fillMaxWidth(),
                     horizontalArrangement = Arrangement.spacedBy(8.dp, Alignment.End),
                 ) {
                     TextButton(onClick = onDismiss) {
-                        Text(text = "取消", style = TideText.LabelMedium.copy(color = cs.onSurfaceVariant))
+                        Text(text = "稍后", style = TideText.LabelMedium.copy(color = cs.onSurfaceVariant))
                     }
                     FilledTonalButton(
-                        onClick = { if (allowSave) onSave(config.copy(packages = selected)) },
-                        enabled = allowSave,
+                        onClick = { onOpenRelease(info.releaseUrl) },
                         shape = TideRadii.Pill,
                         colors = ButtonDefaults.filledTonalButtonColors(
                             containerColor = cs.primary,
                             contentColor = cs.onPrimary,
-                            disabledContainerColor = cs.surfaceContainerHigh,
-                            disabledContentColor = cs.onSurfaceVariant,
                         ),
                     ) {
                         Text(
-                            text = "保存",
+                            text = "前往下载",
                             style = TideText.LabelMedium.copy(
-                                color = if (allowSave) cs.onPrimary else cs.onSurfaceVariant,
+                                color = cs.onPrimary,
                                 fontWeight = FontWeight.SemiBold,
                             ),
                         )
@@ -1025,15 +1274,27 @@ private fun formatGeoTime(unix: Long): String {
     return SimpleDateFormat("MM-dd HH:mm", Locale.US).format(Date(millis))
 }
 
-private fun openBatteryOptimizationSettings(context: Context) {
-    val intent = Intent(Settings.ACTION_IGNORE_BATTERY_OPTIMIZATION_SETTINGS)
-        .addFlags(Intent.FLAG_ACTIVITY_NEW_TASK)
+private fun Context.isBatteryOptimizationIgnored(): Boolean {
+    val pm = getSystemService(PowerManager::class.java) ?: return false
+    return runCatching { pm.isIgnoringBatteryOptimizations(packageName) }.getOrDefault(false)
+}
+
+private fun openAppDetailsSettings(context: Context) {
+    val intent = Intent(Settings.ACTION_APPLICATION_DETAILS_SETTINGS).apply {
+        data = Uri.fromParts("package", context.packageName, null)
+        addFlags(Intent.FLAG_ACTIVITY_NEW_TASK)
+    }
+    runCatching { context.startActivity(intent) }
+}
+
+@android.annotation.SuppressLint("BatteryLife")
+private fun requestIgnoreBatteryOptimization(context: Context) {
+    val intent = Intent(Settings.ACTION_REQUEST_IGNORE_BATTERY_OPTIMIZATIONS).apply {
+        data = Uri.fromParts("package", context.packageName, null)
+        addFlags(Intent.FLAG_ACTIVITY_NEW_TASK)
+    }
     runCatching { context.startActivity(intent) }.onFailure {
-        val fallback = Intent(Settings.ACTION_APPLICATION_DETAILS_SETTINGS).apply {
-            data = Uri.fromParts("package", context.packageName, null)
-            addFlags(Intent.FLAG_ACTIVITY_NEW_TASK)
-        }
-        runCatching { context.startActivity(fallback) }
+        openAppDetailsSettings(context)
     }
 }
 

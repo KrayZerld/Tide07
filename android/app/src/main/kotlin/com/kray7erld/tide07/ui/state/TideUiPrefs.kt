@@ -25,15 +25,32 @@ class TideUiPrefs(context: Context) {
     }
 
     fun loadPerAppConfig(): PerAppProxyConfig {
-        val mode = PerAppProxyMode.parse(prefs.getString(KEY_PER_APP_MODE, PerAppProxyMode.ALL.wire))
-        val packages = prefs.getStringSet(KEY_PER_APP_PACKAGES, emptySet())?.toSet() ?: emptySet()
-        return PerAppProxyConfig(mode = mode, packages = packages)
+        val rawMode = prefs.getString(KEY_PER_APP_MODE, PerAppProxyMode.BYPASS.wire)
+        val mode = PerAppProxyMode.parse(rawMode)
+        val hasSplit = prefs.contains(KEY_PER_APP_BYPASS_PACKAGES) || prefs.contains(KEY_PER_APP_ONLY_PACKAGES)
+        if (hasSplit) {
+            val bypass = prefs.getStringSet(KEY_PER_APP_BYPASS_PACKAGES, emptySet())?.toSet() ?: emptySet()
+            val only = prefs.getStringSet(KEY_PER_APP_ONLY_PACKAGES, emptySet())?.toSet() ?: emptySet()
+            return PerAppProxyConfig(mode = mode, bypassPackages = bypass, onlyPackages = only)
+        }
+        val legacy = prefs.getStringSet(KEY_PER_APP_PACKAGES, emptySet())?.toSet() ?: emptySet()
+        return when (rawMode) {
+            PerAppProxyMode.BYPASS.wire -> PerAppProxyConfig(mode = PerAppProxyMode.BYPASS, bypassPackages = legacy)
+            PerAppProxyMode.ONLY.wire -> PerAppProxyConfig(
+                mode = PerAppProxyMode.ONLY,
+                onlyPackages = legacy,
+                legacyOnlyMode = true,
+            )
+            else -> PerAppProxyConfig(mode = PerAppProxyMode.BYPASS)
+        }
     }
 
     fun savePerAppConfig(config: PerAppProxyConfig) {
         prefs.edit()
             .putString(KEY_PER_APP_MODE, config.mode.wire)
-            .putStringSet(KEY_PER_APP_PACKAGES, config.packages)
+            .putStringSet(KEY_PER_APP_BYPASS_PACKAGES, config.bypassPackages)
+            .putStringSet(KEY_PER_APP_ONLY_PACKAGES, config.onlyPackages)
+            .remove(KEY_PER_APP_PACKAGES)
             .apply()
     }
 
@@ -50,19 +67,22 @@ class TideUiPrefs(context: Context) {
             .apply()
     }
 
-    /** Returns null when ONLY mode has an empty package allowlist (refuse to widen to all apps). */
+    /**
+     * Builds the TUN plan for Android VpnService.
+     * - Legacy v0.6.0 ONLY allowlist configs preserve `allowedPackages` (returning null if empty)
+     *   until the user explicitly saves under the new dual-list model so upgrades never silently widen VPN scope.
+     * - Under the dual-list model, bypass apps are excluded at the TUN layer while always-proxy apps
+     *   enter TUN and are forced through PROXY via Concord PROCESS-NAME rules.
+     */
     fun buildTunPlanJson(enableIpv6: Boolean): String? {
         val cfg = loadPerAppConfig()
-        val sorted = cfg.packages.filter { it.isNotBlank() }.sorted()
-        val plan = when (cfg.mode) {
-            PerAppProxyMode.ALL -> TunPlan(enableIpv6 = enableIpv6)
-            PerAppProxyMode.BYPASS -> TunPlan(enableIpv6 = enableIpv6, disallowedPackages = sorted)
-            PerAppProxyMode.ONLY -> {
-                if (sorted.isEmpty()) return null
-                TunPlan(enableIpv6 = enableIpv6, allowedPackages = sorted)
-            }
+        if (cfg.legacyOnlyMode) {
+            val allowed = cfg.onlyPackages.filter { it.isNotBlank() }.sorted()
+            if (allowed.isEmpty()) return null
+            return TunPlan(enableIpv6 = enableIpv6, allowedPackages = allowed).toJson()
         }
-        return plan.toJson()
+        val bypass = cfg.bypassPackages.filter { it.isNotBlank() }.sorted()
+        return TunPlan(enableIpv6 = enableIpv6, disallowedPackages = bypass).toJson()
     }
 
     companion object {
@@ -70,6 +90,8 @@ class TideUiPrefs(context: Context) {
         private const val KEY_FAVORITES = "favorite_nodes"
         private const val KEY_PER_APP_MODE = "per_app_mode"
         private const val KEY_PER_APP_PACKAGES = "per_app_packages"
+        private const val KEY_PER_APP_BYPASS_PACKAGES = "per_app_bypass_packages"
+        private const val KEY_PER_APP_ONLY_PACKAGES = "per_app_only_packages"
         private const val KEY_THEME_MODE = "theme_mode"
         private const val KEY_DYNAMIC_COLOR = "dynamic_color"
     }

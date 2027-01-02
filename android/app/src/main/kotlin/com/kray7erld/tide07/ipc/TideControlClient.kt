@@ -33,6 +33,7 @@ class TideControlClient(
     // while keeping a bounded pool for read/network commands so stopVpn is never blocked.
     private val lifecycleIo = Executors.newSingleThreadExecutor()
     private val probeIo = Executors.newSingleThreadExecutor()
+    private val streamDemandIo = Executors.newSingleThreadExecutor()
     private val commandIo = Executors.newFixedThreadPool(4)
     private var binding: Binding? = null
     private var session: Session? = null
@@ -82,6 +83,7 @@ class TideControlClient(
             state(snapshot.toString())
             if (session === this) pendingState?.let(::state)
             pendingState = null
+            if (session === this) onEvent("session_ready", "{}")
         }
     }
 
@@ -162,9 +164,15 @@ class TideControlClient(
 
     fun dispatchCommand(command: JSONObject, publishSnapshot: Boolean = false, done: (String) -> Unit) {
         val commandJson = command.toString()
-        val orderedProbe = orderedProbe(command.getString("cmd"))
+        val cmdName = command.getString("cmd")
+        val orderedProbe = orderedProbe(cmdName)
         if (commandJson.bounded() == INVALID) return done(INVALID)
         val current = session
+        val targetExecutor = when {
+            cmdName == "setStreamDemand" -> streamDemandIo
+            orderedProbe -> probeIo
+            else -> commandIo
+        }
         request({ dispatchCommand(commandJson) }, { reply ->
             // Apply the acknowledged rule set before the next queued edit reads it.
             if (publishSnapshot && current != null && session === current) {
@@ -172,7 +180,7 @@ class TideControlClient(
                     ?.let { current.state(it.toString()) }
             }
             done(reply)
-        }, if (orderedProbe) probeIo else commandIo)
+        }, targetExecutor)
     }
 
     fun startStandby(done: (String) -> Unit) = request({ startStandby() }, done)
@@ -190,6 +198,7 @@ class TideControlClient(
         disconnect()
         lifecycleIo.shutdown()
         probeIo.shutdown()
+        streamDemandIo.shutdown()
         commandIo.shutdown()
     }
 }

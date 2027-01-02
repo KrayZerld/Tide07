@@ -47,6 +47,11 @@ pub struct Engine {
     connections: Connections,
     logs: VecDeque<Value>,
     seq: u64,
+    traffic_demand: bool,
+    connections_demand: bool,
+    demand_seq: u64,
+    traffic_watch: Option<CancellationToken>,
+    connections_watch: Option<CancellationToken>,
 }
 static ENGINE: LazyLock<Mutex<Engine>> = LazyLock::new(Default::default);
 pub fn engine() -> MutexGuard<'static, Engine> {
@@ -75,6 +80,8 @@ impl Engine {
         if matches!(next, CoreReady | Stopping | Faulted | Starting) {
             self.token.cancel();
             self.token = CancellationToken::new();
+            self.traffic_watch = None;
+            self.connections_watch = None;
             self.delay = None;
             self.delay_results.clear();
             self.cancel_service(None);
@@ -339,20 +346,38 @@ pub fn start(
         }
         Ok((v, client)) => {
             e.transition(if tun { Running } else { Standby });
-            for (method, params) in [
-                ("engine.state", json!({})),
-                (
-                    "traffic.watch",
-                    json!({"intervalMs":1000,"credit":4,"onlyProxy":false,"changesOnly":false}),
-                ),
-                ("connection.watch", json!({"intervalMs":1000,"credit":4})),
-                (
+            runtime().spawn(watch(
+                client.clone(),
+                "engine.state",
+                json!({}),
+                e.token.child_token(),
+            ));
+            if tun {
+                runtime().spawn(watch(
+                    client.clone(),
                     "log.watch",
                     json!({"credit":4,"level":"info","ignoreLogLevel":true}),
-                ),
-            ] {
-                if tun || method == "engine.state" {
-                    runtime().spawn(watch(client.clone(), method, params, e.token.child_token()));
+                    e.token.child_token(),
+                ));
+                if e.traffic_demand {
+                    let tok = e.token.child_token();
+                    e.traffic_watch = Some(tok.clone());
+                    runtime().spawn(watch(
+                        client.clone(),
+                        "traffic.watch",
+                        json!({"intervalMs":1000,"credit":4,"onlyProxy":false,"changesOnly":false}),
+                        tok,
+                    ));
+                }
+                if e.connections_demand {
+                    let tok = e.token.child_token();
+                    e.connections_watch = Some(tok.clone());
+                    runtime().spawn(watch(
+                        client.clone(),
+                        "connection.watch",
+                        json!({"intervalMs":1000,"credit":4}),
+                        tok,
+                    ));
                 }
             }
             Ok(v)
@@ -360,7 +385,67 @@ pub fn start(
     }
 }
 
+pub fn set_stream_demand(traffic: bool, connections: bool, seq: Option<u64>) {
+    // Acquire RPC client BEFORE locking `ENGINE` to preserve strict SESSION -> ENGINE
+    // lock ordering and prevent AB-BA deadlocks with `session::close_matching`.
+    let client = rpc_client().ok();
+    let mut e = engine();
+    if let Some(s) = seq {
+        if s <= e.demand_seq {
+            return;
+        }
+        e.demand_seq = s;
+    }
+    e.traffic_demand = traffic;
+    e.connections_demand = connections;
+    if !traffic {
+        if let Some(tok) = e.traffic_watch.take() {
+            tok.cancel();
+        }
+    }
+    if !connections {
+        if let Some(tok) = e.connections_watch.take() {
+            tok.cancel();
+        }
+        e.connections = Connections::default();
+    }
+    if e.phase != Running {
+        return;
+    }
+    let need_traffic = traffic && e.traffic_watch.is_none();
+    let need_connections = connections && e.connections_watch.is_none();
+    if !need_traffic && !need_connections {
+        return;
+    }
+    let Some(client) = client else {
+        return;
+    };
+    if need_traffic {
+        let tok = e.token.child_token();
+        e.traffic_watch = Some(tok.clone());
+        runtime().spawn(watch(
+            client.clone(),
+            "traffic.watch",
+            json!({"intervalMs":1000,"credit":4,"onlyProxy":false,"changesOnly":false}),
+            tok,
+        ));
+    }
+    if need_connections {
+        let tok = e.token.child_token();
+        e.connections_watch = Some(tok.clone());
+        runtime().spawn(watch(
+            client,
+            "connection.watch",
+            json!({"intervalMs":1000,"credit":4}),
+            tok,
+        ));
+    }
+}
+
 fn accept(method: &str, items: Vec<Value>, token: &CancellationToken) {
+    if method == "log.watch" && !token.is_cancelled() {
+        crate::file_sink::trace_concord_entries(&items);
+    }
     let mut e = engine();
     if token.is_cancelled() {
         return;
@@ -787,5 +872,33 @@ mod tests {
         assert_eq!(page["items"][0]["upload"], 12);
         assert_eq!(page["truncated"], true);
         assert_eq!(c.page(1998, 50, "")["items"].as_array().unwrap().len(), 1);
+    }
+
+    #[test]
+    fn stream_demand_cancels_active_tokens_and_clears_connections() {
+        {
+            let mut e = engine();
+            e.connections
+                .ingest(&json!({"opened":[{"id":1,"host":"example.com"}]}));
+            let t_tok = e.token.child_token();
+            let c_tok = e.token.child_token();
+            e.traffic_watch = Some(t_tok.clone());
+            e.connections_watch = Some(c_tok.clone());
+            drop(e);
+
+            set_stream_demand(false, false, Some(10));
+
+            assert!(t_tok.is_cancelled());
+            assert!(c_tok.is_cancelled());
+            // Stale sequence numbers must be ignored.
+            set_stream_demand(true, true, Some(9));
+            set_stream_demand(true, true, Some(10));
+            let e = engine();
+            assert!(!e.traffic_demand);
+            assert!(!e.connections_demand);
+            assert!(e.traffic_watch.is_none());
+            assert!(e.connections_watch.is_none());
+            assert_eq!(e.page(0, 10, "")["total"], 0);
+        }
     }
 }

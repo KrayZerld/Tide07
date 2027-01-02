@@ -1,17 +1,14 @@
 <vector xmlns:android="http://schemas.android.com/apk/res/android"
     android:width="24dp"
     android:height="24dp"
-    android:viewportWidth="24"
-    android:viewportHeight="24">
-    <!-- Monochrome precision tilde (~) + signal dot for Quick Settings Tile -->
-    <path
-        android:fillColor="#00000000"
-        android:pathData="M4.27,12.76 C6.39,7.91 9.42,7.91 11.24,12.00 C13.06,16.09 16.09,16.09 18.06,11.55"
-        android:strokeWidth="2.6"
-        android:strokeColor="#FFFFFF"
-        android:strokeLineCap="round"
-        android:strokeLineJoin="round" />
-    <path
-        android:fillColor="#FFFFFF"
-        android:pathData="M19.73,7.37 A1.45,1.45 0,1 0,19.73 10.27 A1.45,1.45 0,1 0,19.73 7.37 Z" />
+    android:viewportWidth="66"
+    android:viewportHeight="66">
+    <!-- Monochrome Tier A horizon wave (~) for Quick Settings Tile -->
+    <group
+        android:translateX="-21"
+        android:translateY="-21">
+        <path
+            android:fillColor="#FFFFFF"
+            android:pathData="M23.0,52.2 L27.8,52.2 C33.4,52.2 39.2,35.6 47.4,35.6 C53.4,35.6 54.4,45.8 56.2,53.2 C57.8,59.4 60.4,61.0 64.4,59.6 C68.8,58.0 72.4,52.2 77.2,52.2 L85.0,52.2 A1.8,1.8 0,0 1,85.0 55.8 L78.0,55.8 C73.2,55.8 70.6,68.6 62.6,68.6 C55.6,68.6 52.8,58.6 50.6,51.0 C48.8,44.8 46.6,43.2 42.6,44.8 C37.8,46.8 33.4,55.8 28.6,55.8 L23.0,55.8 A1.8,1.8 0,0 1,23.0 52.2 Z" />
+    </group>
 </vector>

@@ -36,6 +36,10 @@ pub struct CoreSettings {
     pub direct_rules: Vec<String>,
     #[serde(default)]
     pub proxy_rules: Vec<String>,
+    #[serde(default)]
+    pub bypass_apps: Vec<String>,
+    #[serde(default)]
+    pub always_proxy_apps: Vec<String>,
 }
 
 fn default_tunnel_mode() -> TunnelMode {
@@ -50,6 +54,8 @@ impl Default for CoreSettings {
             service_check_ids: default_service_check_ids(),
             direct_rules: Vec::new(),
             proxy_rules: Vec::new(),
+            bypass_apps: Vec::new(),
+            always_proxy_apps: Vec::new(),
         }
     }
 }

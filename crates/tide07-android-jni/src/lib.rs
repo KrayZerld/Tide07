@@ -4,6 +4,7 @@
 
 pub mod android_core;
 pub mod concord_ffi;
+pub mod file_sink;
 pub mod rpc;
 
 mod bridge;
@@ -70,6 +71,7 @@ fn stop_report(
     if !errors.is_empty() {
         report["error"] = Value::String(errors.join("; "));
     }
+    let _ = file_sink::flush_file_log_timeout(std::time::Duration::from_millis(500));
     report
 }
 

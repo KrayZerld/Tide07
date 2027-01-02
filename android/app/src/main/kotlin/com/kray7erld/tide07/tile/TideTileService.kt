@@ -78,13 +78,17 @@ class TideTileService : TileService() {
             snap.phase == CorePhase.RUNNING -> {
                 tile.state = Tile.STATE_ACTIVE
                 if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.Q) {
-                    tile.subtitle = snap.settings.proxyMode.label
+                    tile.subtitle = when (snap.settings.proxyMode.wire) {
+                        "global" -> "Global"
+                        "direct" -> "Direct"
+                        else -> "Rule"
+                    }
                 }
             }
             snap.phase == CorePhase.STARTING || snap.phase == CorePhase.STOPPING -> {
                 tile.state = Tile.STATE_ACTIVE
                 if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.Q) {
-                    tile.subtitle = snap.phase.display
+                    tile.subtitle = if (snap.phase == CorePhase.STARTING) "Starting" else "Stopping"
                 }
             }
             else -> {

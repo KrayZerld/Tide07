@@ -85,6 +85,8 @@ data class CoreSettingsDto(
     val serviceCheckIds: List<String> = emptyList(),
     val directRules: List<String> = emptyList(),
     val proxyRules: List<String> = emptyList(),
+    val bypassApps: List<String> = emptyList(),
+    val alwaysProxyApps: List<String> = emptyList(),
 )
 
 data class GeoStatusDto(
@@ -296,20 +298,33 @@ data class LogEntryItem(
 )
 
 enum class PerAppProxyMode(val wire: String, val label: String) {
-    ALL("all", "全部代理"),
-    BYPASS("bypass", "绕过所选应用"),
-    ONLY("only", "仅代理所选应用");
+    BYPASS("bypass", "绕过代理"),
+    ONLY("only", "始终代理");
 
     companion object {
         fun parse(raw: String?): PerAppProxyMode =
-            entries.firstOrNull { it.wire == raw } ?: ALL
+            entries.firstOrNull { it.wire == raw } ?: BYPASS
     }
 }
 
 data class PerAppProxyConfig(
-    val mode: PerAppProxyMode = PerAppProxyMode.ALL,
-    val packages: Set<String> = emptySet(),
-)
+    val mode: PerAppProxyMode = PerAppProxyMode.BYPASS,
+    val bypassPackages: Set<String> = emptySet(),
+    val onlyPackages: Set<String> = emptySet(),
+    val legacyOnlyMode: Boolean = false,
+) {
+    val activePackages: Set<String>
+        get() = when (mode) {
+            PerAppProxyMode.BYPASS -> bypassPackages
+            PerAppProxyMode.ONLY -> onlyPackages
+        }
+
+    fun withPackagesFor(targetMode: PerAppProxyMode, packages: Set<String>): PerAppProxyConfig =
+        when (targetMode) {
+            PerAppProxyMode.BYPASS -> copy(mode = targetMode, bypassPackages = packages)
+            PerAppProxyMode.ONLY -> copy(mode = targetMode, onlyPackages = packages)
+        }
+}
 
 data class UiToast(
     val message: String,
@@ -330,6 +345,8 @@ object TideParsers {
                 serviceCheckIds = settingsObj.optJSONArray("serviceCheckIds").toStringList(),
                 directRules = settingsObj.optJSONArray("directRules").toStringList(),
                 proxyRules = settingsObj.optJSONArray("proxyRules").toStringList(),
+                bypassApps = settingsObj.optJSONArray("bypassApps").toStringList(),
+                alwaysProxyApps = settingsObj.optJSONArray("alwaysProxyApps").toStringList(),
             )
         } else {
             CoreSettingsDto()

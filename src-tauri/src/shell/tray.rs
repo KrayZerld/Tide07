@@ -92,12 +92,29 @@ fn format_tray_presentation(snap: &ControllerSnapshot) -> (String, String, bool,
             true,
             "Tide07 — 连接异常".to_string(),
         ),
-        EngineRunState::Stopped => (
-            "○ 待机 · 未连接".to_string(),
-            "连接代理".to_string(),
-            true,
-            format!("Tide07 — 待机 ({mode_zh})"),
-        ),
+        EngineRunState::Stopped => {
+            if let Some(err) = snap
+                .last_error
+                .as_deref()
+                .map(str::trim)
+                .filter(|s| !s.is_empty())
+            {
+                let tip_err = sanitize_tray_label(err, 80).replace("&&", "&");
+                (
+                    "⚠ 待机 · 存在异常".to_string(),
+                    "连接代理".to_string(),
+                    true,
+                    format!("Tide07 — 待机 ({tip_err})"),
+                )
+            } else {
+                (
+                    "○ 待机 · 未连接".to_string(),
+                    "连接代理".to_string(),
+                    true,
+                    format!("Tide07 — 待机 ({mode_zh})"),
+                )
+            }
+        }
     }
 }
 

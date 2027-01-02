@@ -129,6 +129,16 @@ class MainActivity : ComponentActivity() {
         }
     }
 
+    override fun onStart() {
+        super.onStart()
+        viewModel.setUiForeground(true)
+    }
+
+    override fun onStop() {
+        viewModel.setUiForeground(false)
+        super.onStop()
+    }
+
     private fun requestScanQr(onScanned: (String) -> Unit) {
         qrCallback = onScanned
         val granted = ContextCompat.checkSelfPermission(

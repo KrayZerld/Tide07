@@ -14,10 +14,10 @@ class TideControlService : Service() {
         override fun startVpn(tunPlanJson: String?) = VpnCoreCoordinator.start(tunPlanJson)
         override fun stopVpn() = VpnCoreCoordinator.stop()
         override fun registerCallback(callback: ITideControlCallback) {
-            CoreEventBridge.callbacks.register(callback)
+            CoreEventBridge.registerCallback(callback)
         }
         override fun unregisterCallback(callback: ITideControlCallback) {
-            CoreEventBridge.callbacks.unregister(callback)
+            CoreEventBridge.unregisterCallback(callback)
         }
     }
 

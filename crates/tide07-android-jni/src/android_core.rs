@@ -14,8 +14,8 @@ use serde::Deserialize;
 use serde_json::{json, Value};
 use tide07_core::atomic_json::write_bytes_atomic;
 use tide07_core::diagnostics::{
-    all_service_presets, exit_ip_response_failed, parse_exit_ip_json, probe_exit_ip,
-    probe_service_connectivity, ProbeIdentity,
+    all_service_presets, check_app_update, exit_ip_response_failed, parse_exit_ip_json,
+    probe_exit_ip, probe_service_connectivity, ProbeIdentity,
 };
 use tide07_core::error::{AppError, AppResult};
 use tide07_core::geo_updater::{apply_pending_geo_update, get_geo_assets_status};
@@ -25,8 +25,8 @@ use tide07_core::portable::AppPaths;
 use tide07_core::profiles::{extract_host_from_url, new_profile_id, ProfileRecord, ProfileStore};
 use tide07_core::ruleset::{
     apply_single_profile_tuning_for_platform, compose_pool_yaml_for_platform,
-    load_effective_ruleset, sanitize_personal_rules_pair, sync_builtin_ruleset, NetworkTuning,
-    PoolSource, RulesetPreset, TargetPlatform,
+    load_effective_ruleset, sanitize_always_proxy_apps, sanitize_personal_rules_pair,
+    sync_builtin_ruleset, NetworkTuning, PoolSource, RulesetPreset, TargetPlatform,
 };
 use tide07_core::settings::CoreSettingsStore;
 use tide07_core::subscription::{fetch_subscription, sanitize_and_admit_clash_yaml};
@@ -271,6 +271,8 @@ impl AndroidTideCore {
     pub fn bootstrap(data_dir: PathBuf, sdk_int: i32) -> AppResult<Self> {
         let paths = AppPaths::from_data_dir(data_dir);
         paths.ensure_writable_dirs()?;
+        crate::file_sink::init_file_log(&paths.log_file);
+        tracing::info!(sdk_int, "AndroidTideCore bootstrapped");
         apply_pending_geo_update(&paths)?;
         paths.seed_geo_assets()?;
         sync_builtin_ruleset(&paths.concord_ruleset)?;
@@ -402,6 +404,7 @@ impl AndroidTideCore {
             ipv6_enabled: cfg.ipv6_enabled,
             direct_rules: cfg.direct_rules,
             proxy_rules: cfg.proxy_rules,
+            always_proxy_apps: cfg.always_proxy_apps,
         };
 
         let yaml_text = if idx.pool_mode {
@@ -703,6 +706,15 @@ enum AndroidCommand {
         #[serde(rename = "proxyRules")]
         proxy_rules: Vec<String>,
     },
+    SetAlwaysProxyApps {
+        packages: Vec<String>,
+    },
+    SetPerAppRouting {
+        #[serde(rename = "bypassApps")]
+        bypass_apps: Vec<String>,
+        #[serde(rename = "alwaysProxyApps")]
+        always_proxy_apps: Vec<String>,
+    },
     GetServicePresets,
     ProbeExitIp,
     ProbeServices,
@@ -722,6 +734,13 @@ enum AndroidCommand {
         group: String,
         node: String,
     },
+    FlushLogs,
+    SetStreamDemand {
+        traffic: bool,
+        connections: bool,
+        seq: Option<u64>,
+    },
+    CheckAppUpdate,
 }
 
 fn require_core() -> AppResult<Arc<AndroidTideCore>> {
@@ -778,6 +797,33 @@ fn dispatch_inner(raw: &str) -> AppResult<Value> {
             ))
         }
         GetLogs { limit, after } => return Ok(engine().logs(limit.unwrap_or(100), after)),
+        FlushLogs => {
+            let _ = crate::file_sink::flush_file_log_timeout(Duration::from_secs(2));
+            let core = require_core()?;
+            let files = crate::file_sink::collect_log_files(&core.paths.log_file);
+            return Ok(json!({ "files": files }));
+        }
+        SetStreamDemand {
+            traffic,
+            connections,
+            seq,
+        } => {
+            streams::set_stream_demand(traffic, connections, seq);
+            return Ok(json!({ "traffic": traffic, "connections": connections }));
+        }
+        CheckAppUpdate => {
+            let core = require_core()?;
+            let current_ver = core.app_info.version.clone();
+            let info = runtime().block_on(async {
+                tokio::time::timeout(
+                    Duration::from_secs(12),
+                    check_app_update(&current_ver, None),
+                )
+                .await
+                .map_err(|_| AppError::Internal("检查更新超时".into()))?
+            })?;
+            return Ok(json!(info));
+        }
         GetDelayResults { run_id, offset } => return engine().delay_page(run_id, offset),
         CancelDelayTest { run_id } => {
             return Ok(json!({"cancelled":engine().cancel_delay(run_id)}))
@@ -1031,6 +1077,44 @@ fn dispatch_inner(raw: &str) -> AppResult<Value> {
                 })?;
                 Ok(())
             })
+        }
+        SetAlwaysProxyApps { packages } => {
+            let clean = sanitize_always_proxy_apps(&packages)?;
+            core.change(|| {
+                core.settings.update(|s| {
+                    s.always_proxy_apps = clean;
+                })?;
+                Ok(())
+            })
+        }
+        SetPerAppRouting {
+            bypass_apps,
+            always_proxy_apps,
+        } => {
+            let clean_bypass = sanitize_always_proxy_apps(&bypass_apps)?;
+            let clean_always = sanitize_always_proxy_apps(&always_proxy_apps)?;
+            if clean_bypass.iter().any(|p| clean_always.binary_search(p).is_ok()) {
+                return Err(AppError::InvalidInput(
+                    "同一应用不能同时出现在绕过代理和始终代理名单中".into(),
+                ));
+            }
+            let always_changed = core.settings.get().always_proxy_apps != clean_always;
+            if always_changed {
+                core.change(|| {
+                    core.settings.update(|s| {
+                        s.bypass_apps = clean_bypass;
+                        s.always_proxy_apps = clean_always;
+                    })?;
+                    Ok(())
+                })
+            } else {
+                // Only TUN bypass list changed: persist atomically without triggering unnecessary Concord reload.
+                let _write = Operation::engine_write()?;
+                core.settings.update(|s| {
+                    s.bypass_apps = clean_bypass;
+                })?;
+                core.changed()
+            }
         }
         RefreshGeoMetadata => core.changed(),
         CompileActiveYaml => Ok(json!({"activeYamlPath":core.compile_candidate_yaml()?})),

@@ -196,6 +196,29 @@ impl RotatingFileWriter {
         })
     }
 
+    pub fn flush_timeout(&self, timeout: Duration) -> io::Result<()> {
+        let (reply, done) = mpsc::channel();
+        {
+            let worker = self.worker.lock().unwrap_or_else(|e| e.into_inner());
+            let Some(tx) = worker.as_ref().and_then(|w| w.tx.clone()) else {
+                return Ok(());
+            };
+            drop(worker);
+            tx.try_send(Message::Flush(reply)).map_err(|err| match err {
+                mpsc::TrySendError::Full(_) => {
+                    io::Error::new(io::ErrorKind::TimedOut, "log queue full during flush")
+                }
+                mpsc::TrySendError::Disconnected(_) => io::ErrorKind::BrokenPipe.into(),
+            })?;
+        }
+        done.recv_timeout(timeout).map_err(|err| match err {
+            mpsc::RecvTimeoutError::Timeout => {
+                io::Error::new(io::ErrorKind::TimedOut, "log flush timed out")
+            }
+            mpsc::RecvTimeoutError::Disconnected => io::ErrorKind::BrokenPipe.into(),
+        })?
+    }
+
     pub fn shutdown(&self) -> io::Result<()> {
         let worker = self.worker.lock().unwrap_or_else(|e| e.into_inner()).take();
         match worker {

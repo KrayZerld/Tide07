@@ -31,9 +31,9 @@ internal object VpnCoreCoordinator {
     private val networkIo = java.util.concurrent.Executors.newFixedThreadPool(4)
     private val networkPermits = java.util.concurrent.Semaphore(4)
     private val OFFLOAD_CMDS = setOf(
-        "probeExitIp", "probeServices", "checkAndUpdateGeo",
+        "probeExitIp", "probeServices", "checkAndUpdateGeo", "checkAppUpdate",
         "importSubscription", "refreshSubscription",
-        "getConnections", "getLogs", "getProxyGroups", "getGeoStatus", "getServicePresets"
+        "getConnections", "getLogs", "flushLogs", "setStreamDemand", "getProxyGroups", "getGeoStatus", "getServicePresets"
     )
     private lateinit var app: Context
     private var home: File? = null
@@ -67,6 +67,17 @@ internal object VpnCoreCoordinator {
                 if (owner === run) cleanup()
             } finally {
                 stopGate.complete()
+            }
+        }
+    }
+
+    fun clearStreamDemandAsync() {
+        handler.post {
+            // Re-verify no new UI client attached between callback death/unregister and handler run.
+            if (ready && !CoreEventBridge.hasActiveCallbacks()) {
+                runCatching {
+                    Native.nativeDispatch("""{"cmd":"setStreamDemand","traffic":false,"connections":false}""")
+                }
             }
         }
     }
@@ -238,13 +249,19 @@ internal object VpnCoreCoordinator {
                 if (run.revoked) return@startChecked DENIED
                 if (result.ok()) {
                     monitor = UnderlyingNetworkMonitor(app.getSystemService(ConnectivityManager::class.java)!!,
-                        handler) { servers, changed ->
+                        handler) { network, servers, changed ->
+                        val boundOk = if (owner === run && !run.revoked) {
+                            service.applyUnderlyingNetwork(network)
+                        } else {
+                            true
+                        }
                         val response = safe {
                             Native.nativeDispatch(JSONObject().put("cmd", "networkUpdate")
                                 .put("dnsServers", JSONArray(servers))
                                 .put("interfaceChanged", changed).toString())
                         }
                         if (!response.ok()) CoreEventBridge.onCoreEvent("error", response)
+                        boundOk
                     }
                     monitor!!.start()
                     runCatching { notificationTracker.applyStateJson(state()) }

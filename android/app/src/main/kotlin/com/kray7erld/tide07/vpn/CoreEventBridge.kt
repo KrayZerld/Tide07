@@ -11,7 +11,31 @@ internal object CoreEventBridge {
     private const val MAX_CALLBACK_UTF8_BYTES = 160 * 1024
     private const val MAX_AUX_QUEUE = 32
 
-    val callbacks = RemoteCallbackList<ITideControlCallback>()
+    private val callbackLock = Any()
+    val callbacks = object : RemoteCallbackList<ITideControlCallback>() {
+        override fun onCallbackDied(callback: ITideControlCallback) {
+            super.onCallbackDied(callback)
+            val empty = synchronized(callbackLock) { registeredCallbackCount == 0 }
+            if (empty) VpnCoreCoordinator.clearStreamDemandAsync()
+        }
+    }
+
+    fun hasActiveCallbacks(): Boolean =
+        synchronized(callbackLock) { callbacks.registeredCallbackCount > 0 }
+
+    fun registerCallback(callback: ITideControlCallback) {
+        synchronized(callbackLock) {
+            callbacks.register(callback)
+        }
+    }
+
+    fun unregisterCallback(callback: ITideControlCallback) {
+        val empty = synchronized(callbackLock) {
+            callbacks.unregister(callback)
+            callbacks.registeredCallbackCount == 0
+        }
+        if (empty) VpnCoreCoordinator.clearStreamDemandAsync()
+    }
     private val worker = Executors.newSingleThreadExecutor()
     private val lock = Any()
     private var latestState: String? = null

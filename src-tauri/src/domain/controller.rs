@@ -33,7 +33,7 @@ use crate::domain::subscription::{
 };
 use crate::domain::win_proxy::{
     apply_system_proxy_before_write, restore_system_proxy, silent_boot_guard,
-    verify_loopback_port_owner, ProxyGuard, RestoreOutcome,
+    verify_loopback_port_owner, ProxyGuard, RestoreOutcome, SilentBootCheck,
 };
 use crate::shell::config::ConfigStore;
 use crate::shell::error::{AppError, AppResult};
@@ -519,7 +519,7 @@ impl TideController {
 
     /// Evaluates silent-start safety gates and connects the proxy tunnel when
     /// `silent_start` is enabled, a valid profile exists, boot recovery succeeded
-    /// cleanly, and no external proxy/PAC is active.
+    /// cleanly, and no active external proxy/PAC is running.
     pub async fn maybe_auto_connect_on_silent_boot(
         &self,
         boot_status: BootRecoveryStatus,
@@ -529,7 +529,15 @@ impl TideController {
         }
         if boot_status == BootRecoveryStatus::UnsafeToAutoConnect {
             tracing::warn!("skipping silent auto-connect: boot proxy recovery was unsafe");
-            return None;
+            self.update_snapshot(|s| {
+                if s.last_error.is_none() {
+                    s.last_error = Some(
+                        "静默启动未自动连接：上次系统代理恢复未确认，请检查系统代理后手动连接。"
+                            .to_string(),
+                    );
+                }
+            });
+            return Some(self.snapshot());
         }
         if !self.snapshot().has_profile {
             return None;
@@ -538,23 +546,32 @@ impl TideController {
             &self.paths.proxy_backup_file,
             PORT_CANDIDATE_START..=PORT_CANDIDATE_END,
         ) {
-            Ok(None) => {
-                tracing::warn!(
-                    "skipping silent auto-connect: external system proxy or PAC is already active"
-                );
-                return None;
+            Ok(SilentBootCheck::Skip(reason)) => {
+                tracing::warn!(%reason, "skipping silent auto-connect");
+                self.update_snapshot(|s| {
+                    s.last_error = Some(reason);
+                });
+                return Some(self.snapshot());
             }
             Err(err) => {
                 tracing::warn!(%err, "skipping silent auto-connect: failed to inspect system proxy");
-                return None;
+                self.update_snapshot(|s| {
+                    s.last_error = Some(format!("静默启动检查系统代理失败: {err}"));
+                });
+                return Some(self.snapshot());
             }
-            Ok(Some(guard)) => guard,
+            Ok(SilentBootCheck::Allow(guard)) => guard,
         };
 
         match self.connect_with_guard(guard).await {
             Ok(snap) => Some(snap),
             Err(err) => {
                 tracing::warn!(%err, "silent boot auto-connect failed; staying in standby");
+                self.update_snapshot(|s| {
+                    if s.last_error.is_none() {
+                        s.last_error = Some(format!("静默启动自动连接失败: {err}"));
+                    }
+                });
                 Some(self.snapshot())
             }
         }
@@ -3006,6 +3023,7 @@ impl TideController {
             ipv6_enabled: cfg.ipv6_enabled,
             direct_rules: cfg.direct_rules,
             proxy_rules: cfg.proxy_rules,
+            always_proxy_apps: Vec::new(),
         }
     }
 
@@ -3079,6 +3097,7 @@ impl TideController {
             ipv6_enabled: current.ipv6_enabled,
             direct_rules,
             proxy_rules,
+            always_proxy_apps: Vec::new(),
         };
         self.apply_network_tuning_locked(next).await
     }

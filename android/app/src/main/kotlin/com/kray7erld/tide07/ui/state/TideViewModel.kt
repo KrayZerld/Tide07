@@ -1,8 +1,13 @@
 package com.kray7erld.tide07.ui.state
 
 import android.app.Application
+import android.net.Uri
+import android.provider.DocumentsContract
 import androidx.lifecycle.AndroidViewModel
 import com.kray7erld.tide07.ipc.TideControlClient
+import java.io.File
+import kotlinx.coroutines.Dispatchers
+import kotlinx.coroutines.withContext
 import com.kray7erld.tide07.ui.model.AppearanceConfig
 import com.kray7erld.tide07.ui.model.ConnectionsPageState
 import com.kray7erld.tide07.ui.model.DelayEnd
@@ -10,6 +15,7 @@ import com.kray7erld.tide07.ui.model.DelayTestState
 import com.kray7erld.tide07.ui.model.ExitIpInfo
 import com.kray7erld.tide07.ui.model.LogEntryItem
 import com.kray7erld.tide07.ui.model.PerAppProxyConfig
+import com.kray7erld.tide07.ui.model.PerAppProxyMode
 import com.kray7erld.tide07.ui.model.ProxyGroupInfo
 import com.kray7erld.tide07.ui.model.ServiceProbeState
 import com.kray7erld.tide07.ui.model.ProxyGroupsResult
@@ -26,6 +32,7 @@ import java.util.UUID
 import kotlin.coroutines.resume
 import com.kray7erld.tide07.ui.model.ThemeMode
 import com.kray7erld.tide07.ui.model.TideChannel
+import com.kray7erld.tide07.ui.model.TideFormat
 import com.kray7erld.tide07.ui.model.TideParsers
 import com.kray7erld.tide07.ui.model.TideSnapshot
 import com.kray7erld.tide07.ui.model.TrafficState
@@ -48,6 +55,10 @@ class TideViewModel(application: Application) : AndroidViewModel(application) {
 
     private val _channel = MutableStateFlow(TideChannel.CONSOLE)
     val channel: StateFlow<TideChannel> = _channel.asStateFlow()
+    private var uiForeground = false
+    private var lastSentStreamDemand: Pair<Boolean, Boolean>? = null
+    private var streamDemandSeq = 0L
+    private var activeBypassPackages: Set<String> = emptySet()
 
     private val _snapshot = MutableStateFlow(TideSnapshot())
     val snapshot: StateFlow<TideSnapshot> = _snapshot.asStateFlow()
@@ -96,6 +107,14 @@ class TideViewModel(application: Application) : AndroidViewModel(application) {
     val importingProfile = _importingProfile.asStateFlow()
     private val _updatingGeo = MutableStateFlow(false)
     val updatingGeo = _updatingGeo.asStateFlow()
+    private val _exportingLogs = MutableStateFlow(false)
+    val exportingLogs = _exportingLogs.asStateFlow()
+    private val _checkingUpdate = MutableStateFlow(false)
+    val checkingUpdate = _checkingUpdate.asStateFlow()
+    private val _appUpdate = MutableStateFlow<AppUpdateInfo?>(null)
+    val appUpdate = _appUpdate.asStateFlow()
+    private val _savingPerApp = MutableStateFlow(false)
+    val savingPerApp = _savingPerApp.asStateFlow()
     private val _profileActions = MutableStateFlow<Map<String, String>>(emptyMap())
     val profileActions = _profileActions.asStateFlow()
     private val _queuedProfileRefreshes = MutableStateFlow<Set<String>>(emptySet())
@@ -148,6 +167,33 @@ class TideViewModel(application: Application) : AndroidViewModel(application) {
     fun selectChannel(next: TideChannel) {
         _channel.value = next
         if (next == TideChannel.PROXIES) refreshProxyGroups()
+        syncStreamDemand()
+    }
+
+    fun setUiForeground(foreground: Boolean) {
+        if (uiForeground == foreground) return
+        uiForeground = foreground
+        syncStreamDemand()
+    }
+
+    private fun syncStreamDemand(force: Boolean = false) {
+        val wantTraffic = uiForeground && _channel.value == TideChannel.CONSOLE
+        val wantConnections = uiForeground && _channel.value == TideChannel.CONNECTIONS
+        val next = wantTraffic to wantConnections
+        val prev = lastSentStreamDemand
+        if (!force && prev == next) return
+        if (wantTraffic && prev?.first == false) {
+            _traffic.update { st -> st.copy(upHistory = emptyList(), downHistory = emptyList()) }
+        }
+        lastSentStreamDemand = next
+        val seq = ++streamDemandSeq
+        client.dispatchCommand(
+            JSONObject()
+                .put("cmd", "setStreamDemand")
+                .put("traffic", wantTraffic)
+                .put("connections", wantConnections)
+                .put("seq", seq),
+        ) {}
     }
 
     fun refreshSnapshot() {
@@ -157,14 +203,18 @@ class TideViewModel(application: Application) : AndroidViewModel(application) {
     fun startVpn() {
         if (!intents.requestVpn(_standbyStarting.value)) return
         if (_tunnelBusy.value || _snapshot.value.phase == CorePhase.RUNNING) return
+        val currentPerApp = prefs.loadPerAppConfig()
         val plan = prefs.buildTunPlanJson(enableIpv6 = _snapshot.value.settings.ipv6Enabled)
         if (plan == null) {
-            toast("「仅代理所选应用」模式至少需要选择 1 个应用", isError = true)
+            toast("旧版仅代理名单为空，请在设置页重新保存分应用名单", isError = true)
             return
         }
         beginLifecycle()
         client.startVpn(plan) { reply ->
-            if (handleReply("startVpn", reply)) toast("VPN 隧道已启动")
+            if (handleReply("startVpn", reply)) {
+                activeBypassPackages = if (currentPerApp.legacyOnlyMode) emptySet() else currentPerApp.bypassPackages
+                toast("VPN 隧道已启动")
+            }
             finishLifecycle()
         }
     }
@@ -639,6 +689,169 @@ class TideViewModel(application: Application) : AndroidViewModel(application) {
         _logs.value = emptyList()
     }
 
+    fun setBypassApps(packages: Set<String>, onDone: (Boolean) -> Unit = {}) {
+        val cleanedBypass = packages.map { it.trim() }.filter { it.isNotEmpty() }.toSet()
+        val trimmedAlways = _snapshot.value.settings.alwaysProxyApps.toSet() - cleanedBypass
+        savePerAppRouting(cleanedBypass, trimmedAlways, PerAppProxyMode.BYPASS, onDone)
+    }
+
+    fun setAlwaysProxyApps(packages: Set<String>, onDone: (Boolean) -> Unit = {}) {
+        val cleanedAlways = packages.map { it.trim() }.filter { it.isNotEmpty() }.toSet()
+        val baseBypass = _snapshot.value.settings.bypassApps.ifEmpty { _perAppConfig.value.bypassPackages.toList() }.toSet()
+        val trimmedBypass = baseBypass - cleanedAlways
+        savePerAppRouting(trimmedBypass, cleanedAlways, PerAppProxyMode.ONLY, onDone)
+    }
+
+    private fun savePerAppRouting(
+        bypass: Set<String>,
+        alwaysProxy: Set<String>,
+        editedMode: PerAppProxyMode,
+        onDone: (Boolean) -> Unit,
+    ) {
+        if (!_savingPerApp.compareAndSet(false, true)) {
+            onDone(false)
+            return
+        }
+        val payload = JSONObject()
+            .put("bypassApps", JSONArray(bypass.sorted()))
+            .put("alwaysProxyApps", JSONArray(alwaysProxy.sorted()))
+        dispatch("setPerAppRouting", payload) { _, ok ->
+            _savingPerApp.value = false
+            if (ok) {
+                val updated = PerAppProxyConfig(
+                    mode = editedMode,
+                    bypassPackages = bypass,
+                    onlyPackages = alwaysProxy,
+                    legacyOnlyMode = false,
+                )
+                prefs.savePerAppConfig(updated)
+                _perAppConfig.value = updated
+                when (editedMode) {
+                    PerAppProxyMode.BYPASS -> {
+                        toast("已保存 ${bypass.size} 个绕过应用（重连 VPN 后生效）")
+                    }
+                    PerAppProxyMode.ONLY -> {
+                        val blockedByActiveTun = _snapshot.value.phase == CorePhase.RUNNING &&
+                            activeBypassPackages.any { it in alwaysProxy }
+                        if (blockedByActiveTun) {
+                            toast("已保存 ${alwaysProxy.size} 个始终代理应用（部分应用当前在绕过名单，重连 VPN 后生效）")
+                        } else {
+                            toast("已保存 ${alwaysProxy.size} 个始终代理应用（已即时生效）")
+                        }
+                    }
+                }
+            }
+            onDone(ok)
+        }
+    }
+
+    fun checkAppUpdate() {
+        if (!_checkingUpdate.compareAndSet(false, true)) return
+        dispatch("checkAppUpdate") { data, ok ->
+            _checkingUpdate.value = false
+            if (!ok || data !is JSONObject) return@dispatch
+            val info = AppUpdateInfo(
+                currentVersion = data.optString("currentVersion", ""),
+                latestVersion = data.optString("latestVersion", ""),
+                hasUpdate = data.optBoolean("hasUpdate", false),
+                releaseUrl = data.optString("releaseUrl", ""),
+                publishedAt = data.optString("publishedAt").takeIf { it.isNotBlank() && it != "null" },
+            )
+            if (info.hasUpdate && info.latestVersion.isNotBlank()) {
+                _appUpdate.value = info
+            } else {
+                _appUpdate.value = null
+                val ver = info.currentVersion.ifBlank { _snapshot.value.appVersion }
+                toast(if (ver.isNotBlank()) "已是最新版本 (v$ver)" else "已是最新版本")
+            }
+        }
+    }
+
+    fun dismissAppUpdate() {
+        _appUpdate.value = null
+    }
+
+    fun exportLogsToUri(uri: Uri) {
+        if (!_exportingLogs.compareAndSet(false, true)) return
+        client.dispatchCommand(JSONObject().put("cmd", "flushLogs")) { reply ->
+            viewModelScope.launch {
+                try {
+                    val exportedBytes = withContext(Dispatchers.IO) {
+                        val app = getApplication<Application>()
+                        val logsDir = File(app.noBackupFilesDir, "data/logs").canonicalFile
+                        val files = resolveLogFilesForExport(reply, logsDir)
+                        if (files.isEmpty()) return@withContext 0L
+                        var total = 0L
+                        val out = app.contentResolver.openOutputStream(uri, "wt")
+                            ?: error("无法打开目标文件")
+                        out.use { output ->
+                            val buf = ByteArray(16 * 1024)
+                            var lastByte = -1
+                            for (file in files) {
+                                if (!file.isFile || file.length() <= 0L) continue
+                                if (total > 0L && lastByte != '\n'.code) {
+                                    output.write('\n'.code)
+                                    total += 1L
+                                    lastByte = '\n'.code
+                                }
+                                file.inputStream().use { input ->
+                                    while (true) {
+                                        val n = input.read(buf)
+                                        if (n <= 0) break
+                                        output.write(buf, 0, n)
+                                        total += n
+                                        lastByte = buf[n - 1].toInt() and 0xFF
+                                    }
+                                }
+                            }
+                            output.flush()
+                        }
+                        total
+                    }
+                    if (exportedBytes <= 0L) {
+                        withContext(Dispatchers.IO) {
+                            runCatching {
+                                DocumentsContract.deleteDocument(
+                                    getApplication<Application>().contentResolver,
+                                    uri,
+                                )
+                            }
+                        }
+                        toast("暂无可导出的运行日志", isError = true)
+                    } else {
+                        toast("日志已导出 (${TideFormat.bytes(exportedBytes)})")
+                    }
+                } catch (err: Exception) {
+                    toast("导出日志失败: ${err.message ?: "写入异常"}", isError = true)
+                } finally {
+                    _exportingLogs.value = false
+                }
+            }
+        }
+    }
+
+    private fun resolveLogFilesForExport(reply: String, logsDir: File): List<File> {
+        val fromCore = runCatching {
+            val json = JSONObject(reply)
+            if (!json.optBoolean("ok")) return@runCatching emptyList<File>()
+            val arr = json.optJSONObject("data")?.optJSONArray("files") ?: return@runCatching emptyList<File>()
+            buildList {
+                for (i in 0 until arr.length()) {
+                    val path = arr.optString(i).trim()
+                    if (path.isEmpty()) continue
+                    val candidate = File(path).canonicalFile
+                    if (candidate.parentFile == logsDir && candidate.isFile && candidate.length() > 0L) {
+                        add(candidate)
+                    }
+                }
+            }
+        }.getOrDefault(emptyList())
+        if (fromCore.isNotEmpty()) return fromCore
+        return listOf("tide07.log.2", "tide07.log.1", "tide07.log")
+            .map { File(logsDir, it) }
+            .filter { it.isFile && it.length() > 0L }
+    }
+
     private val _savingRules = MutableStateFlow(false)
     val savingRules = _savingRules.asStateFlow()
     private val queuedRules = RuleAdditions()
@@ -747,6 +960,9 @@ class TideViewModel(application: Application) : AndroidViewModel(application) {
 
     private fun onCoreEvent(topic: String, payloadJson: String) {
         when (topic) {
+            "session_ready" -> {
+                syncStreamDemand(force = true)
+            }
             "state" -> {
                 val json = runCatching { JSONObject(payloadJson) }.getOrNull() ?: return
                 val previous = _snapshot.value
@@ -755,6 +971,9 @@ class TideViewModel(application: Application) : AndroidViewModel(application) {
                 awaitingBaseline = false
                 if (!resumed && previous == next) return
                 _snapshot.value = next
+                if ((!previous.connectedToService && next.connectedToService) || resumed) {
+                    syncStreamDemand(force = true)
+                }
                 val profileChanged = previous.activeProfileId != next.activeProfileId ||
                     previous.poolMode != next.poolMode || previous.profiles != next.profiles
                 val transition = previous.phase != next.phase || previous.tunGeneration != next.tunGeneration ||
@@ -857,6 +1076,14 @@ class TideViewModel(application: Application) : AndroidViewModel(application) {
 }
 
 internal enum class RefreshResult { SUCCESS, FAILED, CONFLICT, SKIPPED }
+
+data class AppUpdateInfo(
+    val currentVersion: String,
+    val latestVersion: String,
+    val hasUpdate: Boolean,
+    val releaseUrl: String,
+    val publishedAt: String? = null,
+)
 
 internal data class RefreshCounts(val succeeded: Int, val failed: Int, val skipped: Int)
 

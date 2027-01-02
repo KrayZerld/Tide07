@@ -7,6 +7,8 @@ import android.app.PendingIntent
 import android.content.Intent
 import android.net.ConnectivityManager
 import android.net.InetAddresses
+import android.net.Network
+import android.net.NetworkCapabilities
 import android.net.VpnService
 import android.os.ParcelFileDescriptor
 import android.os.SystemClock
@@ -175,7 +177,25 @@ class TideVpnService : VpnService() {
         if (plan.enableIpv6) builder.addAddress("fdfe:dcba:9876::1", 126).addRoute("::", 0)
         plan.allowedPackages.forEach { builder.addAllowedApplication(it) }
         plan.disallowedPackages.forEach { builder.addDisallowedApplication(it) }
+        val initialNetwork = activePhysicalNetwork()
+        builder.setUnderlyingNetworks(initialNetwork?.let { arrayOf(it) })
         return builder.establish()
+    }
+
+    internal fun applyUnderlyingNetwork(network: Network?): Boolean {
+        val run = current ?: return false
+        if (run.revoked) return false
+        return runCatching {
+            setUnderlyingNetworks(network?.let { arrayOf(it) })
+        }.getOrDefault(false)
+    }
+
+    private fun activePhysicalNetwork(): Network? {
+        val active = connectivity.activeNetwork ?: return null
+        val caps = connectivity.getNetworkCapabilities(active) ?: return null
+        val isPhysicalInternet = caps.hasCapability(NetworkCapabilities.NET_CAPABILITY_INTERNET) &&
+            caps.hasCapability(NetworkCapabilities.NET_CAPABILITY_NOT_VPN)
+        return if (isPhysicalInternet) active else null
     }
 
     // Tokio callbacks must never wait for the coordinator or UI.

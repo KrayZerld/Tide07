@@ -40,18 +40,19 @@ import androidx.compose.foundation.rememberScrollState
 import androidx.compose.foundation.selection.selectable
 import androidx.compose.foundation.verticalScroll
 import androidx.compose.material.icons.Icons
-import androidx.compose.material.icons.automirrored.filled.ReceiptLong
-import androidx.compose.material.icons.automirrored.outlined.ReceiptLong
-import androidx.compose.material.icons.filled.Dns
-import androidx.compose.material.icons.filled.Link
-import androidx.compose.material.icons.filled.PowerSettingsNew
+import androidx.compose.material.icons.filled.Hub
+import androidx.compose.material.icons.filled.Layers
+import androidx.compose.material.icons.filled.SwapVert
 import androidx.compose.material.icons.filled.Tune
+import androidx.compose.material.icons.filled.Waves
 import androidx.compose.material.icons.outlined.Close
 import androidx.compose.material.icons.outlined.ContentCopy
-import androidx.compose.material.icons.outlined.Dns
-import androidx.compose.material.icons.outlined.Link
+import androidx.compose.material.icons.outlined.Hub
+import androidx.compose.material.icons.outlined.Layers
 import androidx.compose.material.icons.outlined.PowerSettingsNew
+import androidx.compose.material.icons.outlined.SwapVert
 import androidx.compose.material.icons.outlined.Tune
+import androidx.compose.material.icons.outlined.Waves
 import androidx.compose.material3.CircularProgressIndicator
 import androidx.compose.material3.Icon
 import androidx.compose.material3.IconButton
@@ -702,9 +703,9 @@ private fun ColophonCopyRow(
 }
 
 private fun channelIcon(channel: TideChannel, selected: Boolean): ImageVector = when (channel) {
-    TideChannel.CONSOLE -> if (selected) Icons.Filled.PowerSettingsNew else Icons.Outlined.PowerSettingsNew
-    TideChannel.PROXIES -> if (selected) Icons.Filled.Dns else Icons.Outlined.Dns
-    TideChannel.PROFILES -> if (selected) Icons.Filled.Link else Icons.Outlined.Link
-    TideChannel.CONNECTIONS -> if (selected) Icons.AutoMirrored.Filled.ReceiptLong else Icons.AutoMirrored.Outlined.ReceiptLong
+    TideChannel.CONSOLE -> if (selected) Icons.Filled.Waves else Icons.Outlined.Waves
+    TideChannel.PROXIES -> if (selected) Icons.Filled.Hub else Icons.Outlined.Hub
+    TideChannel.PROFILES -> if (selected) Icons.Filled.Layers else Icons.Outlined.Layers
+    TideChannel.CONNECTIONS -> if (selected) Icons.Filled.SwapVert else Icons.Outlined.SwapVert
     TideChannel.CONFIGS -> if (selected) Icons.Filled.Tune else Icons.Outlined.Tune
 }
